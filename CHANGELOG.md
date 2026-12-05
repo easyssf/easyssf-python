@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+A release of maintenance, at parity with easyssf 0.8.0 for Java: the protocol behaviour, the API
+and the settings are those of 0.7.0.
+
+### Changed
+
+- The distributions pin each other to the `0.8` series (`easyssf-core>=0.8,<0.9`): an application
+  raises all of them together, a 0.7 and a 0.8 distribution do not install side by side.
+- The distributions are tested with joserfc 1.8.0 (was 1.7.7), httpx 0.29.0 (was 0.28.1) and
+  FastAPI 0.165.0 (was 0.162.0); the requirements stay `joserfc>=1.7,<2`, `httpx>=0.28,<1` and
+  `fastapi>=0.115,<1`.
+- The Keycloak of the examples is 26.8.2-3 (was 26.8.1).
+
 ## [0.7.0] - 2026-11-02
 
 The first release: the port of easyssf 0.7.0 for Java to Python, after the Go, .NET and Rust
