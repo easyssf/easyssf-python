@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-05
+
 A release of maintenance, at parity with easyssf 0.8.0 for Java: the protocol behaviour, the API
 and the settings are those of 0.7.0.
 
@@ -64,5 +66,6 @@ ports, at feature parity with the Java library.
   that registers its stream (push, or `--poll`) and rejects access tokens once their session was
   revoked.
 
-[Unreleased]: https://github.com/easyssf/easyssf-python/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/easyssf/easyssf-python/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/easyssf/easyssf-python/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/easyssf/easyssf-python/releases/tag/v0.7.0
