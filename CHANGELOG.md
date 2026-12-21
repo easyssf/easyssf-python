@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- The Keycloak of the examples is 26.8.4-0 (was 26.8.2-3).
+
 ## [0.9.0] - 2026-12-21
 
 A release for receivers with several transmitters, and for authorization servers that take no
