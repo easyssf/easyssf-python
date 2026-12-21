@@ -10,8 +10,9 @@ Python building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CA
 Events (RFC 9967): a framework independent, asyncio based **receiver** library, integrations for
 Flask, FastAPI, Litestar and SQLAlchemy, and an in-process test transmitter. The code sits in the
 authentication path of its users, so correctness of verification beats convenience everywhere.
-Receiver only, no transmitter. Apache-2.0. Status: pre-1.0, the version follows the Java library
-(0.8.0), breaking changes are acceptable when the CHANGELOG says so.
+Receiver only, no transmitter. Apache-2.0. Status: pre-1.0, version 0.9.0, at parity with easyssf
+0.9.0 for Java. The version follows the Java library, breaking changes are acceptable when the
+CHANGELOG says so.
 
 This is a port of [easyssf for Java](https://github.com/easyssf/easyssf), following the playbook
 of [easyssf-go](https://github.com/easyssf/easyssf-go), [easyssf-rust](https://github.com/easyssf/easyssf-rust)
@@ -28,8 +29,8 @@ Distributions, in dependency order:
 | Distribution | Imports as | Holds | Port of | Depends on |
 |---|---|---|---|---|
 | `easyssf-core` | `easyssf.core` | The vocabulary: claims helpers, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamConfiguration`, `TransmitterMetadata`, event types with aliases, the typed CAEP, RISC and SCIM events; `easyssf.core.signing` signs SETs (extra `easyssf-core[signing]`, joserfc) | Go `ssf`, `ssf/eventtypes`, `ssf/{caep,risc,scim}`, `ssf/signing` | stdlib |
-| `easyssf-receiver` | `easyssf.receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easyssf.receiver.asgi` and `.wsgi` mount the push endpoint on any framework | Go `receiver` | core, joserfc, httpx |
-| `easyssf-test` | `easyssf.testing` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through an `httpx` transport; `eventually`, `during`, `ManualClock`, signing helpers | Go `ssftest` | core, joserfc, httpx |
+| `easyssf-receiver` | `easyssf.receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easyssf.receiver.clientauth` authenticates at the token endpoint without a secret; `easyssf.receiver.asgi` and `.wsgi` mount the push endpoint on any framework | Go `receiver` | core, joserfc, cryptography, httpx |
+| `easyssf-test` | `easyssf.testing` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through an `httpx` transport, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Go `ssftest` | core, joserfc, cryptography, httpx |
 | `easyssf-receiver-sqlalchemy` (later) | `easyssf.sqlalchemy` | The three tables shared with Java, Go, .NET and Rust, on SQLAlchemy 2 (sync and async engines) | Go `receiver/sqlstore` | receiver, sqlalchemy |
 | `easyssf-receiver-fastapi` | `easyssf.fastapi` | `push_router` / `push_router_for` (the push endpoint as an `APIRouter`), `revocation_dependency` for `Depends` and the ASGI `RevocationMiddleware`, `receiver_lifespan` for `FastAPI(lifespan=...)`, `health_router` | Rust `easyssf-receiver-axum` | receiver, fastapi |
 | `easyssf-receiver-flask`, `-litestar` (later) | `easyssf.flask`, `easyssf.litestar` | The push route, the revocation middleware / guard, the lifecycle hooks of each framework | Rust `easyssf-receiver-axum` / `-actix-web` | receiver, the framework |
@@ -54,7 +55,9 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
   `httpx.AsyncClient` it hands out (`transmitter.client`), whose transport routes the transmitter's
   host to its handler and refuses every other host; `easyssf.testing.client_for(a, b)` routes to
   several. Time-dependent tests use `eventually`, `during` and a `ManualClock` moved by hand; no
-  `asyncio.sleep` of more than a few milliseconds in a test.
+  `asyncio.sleep` of more than a few milliseconds in a test. The one exception to "no socket":
+  mutual TLS needs a handshake, so those tests serve the transmitter on a loopback port with
+  `await transmitter.start_tls(...)` and call it with `server.client(identity)`.
 - `easyssf.testing.shared_key()` is one 2048 bit RSA key per process: generating one takes long
   enough that the tests would crawl otherwise. `generate_key` always makes a fresh key, for SETs
   the receiver must reject.
@@ -144,8 +147,9 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
   (`DEFAULT_HTTP_TIMEOUT`, `easyssf.receiver.http.timeout`; a long poll gets its hold plus
   `LONG_POLL_MARGIN`), the `Authorizer` of the transmitter (the bearer token of its `TokenProvider`
   plus `easyssf.receiver.headers`), retries per `RetryOptions` on connection errors and 408/429/5xx
-  (not for poll requests), one more try with a new token after a 401 when the authorizer implements
-  `TokenInvalidator`. httpx does not follow redirects by default and the receiver follows them by
+  (not for poll requests), one more try after a 401 when the authorizer implements
+  `TokenInvalidator` and authorizes the request differently afterwards: a token that did not
+  change is not sent twice. httpx does not follow redirects by default and the receiver follows them by
   hand through `UriPolicy.check_redirect`: same origin only (scheme, host, effective port), scheme
   per policy. Never pass `follow_redirects=True`.
 - **`Transmitter` is a plain mutable dataclass** that `Receiver.__init__` fills from the
@@ -159,6 +163,21 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
 - **Strict by default, lenient by configuration.** The receiver rejects what the specification
   forbids and tolerates older drafts or known transmitter quirks only behind an explicit mode
   (`SubjectCompatibilityMode.LEGACY`, `allow-insecure-http`).
+- **A transmitter speaks for its own issuer only.** `EventContext.subject_issuers` are the `iss`
+  of the SET and what `subject-issuers` adds; a handler that acts on users, sessions or tokens
+  checks `is_subject_issuer` for a subject that names an issuer and matches within the issuers
+  for one that names none (`subject_matches_within`). The signature of a SET proves who sent it,
+  not that the sender is responsible for the subject. `SessionTerminator.terminate_sessions`
+  takes the issuers as an argument, as in Go, where Java has a default method: the argument
+  cannot be overlooked, and a callable that takes the subject only is refused when it is wrapped.
+- **The unverified issuer of a SET is not kept anywhere.** A metric tag, a log attribute that
+  becomes a label: only after `Processor.known_issuer` (the optional `KnowsIssuer` of a
+  `Verifier`) said it is a transmitter of the receiver.
+- **A push endpoint is a `PushEndpoint`**: `authenticate(header)` before the body is read, then
+  `handle(header, body)`. `PushHandler` is the one for all transmitters,
+  `PushHandler.for_transmitter(issuer)` the one of a single transmitter, and
+  `Receiver.push_endpoints` maps the paths `push.endpoints` asks for to them; the ASGI, WSGI and
+  framework adapters serve that mapping and nothing else decides which endpoints exist.
 - **Handlers are idempotent** and a SET that any handler fails on is delivered again. State that
   must survive a restart belongs in a store protocol with an in-memory and a SQLAlchemy
   implementation.
@@ -176,13 +195,24 @@ The Java test classes and their Python files, so that the five suites can be com
 | `SsfStreamManagementTests`, `SsfStreamVerificationTests` | `receiver/stream_test.go` | `test_stream.py` |
 | `SsfPollerTests`, `SsfPollerRateLimitTests` | `receiver/poll_test.go` | `test_poll.py` |
 | `SsfTransmittersTests`, the hosting tests of .NET | `receiver/transmitter_test.go`, `receiver_test.go` | `test_transmitter.py`, `test_receiver.py` |
+| `ClientCredentialsSsfTransmitterTokenProviderTests`, `ClientAuthenticationEndToEndTests` | `receiver/transmitter_test.go` | `test_transmitter.py` |
+| `SsfEventContextTests`, `SsfTokenRevocationTests` | `receiver/processor_test.go` | `test_event.py`, `test_processor.py`, `test_revocation.py` |
+| `PerTransmitterPushEndpointIntegrationTests` of the Spring Boot starter | `receiver/receiver_test.go` | `test_receiver.py`, `easyssf-receiver-fastapi/tests/test_fastapi.py` |
 | `SsfSessionTerminationEventHandlerTests`, `SsfSubjectClaimsMatcherTests` | `receiver/session_test.go` | `test_session.py` |
 | `SsfCaepEventHandlerTests`, `SsfRiscEventHandlerTests`, `SsfScimEventHandlerTests` | `receiver/typed_handlers_test.go`, `ssf/{caep,risc,scim}/*_test.go` | `test_typed_handlers.py`, `easyssf-core/tests/test_{caep,risc,scim}.py` |
 | `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/*_test.go` | `easyssf-receiver-sqlalchemy/tests/` (later) |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `run_test.go`, `plans_test.go` | `conformance/tests/test_modules.py`, `test_run.py`, `test_plans.py` |
 
+Client authentication without a secret is in `easyssf/receiver/clientauth.py` (Go
+`receiver/clientauth.go`), the providers are the `with_private_key_jwt`, `with_client_assertion`
+and `with_tls_client_authentication` factories of `ClientCredentialsTokenProvider`, under the
+names of the Java `with...` factories. Unlike Go, `oauth2.private-key-jwt.private-key-password`
+exists, as `cryptography` decrypts PKCS #8; like Go, there is no `http.ssl.bundle`: the client
+certificate of mutual TLS is the one of the `httpx.AsyncClient` given as `http_client=`.
+
 Not included, on purpose, as in the other ports: a transmitter, an OpenTelemetry `Metrics`
-implementation, session store integrations beyond `SessionTerminator` and `subject_matches`.
+implementation, session store integrations beyond `SessionTerminator` and
+`subject_matches_within`.
 Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not supported.
 
 ## Releasing

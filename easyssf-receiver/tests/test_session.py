@@ -3,6 +3,7 @@ receiver/session_test.go of the Go port."""
 
 import asyncio
 import threading
+from collections.abc import Sequence
 
 import pytest
 
@@ -19,6 +20,7 @@ from easyssf.receiver.session import (
     describe_subject,
     subject_matches,
     subject_matches_with,
+    subject_matches_within,
 )
 from easyssf.testing import TestTransmitter
 
@@ -32,10 +34,12 @@ class Sessions:
         self.logged_in: list[Claims] = logged_in if logged_in is not None else []
         self.terminated: list[Subject] = []
 
-    async def terminate_sessions(self, subject: Subject) -> int:
+    async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
         self.terminated.append(subject)
         before = len(self.logged_in)
-        self.logged_in = [claims for claims in self.logged_in if not subject_matches(subject, claims, "")]
+        self.logged_in = [
+            claims for claims in self.logged_in if not subject_matches_within(subject, claims, issuers=issuers)
+        ]
         return before - len(self.logged_in)
 
 
@@ -57,7 +61,9 @@ def subject(identifier: Claims) -> Subject:
 def context(set_claims: Claims) -> EventContext:
     token = EventToken.from_claims(set_claims)
     assert token is not None
-    return EventContext(token, DeliveryMethod.PUSH)
+    # the test transmitter is an SSF service next to the identity provider that issues the
+    # tokens: it is given the issuer of that
+    return EventContext(token, DeliveryMethod.PUSH, [IDP])
 
 
 async def login_and_handle(transmitter: TestTransmitter, sessions: Sessions, event_type: str, sub_id: Claims) -> int:
@@ -120,7 +126,7 @@ async def test_handler_is_a_handler_with_resolved_event_types():
 
 async def test_error_of_the_terminator_propagates():
     class Failing:
-        async def terminate_sessions(self, subject: Subject) -> int:
+        async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
             raise RuntimeError("store down")
 
     handler = SessionTerminationHandler(Failing())
@@ -135,14 +141,15 @@ async def test_error_of_the_terminator_propagates():
 async def test_sync_terminator_runs_in_a_worker_thread():
     seen: list[tuple[str, Subject]] = []
 
-    def terminate(subject: Subject) -> int:
+    def terminate(subject: Subject, issuers: Sequence[str]) -> int:
+        assert issuers == [IDP]
         seen.append((threading.current_thread().name, subject))
         return 7
 
     terminator = as_session_terminator(terminate)
     assert isinstance(terminator, SessionTerminatorFunc)
     assert isinstance(terminator, SessionTerminator)
-    assert await terminator.terminate_sessions(subject(opaque("s1"))) == 7
+    assert await terminator.terminate_sessions(subject(opaque("s1")), [IDP]) == 7
     assert seen[0][0] != threading.current_thread().name
     assert seen[0][1].opaque_id == "s1"
 
@@ -150,16 +157,35 @@ async def test_sync_terminator_runs_in_a_worker_thread():
 async def test_async_terminator_is_awaited_on_the_loop():
     loop = asyncio.get_running_loop()
 
-    async def terminate(subject: Subject) -> int:
+    async def terminate(subject: Subject, issuers: Sequence[str]) -> int:
         assert asyncio.get_running_loop() is loop
         return 1
 
     terminator = as_session_terminator(terminate)
-    assert await terminator.terminate_sessions(subject(opaque("s1"))) == 1
+    assert await terminator.terminate_sessions(subject(opaque("s1")), [IDP]) == 1
     sessions = Sessions()
     assert as_session_terminator(sessions) is sessions
     with pytest.raises(TypeError):
         as_session_terminator(42)  # type: ignore[arg-type]
+
+
+def test_refuses_terminator_that_does_not_take_the_issuers():
+    # a terminator written for 0.8 took the subject only: it would match subjects without issuer
+    # across issuers, so it is refused when the receiver is built, not when the first event arrives
+    def of_0_8(subject: Subject) -> int:
+        return 0
+
+    with pytest.raises(TypeError, match="issuers"):
+        as_session_terminator(of_0_8)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="issuers"):
+        SessionTerminationHandler(of_0_8)  # type: ignore[arg-type]
+
+    class Of08:
+        async def terminate_sessions(self, subject: Subject) -> int:
+            return 0
+
+    with pytest.raises(TypeError, match="issuers"):
+        SessionTerminationHandler(Of08())  # type: ignore[arg-type]
 
 
 def test_describe_subject():
@@ -291,3 +317,76 @@ def test_complex_subject_with_other_members_only_does_not_match():
 def test_numeric_claims_compare_as_text():
     assert matches(subject(opaque("42")), {"sub": 42})
     assert matches(subject(iss_sub(IDP, "42")), {"iss": IDP, "sub": 42.0})
+
+
+# issuer scoping, SsfSessionTerminationEventHandlerTests and SsfSubjectClaimsMatcherTests
+
+OTHER_TENANT = "https://other-tenant.example"
+
+
+async def terminated_by(transmitter: TestTransmitter, sessions: Sessions, sub_id: Claims) -> int:
+    before = len(sessions.logged_in)
+    handler = SessionTerminationHandler(sessions)
+    await handler.handle(context(transmitter.set_claims("CaepSessionRevoked", sub_id)))
+    return before - len(sessions.logged_in)
+
+
+async def test_subject_of_an_issuer_the_transmitter_is_not_responsible_for_terminates_nothing(
+    caplog: pytest.LogCaptureFixture,
+):
+    transmitter = TestTransmitter()
+    sessions = Sessions([claims(OTHER_TENANT, "alice", "s1")])
+    for sub_id in [
+        iss_sub(OTHER_TENANT, "alice"),
+        complex_subject(iss_sub(OTHER_TENANT, "alice"), opaque("s1")),
+        complex_subject(None, iss_sub(OTHER_TENANT, "s1")),
+    ]:
+        with caplog.at_level("WARNING", logger="easyssf.receiver.session"):
+            assert await terminated_by(transmitter, sessions, sub_id) == 0, sub_id
+        assert sessions.terminated == [], f"the terminator was asked for {sub_id}"
+        assert "not responsible" in caplog.text
+        caplog.clear()
+
+
+async def test_sessions_are_terminated_within_the_issuers_of_the_transmitter():
+    transmitter = TestTransmitter()
+    # alice of the identity provider the transmitter speaks for, and alice of another tenant,
+    # with the same email address and a session identifier that happens to be the same
+    mine = {"iss": IDP, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+    theirs = {"iss": OTHER_TENANT, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+    anonymous = {"sub": "alice", "sid": "s1", "email": "alice@example.com"}
+    for sub_id in [email("alice@example.com"), opaque("s1"), opaque("alice"), complex_subject(None, opaque("s1"))]:
+        sessions = Sessions([mine, theirs, anonymous])
+        assert await terminated_by(transmitter, sessions, sub_id) == 1, sub_id
+        assert sessions.logged_in == [theirs, anonymous], sub_id
+
+
+async def test_subject_of_a_further_issuer_of_the_transmitter_terminates_its_sessions():
+    transmitter = TestTransmitter()
+    sessions = Sessions(
+        [claims(IDP, "alice", "s1"), claims(transmitter.issuer, "alice", "s2"), claims(OTHER_TENANT, "alice", "s3")]
+    )
+    assert await terminated_by(transmitter, sessions, iss_sub(IDP, "alice")) == 1
+    assert await terminated_by(transmitter, sessions, iss_sub(transmitter.issuer, "alice")) == 1
+    assert sessions.logged_in == [claims(OTHER_TENANT, "alice", "s3")]
+
+
+def test_subject_matches_only_users_and_sessions_of_the_given_issuers():
+    alice = {"iss": IDP, "sub": "alice", "sid": "s1", "email": "alice@example.com"}
+    # claims that do not tell their issuer never match within issuers
+    no_issuer = {"sub": "alice", "sid": "s1", "email": "alice@example.com"}
+    for identifier in [
+        email("alice@example.com"),
+        opaque("alice"),
+        opaque("s1"),
+        iss_sub(IDP, "alice"),
+        complex_subject(None, opaque("s1")),
+        scim_subject("/Users/42", "alice"),
+    ]:
+        s = subject(identifier)
+        assert subject_matches_within(s, alice, issuers=[IDP]), identifier
+        assert subject_matches_within(s, alice, issuers=[OTHER_TENANT, IDP]), identifier
+        assert subject_matches_within(s, alice, issuers=None), identifier
+        assert not subject_matches_within(s, alice, issuers=[OTHER_TENANT]), identifier
+        assert not subject_matches_within(s, alice, issuers=[]), identifier
+        assert not subject_matches_within(s, no_issuer, issuers=[IDP]), identifier

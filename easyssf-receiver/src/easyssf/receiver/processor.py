@@ -18,7 +18,7 @@ from .dedup import JtiClaim, JtiClaimState, JtiDedupStore
 from .errors import ErrorCode, HandlingError, InProgressError, RejectedError, StoreError, TransmitterUnavailableError
 from .event import EventContext, Handler, HandlerCallable, as_handler, handler_name
 from .metrics import Metrics, NoopMetrics, SetOutcome
-from .verifier import Verifier, unverified_issuer
+from .verifier import KnowsIssuer, Verifier, unverified_issuer
 
 __all__ = [
     "CriticalSubjectMembers",
@@ -27,6 +27,7 @@ __all__ = [
     "Processor",
     "ProcessorOptions",
     "StreamVerificationCheck",
+    "SubjectIssuers",
 ]
 
 _logger = logging.getLogger("easyssf.receiver")
@@ -76,6 +77,10 @@ CriticalSubjectMembers: TypeAlias = Callable[[str], Sequence[str]]
 """Looks up the ``critical_subject_members`` a transmitter declares in its metadata, by its
 issuer; empty for an unknown issuer."""
 
+SubjectIssuers: TypeAlias = Callable[[str], Sequence[str]]
+"""Looks up the issuers a transmitter is responsible for besides its own, by its issuer; empty for
+none, see :attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`."""
+
 
 @dataclass(frozen=True, slots=True)
 class ProcessorOptions:
@@ -98,6 +103,11 @@ class ProcessorOptions:
     critical_subject_members: CriticalSubjectMembers | None = None
     """The ``critical_subject_members`` a transmitter declares in its metadata, by its issuer.
     Nothing is critical while this is ``None``."""
+    subject_issuers: SubjectIssuers | None = None
+    """The issuers a transmitter is responsible for besides its own, by its issuer. By default,
+    while this is ``None``, a transmitter is responsible for its own issuer only: handlers act on
+    the users, sessions and tokens of the issuer of a SET, see
+    :attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`."""
     claim_renewal: timedelta | None = None
     """Renews the claim of a SET at this interval while its handlers run
     (:meth:`~easyssf.receiver.dedup.JtiDedupStore.renew`), so that a handler that runs longer
@@ -192,17 +202,15 @@ class Processor:
                 to be delivered again.
             StoreError: the dedup store failed.
         """
-        unverified = unverified_issuer(encoded_set)
         try:
-            token = await self._verify(encoded_set)
+            token, event = await self._verify(encoded_set, delivery)
         except TransmitterUnavailableError:
-            self._metrics.set_received(unverified, delivery, SetOutcome.UNAVAILABLE)
+            self._metrics.set_received(self.known_issuer(encoded_set), delivery, SetOutcome.UNAVAILABLE)
             raise
         except Exception:
-            self._metrics.set_received(unverified, delivery, SetOutcome.INVALID)
+            self._metrics.set_received(self.known_issuer(encoded_set), delivery, SetOutcome.INVALID)
             raise
         issuer = token.issuer
-        event = EventContext(token, delivery)
         claim = JtiClaim(JtiClaimState.GRANTED)
         if self._dedup is not None:
             try:
@@ -286,9 +294,12 @@ class Processor:
             self._metrics.event_handled(issuer, event_type, delivery)
         return ProcessingResult(ProcessingOutcome.HANDLED, token)
 
-    async def _verify(self, encoded_set: str) -> EventToken:
+    async def _verify(self, encoded_set: str, delivery: DeliveryMethod) -> tuple[EventToken, EventContext]:
         token = await self._verifier.verify(encoded_set)
-        event = EventContext(token, DeliveryMethod.PUSH)
+        subject_issuers: Sequence[str] = ()
+        if self._options.subject_issuers is not None:
+            subject_issuers = self._options.subject_issuers(token.issuer)
+        event = EventContext(token, delivery, subject_issuers)
         if self._options.stream_verifications is not None:
             check = self._options.stream_verifications(token.issuer)
             if check is not None:
@@ -296,7 +307,16 @@ class Processor:
                 if inspect.isawaitable(outcome):
                     await outcome
         self._check_critical_subject_members(event)
-        return token
+        return token, event
+
+    def known_issuer(self, encoded_set: str) -> str:
+        """The issuer of a SET that was not verified, for the metrics: anyone who reaches the push
+        endpoint chooses it, so only the issuer of a transmitter of this receiver is passed on,
+        and every other SET counts as one of no known transmitter, ``""``."""
+        unverified = unverified_issuer(encoded_set)
+        if isinstance(self._verifier, KnowsIssuer) and self._verifier.knows_issuer(unverified):
+            return unverified
+        return ""
 
     def _check_critical_subject_members(self, event: EventContext) -> None:
         if self._options.critical_subject_members is None:

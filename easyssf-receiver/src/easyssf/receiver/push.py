@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias
 
 from easyssf.core import Claims, DeliveryMethod
 
@@ -33,6 +33,7 @@ __all__ = [
     "PUSH_CONTENT_LANGUAGE",
     "PUSH_CONTENT_TYPE",
     "ExpectedAuthorizationHeaders",
+    "PushEndpoint",
     "PushHandler",
     "PushResponse",
 ]
@@ -87,6 +88,26 @@ ExpectedAuthorizationHeaders: TypeAlias = Callable[[str], str]
 none."""
 
 
+class PushEndpoint(Protocol):
+    """A push endpoint as a framework adapter serves it: the one for all transmitters, a
+    :class:`PushHandler`, or the one of a single transmitter, :meth:`PushHandler.for_transmitter`.
+    :func:`easyssf.receiver.asgi.push_app` and :func:`easyssf.receiver.wsgi.push_wsgi_app` take
+    either."""
+
+    def authenticate(
+        self, authorization_header: str | None, delivery: DeliveryMethod = DeliveryMethod.PUSH
+    ) -> PushResponse | None:
+        """Checks the ``Authorization`` header before the body is read: the response to send
+        without reading it, or ``None`` if the body is to be read and passed to :meth:`handle`."""
+        ...
+
+    async def handle(
+        self, authorization_header: str | None, body: bytes | str, delivery: DeliveryMethod = DeliveryMethod.PUSH
+    ) -> PushResponse:
+        """Handles a push request: the ``Authorization`` header and the body, the SET."""
+        ...
+
+
 class PushHandler:
     """Handles SETs delivered using HTTP push (RFC 8935). Frameworks call :meth:`handle` with the
     ``Authorization`` header and the body and send the returned response;
@@ -101,6 +122,13 @@ class PushHandler:
     The processing runs in a task of its own, shielded from the cancellation of the caller, so
     that a transmitter that disconnects does not cancel the handlers; an exception in a handler
     becomes a 500 and the dedup store releases the claim.
+
+    One endpoint can serve all transmitters of a receiver, as the ``iss`` of a SET tells its
+    transmitter: :meth:`handle`. A receiver may as well give every transmitter an endpoint of its
+    own, a path with the name of the transmitter for instance: :meth:`handle_for`, with the issuer
+    of the transmitter the endpoint belongs to. Such an endpoint knows the transmitter without
+    reading the SET, so it checks the ``Authorization`` header before it reads the body also where
+    the receiver has several transmitters (:meth:`authenticate_for`).
 
     Args:
         processor: the processor the SETs go to.
@@ -130,33 +158,107 @@ class PushHandler:
         """The processor the SETs go to."""
         return self._processor
 
+    def for_transmitter(self, transmitter_issuer: str) -> PushEndpoint:
+        """The endpoint of one transmitter, the one with the given issuer, see :meth:`handle_for`:
+        mount it at a path of its own, POST only."""
+        return _TransmitterEndpoint(self, transmitter_issuer)
+
+    def authenticate(
+        self, authorization_header: str | None, delivery: DeliveryMethod = DeliveryMethod.PUSH
+    ) -> PushResponse | None:
+        """Checks the ``Authorization`` header of a push request (``None`` or ``""`` if none)
+        before its body is read, so that a caller that is not the transmitter cannot make the
+        endpoint read a body of up to :data:`MAX_SET_SIZE`. Optional: :meth:`handle` checks the
+        header as well. Returns the response to send without reading the body, or ``None`` if the
+        body is to be read and passed to :meth:`handle`: the header is the expected one, none is
+        expected, or the expected one depends on the issuer of the SET."""
+        if self._by_issuer is None and not _authenticated(self._fixed, authorization_header or ""):
+            self._metrics.set_received("", delivery, SetOutcome.UNAUTHENTICATED)
+            return _unauthenticated()
+        return None
+
+    def authenticate_for(
+        self,
+        transmitter_issuer: str,
+        authorization_header: str | None,
+        delivery: DeliveryMethod = DeliveryMethod.PUSH,
+    ) -> PushResponse | None:
+        """Checks the ``Authorization`` header of a push request to the endpoint of one
+        transmitter, the one with the given issuer, before its body is read. Returns the response
+        to send without reading the body, or ``None`` if the body is to be read and passed to
+        :meth:`handle_for`."""
+        if not _authenticated(self._expected(transmitter_issuer), authorization_header or ""):
+            self._metrics.set_received(transmitter_issuer, delivery, SetOutcome.UNAUTHENTICATED)
+            return _unauthenticated()
+        return None
+
+    def _expected(self, issuer: str) -> str:
+        """The ``Authorization`` header the transmitter with the given issuer has to send."""
+        if self._by_issuer is None:
+            return self._fixed
+        if not issuer:
+            return ""
+        return self._by_issuer(issuer).strip()
+
     async def handle(
         self, authorization_header: str | None, body: bytes | str, delivery: DeliveryMethod = DeliveryMethod.PUSH
     ) -> PushResponse:
         """Handles a push request: the ``Authorization`` header of the request (``None`` or ``""``
         if none) and the body, the SET in JWS compact serialization. Never raises for a request;
         a cancellation of the caller leaves the processing running and is raised."""
-        given = authorization_header or ""
-        if self._by_issuer is None and not _authenticated(self._fixed, given):
-            self._metrics.set_received("", delivery, SetOutcome.UNAUTHENTICATED)
-            return PushResponse.error(
-                _HTTP_UNAUTHORIZED, AUTHENTICATION_FAILED, "The transmitter could not be authenticated"
-            )
-        raw = body.encode() if isinstance(body, str) else body
-        if len(raw) > MAX_SET_SIZE:
-            return PushResponse.error(_HTTP_TOO_LARGE, ErrorCode.INVALID_REQUEST, "The SET is too large")
-        try:
-            encoded_set = raw.decode("utf-8").strip()
-        except UnicodeDecodeError:
-            return PushResponse.error(_HTTP_BAD_REQUEST, ErrorCode.INVALID_REQUEST, "The SET is not UTF-8")
+        unauthenticated = self.authenticate(authorization_header, delivery)
+        if unauthenticated is not None:
+            return unauthenticated
+        encoded_set = _decode(body)
+        if isinstance(encoded_set, PushResponse):
+            return encoded_set
         if self._by_issuer is not None:
             issuer = unverified_issuer(encoded_set)
-            expected = self._by_issuer(issuer) if issuer else ""
-            if not _authenticated(expected, given):
-                self._metrics.set_received(issuer, delivery, SetOutcome.UNAUTHENTICATED)
-                return PushResponse.error(
-                    _HTTP_UNAUTHORIZED, AUTHENTICATION_FAILED, "The transmitter could not be authenticated"
+            if not _authenticated(self._expected(issuer), authorization_header or ""):
+                self._metrics.set_received(
+                    self._processor.known_issuer(encoded_set), delivery, SetOutcome.UNAUTHENTICATED
                 )
+                return _unauthenticated()
+        return await self._process(encoded_set, delivery)
+
+    async def handle_for(
+        self,
+        transmitter_issuer: str,
+        authorization_header: str | None,
+        body: bytes | str,
+        delivery: DeliveryMethod = DeliveryMethod.PUSH,
+    ) -> PushResponse:
+        """Handles a push request to the endpoint of one transmitter, the one with the given
+        issuer: the header is the one of that transmitter, and the SET has to be one of that
+        transmitter. A SET with the ``iss`` of another transmitter of the receiver is rejected as
+        ``invalid_issuer`` although the receiver could verify it: it came to the wrong endpoint,
+        with the header of another transmitter. Never raises for a request, as :meth:`handle`."""
+        unauthenticated = self.authenticate_for(transmitter_issuer, authorization_header, delivery)
+        if unauthenticated is not None:
+            return unauthenticated
+        encoded_set = _decode(body)
+        if isinstance(encoded_set, PushResponse):
+            return encoded_set
+        issuer = unverified_issuer(encoded_set)
+        if not issuer:
+            # RFC 8417 requires iss: not a SET
+            self._metrics.set_received(transmitter_issuer, delivery, SetOutcome.INVALID)
+            return PushResponse.error(
+                _HTTP_BAD_REQUEST, ErrorCode.INVALID_REQUEST, "The SET cannot be parsed or has no issuer"
+            )
+        if issuer != transmitter_issuer:
+            self._log.debug(
+                "Rejecting SET at the endpoint of another transmitter", extra={"transmitter": transmitter_issuer}
+            )
+            self._metrics.set_received(transmitter_issuer, delivery, SetOutcome.INVALID)
+            return PushResponse.error(
+                _HTTP_BAD_REQUEST,
+                ErrorCode.INVALID_ISSUER,
+                "The SET was not issued by the transmitter of this endpoint",
+            )
+        return await self._process(encoded_set, delivery)
+
+    async def _process(self, encoded_set: str, delivery: DeliveryMethod) -> PushResponse:
         # detached from the request: a transmitter that disconnects does not cancel the handlers
         task = asyncio.create_task(self._processor.process(encoded_set, delivery), name="easyssf-push")
         self._tasks.add(task)
@@ -201,6 +303,45 @@ class PushHandler:
     def __repr__(self) -> str:
         mode = "by issuer" if self._by_issuer is not None else ("fixed header" if self._fixed else "open")
         return f"PushHandler({mode})"
+
+
+class _TransmitterEndpoint:
+    """The push endpoint of one transmitter: :meth:`PushHandler.authenticate_for` and
+    :meth:`PushHandler.handle_for` with its issuer."""
+
+    __slots__ = ("_handler", "_issuer")
+
+    def __init__(self, handler: PushHandler, issuer: str) -> None:
+        self._handler = handler
+        self._issuer = issuer
+
+    def authenticate(
+        self, authorization_header: str | None, delivery: DeliveryMethod = DeliveryMethod.PUSH
+    ) -> PushResponse | None:
+        return self._handler.authenticate_for(self._issuer, authorization_header, delivery)
+
+    async def handle(
+        self, authorization_header: str | None, body: bytes | str, delivery: DeliveryMethod = DeliveryMethod.PUSH
+    ) -> PushResponse:
+        return await self._handler.handle_for(self._issuer, authorization_header, body, delivery)
+
+    def __repr__(self) -> str:
+        return f"PushEndpoint(transmitter={self._issuer!r})"
+
+
+def _unauthenticated() -> PushResponse:
+    return PushResponse.error(_HTTP_UNAUTHORIZED, AUTHENTICATION_FAILED, "The transmitter could not be authenticated")
+
+
+def _decode(body: bytes | str) -> str | PushResponse:
+    """The SET of a request body, or the response to a body that cannot be one."""
+    raw = body.encode() if isinstance(body, str) else body
+    if len(raw) > MAX_SET_SIZE:
+        return PushResponse.error(_HTTP_TOO_LARGE, ErrorCode.INVALID_REQUEST, "The SET is too large")
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return PushResponse.error(_HTTP_BAD_REQUEST, ErrorCode.INVALID_REQUEST, "The SET is not UTF-8")
 
 
 def _authenticated(expected: str, given: str) -> bool:

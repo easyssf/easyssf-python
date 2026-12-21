@@ -21,17 +21,28 @@ from typing import Any, Final, Protocol, TypeAlias
 
 import httpx
 
-from easyssf.core import Claims, DeliveryMethod, object_member, string_member
+from easyssf.core import Claims, DeliveryMethod, object_member, parse_claims, string_member
 
 from .authorizer import Authorizer, BearerToken, Endpoint, RetryOptions
 from .config import PollConfig
-from .errors import Clock, EasyssfError, ErrorCode, InProgressError, RejectedError, system_clock
+from .errors import (
+    Clock,
+    EasyssfError,
+    ErrorCode,
+    HandlingError,
+    InProgressError,
+    RejectedError,
+    TransmitterUnavailableError,
+    _find,
+    system_clock,
+)
 from .metrics import Metrics, NoopMetrics, SetOutcome
 from .processor import Processor
 from .transmitter import LONG_POLL_MARGIN, HttpResponse, TokenProvider, UriPolicy, exchange
 from .verifier import unverified_payload
 
 __all__ = [
+    "FLUSH_TIME",
     "InMemoryPollAckStore",
     "PendingAck",
     "PollAckStore",
@@ -50,6 +61,9 @@ _MAX_REQUESTS_PER_POLL: Final = 100
 _MIN_HOLD: Final = timedelta(seconds=1)
 """A long poll that comes back empty faster than this was not held: the transmitter does not
 support long polling, and the poller waits the interval before the next request."""
+FLUSH_TIME: Final = timedelta(seconds=5)
+"""How long :meth:`Poller.stop` goes on sending pending acknowledgements, batch after batch, and
+the most one of these requests waits for its response; cancelling ``stop`` ends it earlier."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,8 +208,14 @@ class PollerOptions:
     the transmitter holds a request, part of the agreement with it (section 2.2); the request waits
     that long plus :data:`~easyssf.receiver.transmitter.LONG_POLL_MARGIN` for the response. Zero,
     the default, is short polling."""
+    allow_empty_response: bool = False
+    """Whether an empty body and a JSON object without ``sets`` count as a poll response without
+    SETs. A poll response is a JSON object with a ``sets`` member, which is an empty JSON object
+    if there are no SETs (RFC 8936, section 2.3); any other answer fails the poll, which this
+    relaxes for a transmitter that answers a poll without SETs that way, against the RFC. A
+    ``sets`` member that is not a JSON object fails the poll all the same. ``False`` by default."""
     flush_on_stop: bool = True
-    """Whether :meth:`Poller.stop` sends the pending acknowledgements with a last request, so that
+    """Whether :meth:`Poller.stop` sends the pending acknowledgements with last requests, so that
     the transmitter does not deliver the SETs again after a restart; ``True`` by default."""
     max_events: int = 100
     """The maximum number of SETs fetched with one request, 100 by default."""
@@ -222,14 +242,16 @@ class PollerOptions:
     @classmethod
     def from_config(cls, config: PollConfig) -> PollerOptions:
         """The options of a :class:`~easyssf.receiver.config.PollConfig`: the interval, the
-        initial delay, the SETs per request, the long polling hold if long polling is on, and the
-        rate limit fallback and maximum pause. The rest keeps its default."""
+        initial delay, the SETs per request, the long polling hold if long polling is on, whether
+        an empty response is allowed, and the rate limit fallback and maximum pause. The rest
+        keeps its default."""
         return replace(
             default_poller_options(),
             interval=config.interval,
             initial_delay=config.initial_delay,
             max_events=config.max_events,
             long_polling_hold=config.long_polling_hold if config.long_polling else timedelta(0),
+            allow_empty_response=config.allow_empty_response,
             rate_limit_fallback=config.rate_limit.fallback_backoff,
             max_pause=config.rate_limit.max_backoff,
         )
@@ -269,9 +291,15 @@ class PollError(EasyssfError):
         return self.message
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PollResult:
     fetched: int = 0
+    """The number of SETs the transmitter returned."""
+    settled: int = 0
+    """The number of them that were acknowledged or reported as invalid, so that the transmitter
+    does not deliver them again."""
+    failures: list[str] = field(default_factory=list)
+    """What kept a SET from being processed that is not one of the expected reasons."""
     skipped: bool = False
     endpoint_unknown: bool = False
 
@@ -354,6 +382,7 @@ class Poller:
         self._last_poll_at: datetime | None = None
         self._last_successful_poll_at: datetime | None = None
         self._last_poll_error = ""
+        self._empty_response_seen = False
 
     @property
     def options(self) -> PollerOptions:
@@ -376,8 +405,10 @@ class Poller:
 
     async def stop(self) -> None:
         """Stops polling: ends the polling task, cancelling an outstanding long poll, and sends
-        the pending acknowledgements with a last request unless :attr:`PollerOptions.flush_on_stop`
-        says otherwise. The acknowledgements are sent also when the task ended before."""
+        the pending acknowledgements, in as many requests as their number takes and for
+        :data:`FLUSH_TIME` at most, unless :attr:`PollerOptions.flush_on_stop` says otherwise. The
+        acknowledgements are sent also when the task ended before. A store or a transmitter that
+        fails does not keep the poller from stopping."""
         task, self._task = self._task, None
         if task is not None and not task.done():
             task.cancel()
@@ -410,7 +441,9 @@ class Poller:
 
     @property
     def last_poll_error(self) -> str:
-        """Why the last poll failed, ``""`` if it succeeded or none was made yet."""
+        """Why the last poll failed or, if it succeeded, why a SET it fetched could not be
+        processed for a reason nobody expected, a failing store for instance; ``""`` if neither or
+        no poll was made yet."""
         return self._last_poll_error
 
     @property
@@ -471,7 +504,10 @@ class Poller:
                 elif result.skipped:
                     pause = self._pause_while_skipped()
                 elif self.is_long_polling:
-                    held = result.fetched > 0 or time.monotonic() - started >= _MIN_HOLD.total_seconds()
+                    # a SET that was neither acknowledged nor reported, as a handler failed on it,
+                    # is returned at once by the next request: without a pause the transmitter and
+                    # the handler would be called back to back until the handler recovers
+                    held = result.settled > 0 or time.monotonic() - started >= _MIN_HOLD.total_seconds()
                     if held:
                         pause = timedelta(0)
                 if pause > timedelta(0):
@@ -517,31 +553,38 @@ class Poller:
             self._last_poll_error = str(error)
             raise
         self._last_successful_poll_at = self._options.clock()
-        self._last_poll_error = ""
+        # the poll itself succeeded; a SET that could not be processed for a reason nobody
+        # expected still shows, in the health details for instance
+        self._last_poll_error = result.failures[0] if result.failures else ""
         return result
 
     async def _poll_requests(self, endpoint: str, key: str, hold: bool) -> _PollResult:
-        fetched = 0
+        result = _PollResult()
+
+        async def process_all(response: Claims) -> int:
+            sets = _sets_of(response)
+            for jti, encoded in sets:
+                settled, failure = await self._process(key, jti, encoded)
+                if settled:
+                    result.settled += 1
+                if failure:
+                    result.failures.append(failure)
+            result.fetched += len(sets)
+            return len(sets)
+
         more_available = True
         request = 0
         while more_available and request < _MAX_REQUESTS_PER_POLL:
             # only the first request of a poll is held, a backlog is fetched right away
             response = await self._request(endpoint, key, self._options.max_events, not (hold and request == 0))
-            sets = _sets_of(response)
-            for jti, encoded in sets:
-                await self._process(key, jti, encoded)
-            fetched += len(sets)
-            more_available = response.get("moreAvailable") is True and len(sets) > 0
+            sets = await process_all(response)
+            more_available = response.get("moreAvailable") is True and sets > 0
             request += 1
         if not hold and await self._pending_size(key) > 0:
             # acknowledge right away instead of with the next poll; a long poll sends its next
             # request at once anyway
-            response = await self._request(endpoint, key, 0, True)
-            sets = _sets_of(response)
-            for jti, encoded in sets:
-                await self._process(key, jti, encoded)
-            fetched += len(sets)
-        return _PollResult(fetched=fetched)
+            await process_all(await self._request(endpoint, key, 0, True))
+        return result
 
     async def _pending_size(self, key: str) -> int:
         try:
@@ -549,7 +592,12 @@ class Poller:
         except Exception:  # as Go: a store that cannot be read defers to the next poll
             return 0
 
-    async def _process(self, key: str, jti: str, encoded_set: str) -> None:
+    async def _process(self, key: str, jti: str, encoded_set: str) -> tuple[bool, str]:
+        """Processes one polled SET. The first value says whether the SET was acknowledged or
+        reported as invalid, so that the transmitter does not deliver it again; the second, if not
+        ``""``, what kept it from being processed that is not one of the expected reasons, a store
+        that fails for instance: such a SET is not acknowledged, and the SETs that came with it
+        are processed all the same."""
         # the key of a SET in the response is its jti (RFC 8936, section 2.4). A SET listed under
         # another key would be acknowledged under a key that is not its own, so it is reported
         # under that key instead of handled; one that does not parse is left to the verifier,
@@ -559,9 +607,9 @@ class Poller:
             message = f"The SET has the jti {set_jti!r} but is listed under {jti!r}"
             self._log.warning("Rejecting polled SET: %s", message, extra={"jti": jti})
             self._metrics.set_received(self._options.transmitter, DeliveryMethod.POLL, SetOutcome.INVALID)
-            await self._record(key, PendingAck.ack_error(jti, ErrorCode.INVALID_REQUEST, message))
-            return
+            return await self._record(key, PendingAck.ack_error(jti, ErrorCode.INVALID_REQUEST, message))
         ack: PendingAck | None = None
+        failure = ""
         try:
             await self._processor.process(encoded_set, DeliveryMethod.POLL)
             ack = PendingAck.ack(jti)
@@ -580,10 +628,15 @@ class Poller:
             else:
                 # not acknowledged, the transmitter delivers the SET again
                 self._log.warning("Could not process polled SET: %s", error, extra={"jti": jti, "error": error})
-        if ack is not None:
-            await self._record(key, ack)
+                if _find(error, HandlingError) is None and TransmitterUnavailableError.of(error) is None:
+                    # a handler that failed was logged and is expected to recover; a store that
+                    # fails is not
+                    failure = f"Could not process SET {jti}: {error}"
+        if ack is None:
+            return False, failure
+        return await self._record(key, ack)
 
-    async def _record(self, key: str, ack: PendingAck) -> None:
+    async def _record(self, key: str, ack: PendingAck) -> tuple[bool, str]:
         try:
             await self._store.record(key, ack)
         except Exception as error:  # the SET is delivered again
@@ -592,7 +645,9 @@ class Poller:
                 error,
                 extra={"jti": ack.jti, "error": error},
             )
+            return False, f"Could not record the acknowledgement of SET {ack.jti}: {error}"
         await self._report_pending(key)
+        return True, ""
 
     async def _report_pending(self, key: str) -> None:
         try:
@@ -654,15 +709,13 @@ class Poller:
             self._metrics.poll_completed(options.transmitter, _since(started), False)
             self._pause_if_asked(response)
             raise PollError(f"Poll request to {endpoint} failed with status {response.status}")
-        parsed: Claims = {}
-        if response.body.strip():
-            try:
-                value = json.loads(response.body)
-            except ValueError as error:
-                self._metrics.poll_completed(options.transmitter, _since(started), False)
-                raise PollError(f"Poll request to {endpoint} failed: the response is not JSON", error) from error
-            if isinstance(value, dict):
-                parsed = value
+        try:
+            parsed = self._poll_response(response.body)
+        except ValueError as error:
+            self._metrics.poll_completed(options.transmitter, _since(started), False)
+            raise PollError(f"Poll request to {endpoint} failed: {error}") from None
+        # only a poll response tells that the transmitter took the acknowledgements: after any
+        # other answer they stay pending and are sent again, which does no harm
         if pending:
             try:
                 await self._store.remove(key, [ack.jti for ack in pending])
@@ -672,25 +725,81 @@ class Poller:
         self._metrics.poll_completed(options.transmitter, _since(started), True)
         return parsed
 
+    def _poll_response(self, body: bytes) -> Claims:
+        """Parses the body of a poll response. RFC 8936, section 2.3: the response to a poll
+        request is a JSON document with the member ``sets``, a JSON object that is empty if there
+        are no SETs. Anything else is not the answer of a poll endpoint: taken for "no SETs" it
+        would let a transmitter that does not deliver look like one that has nothing to deliver.
+        An empty body and a JSON object without ``sets`` are taken for that only where
+        :attr:`PollerOptions.allow_empty_response` says so.
+
+        Raises:
+            ValueError: if the body is not a poll response.
+        """
+        empty = not body.strip()
+        response: Claims = {}
+        if not empty:
+            try:
+                response = parse_claims(body)
+            except ValueError:
+                raise ValueError("the response is not a JSON object (RFC 8936, section 2.3)") from None
+        if empty or "sets" not in response:
+            if not self._options.allow_empty_response:
+                if empty:
+                    raise ValueError("the response has no body (RFC 8936, section 2.3)")
+                raise ValueError("the response has no 'sets' member (RFC 8936, section 2.3)")
+            if not self._empty_response_seen:
+                self._empty_response_seen = True
+                self._log.warning(
+                    "The poll endpoint answered %s, which is taken for a response without SETs as configured. "
+                    "RFC 8936, section 2.3 requires an empty 'sets' object; this is logged once",
+                    "without a body" if empty else "without a 'sets' member",
+                    extra={"transmitter": self._options.transmitter},
+                )
+            return response
+        if not isinstance(response["sets"], dict):
+            raise ValueError("the 'sets' member of the response is not a JSON object (RFC 8936, section 2.3)")
+        return response
+
     async def _flush_acks(self) -> None:
-        """Sends the pending acknowledgements with a request that asks for no SETs, best effort."""
+        """Sends the pending acknowledgements with requests that ask for no SETs, best effort: a
+        request carries a batch (:attr:`PollerOptions.max_ack_batch`), so there are as many as it
+        takes, until one fails, one leaves as many pending as there were or :data:`FLUSH_TIME` is
+        over; the time that is left is also the most a request waits for its response. What is
+        left is sent with the next poll, by a store that outlives the process, or delivered again
+        by the transmitter."""
         endpoint = self._endpoint()
         if not endpoint:
             return
         key = self._ack_key_for(endpoint)
-        if await self._pending_size(key) == 0 or self._polling.locked():
+        pending = 0
+        try:
+            async with asyncio.timeout(FLUSH_TIME.total_seconds()):
+                pending = await self._pending_size(key)
+                if pending == 0 or self._polling.locked():
+                    return
+                async with self._polling:
+                    while pending > 0:
+                        await self._request(endpoint, key, 0, True)
+                        left = await self._pending_size(key)
+                        if left == 0 or left >= pending:
+                            # a store that cannot tell (0) or one that keeps what was sent
+                            pending = left
+                            break
+                        pending = left
+        except Exception as error:  # best effort, the timeout included
+            self._log.debug(
+                "Could not acknowledge the pending SETs before stopping, they are sent with the next poll: %s",
+                error,
+                extra={"error": error},
+            )
             return
-        async with self._polling:
-            try:
-                await self._request(endpoint, key, 0, True)
-            except Exception as error:  # best effort
-                self._log.debug(
-                    "Could not acknowledge the pending SETs before stopping, they are sent with the next poll: %s",
-                    error,
-                    extra={"error": error},
-                )
-                return
-            self._log.debug("Acknowledged the pending SETs before stopping")
+        if pending > 0:
+            self._log.debug(
+                "Stopping with pending acknowledgements, they are sent with the next poll", extra={"pending": pending}
+            )
+            return
+        self._log.debug("Acknowledged the pending SETs before stopping")
 
     def _ack_key(self) -> str:
         if self._options.transmitter:

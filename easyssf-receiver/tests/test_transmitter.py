@@ -4,23 +4,40 @@ provider, and the transmitters of a configured receiver."""
 
 from __future__ import annotations
 
+import base64
+import json
+import logging
+import threading
+from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import timedelta
-from urllib.parse import quote
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, quote
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, Encoding, NoEncryption, PrivateFormat
+from joserfc.jwk import ECKey, OKPKey, RSAKey
 
-from easyssf.core import PUSH_URI, SPEC_VERSION_1_0, StreamConfiguration
+from easyssf.core import PUSH_URI, SPEC_VERSION_1_0, Claims, StreamConfiguration, audiences
 from easyssf.core.subjects import iss_sub
 from easyssf.receiver.authorizer import default_retry_options
-from easyssf.receiver.config import default_receiver_config, default_transmitter_config
+from easyssf.receiver.clientauth import FileClientAssertionProvider, load_private_key, parse_private_key_pem
+from easyssf.receiver.config import (
+    STREAM_MANAGEMENT_RECEIVER,
+    ReceiverConfig,
+    default_receiver_config,
+    default_transmitter_config,
+)
 from easyssf.receiver.dedup import InMemoryJtiDedupStore
 from easyssf.receiver.errors import ConfigurationError, ErrorCode, TransmitterUnavailableError
+from easyssf.receiver.event import EventContext
 from easyssf.receiver.jwks import HttpJwkSetSource
 from easyssf.receiver.poll import Poller, default_poller_options
 from easyssf.receiver.processor import Processor
 from easyssf.receiver.receiver import Receiver
+from easyssf.receiver.revocation import TokenClaims, is_revoked
 from easyssf.receiver.stream import ReceiverStream, StreamClient, StreamError, StreamRegistrar, StreamRegistrarState
 from easyssf.receiver.transmitter import (
     MAX_RESPONSE_SIZE,
@@ -44,8 +61,14 @@ from easyssf.testing import (
     ManualClock,
     MetadataLocation,
     TestTransmitter,
+    TlsIdentity,
+    TlsServer,
+    claims_of,
     client_for,
     eventually,
+    generate_key,
+    new_tls_identity,
+    shared_key,
 )
 
 
@@ -603,3 +626,506 @@ async def test_bounds_responses_to_four_mib_by_default():
 async def test_response_too_large_error_names_the_url_and_the_maximum():
     error = ResponseTooLargeError("https://transmitter.example/metadata", 100)
     assert str(error) == "The response of https://transmitter.example/metadata is larger than the 100 bytes accepted"
+
+
+# -- client authentication without a secret ------------------------------------------------------------
+# ClientCredentialsSsfTransmitterTokenProviderTests and ClientAuthenticationEndToEndTests
+
+
+class TokenRequests(httpx.AsyncBaseTransport):
+    """Records the form and the ``Authorization`` header of every token request on its way to the
+    transmitter."""
+
+    def __init__(self, test: TestTransmitter) -> None:
+        self._test = test
+        self._transport = test.transport
+        self.forms: list[dict[str, str]] = []
+        self.basics: list[str] = []
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=self)
+
+    @property
+    def last(self) -> dict[str, str]:
+        return self.forms[-1]
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if str(request.url) == self._test.token_url:
+            self.forms.append(dict(parse_qsl(request.content.decode(), keep_blank_values=True)))
+            self.basics.append(request.headers.get("Authorization", ""))
+        return await self._transport.handle_async_request(request)
+
+
+def assertion_of(form: dict[str, str]) -> tuple[dict[str, Any], Claims]:
+    """The header and the claims of the client assertion of a token request."""
+    assert form["client_assertion_type"] == "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+    assertion = form["client_assertion"]
+    header = json.loads(base64.urlsafe_b64decode(assertion.split(".")[0] + "=="))
+    return header, claims_of(assertion)
+
+
+def pem_of(key: RSAKey | ECKey, password: bytes | None = None, fmt: PrivateFormat = PrivateFormat.PKCS8) -> str:
+    encryption = BestAvailableEncryption(password) if password else NoEncryption()
+    return key.raw_value.private_bytes(Encoding.PEM, fmt, encryption).decode()
+
+
+CLUSTER = "https://kubernetes.example"
+ACCOUNT = "system:serviceaccount:apps:receiver"
+
+
+def in_an_hour() -> datetime:
+    return datetime.now(tz=UTC) + timedelta(hours=1)
+
+
+async def test_basic_credentials_are_form_encoded_before_they_are_joined():
+    test = TestTransmitter()
+    requests = TokenRequests(test)
+    provider = ClientCredentialsTokenProvider(requests.client(), test.token_url, "app/1:x", "s+c%r t")
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    # RFC 6749, section 2.3.1
+    assert requests.basics[0] == "Basic " + base64.b64encode(b"app%2F1%3Ax:s%2Bc%25r+t").decode()
+
+
+async def test_client_authenticating_with_its_certificate_sends_its_id_and_no_secret():
+    test = TestTransmitter()
+    requests = TokenRequests(test)
+    provider = ClientCredentialsTokenProvider.with_tls_client_authentication(
+        requests.client(), test.token_url, CLIENT_ID
+    )
+    # the in-process client has no handshake and so no certificate: refused, but asked properly
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    form = requests.last
+    assert form["client_id"] == CLIENT_ID and form["grant_type"] == "client_credentials"
+    assert "client_secret" not in form and "client_assertion" not in form and requests.basics[0] == ""
+
+
+def test_private_key_jwt_needs_a_key_and_an_algorithm_that_fits_it():
+    test = TestTransmitter()
+
+    def new_provider(key: Any, algorithm: str = "") -> ClientCredentialsTokenProvider:
+        options = replace(default_client_credentials_options(), client_assertion_algorithm=algorithm)
+        return ClientCredentialsTokenProvider.with_private_key_jwt(
+            test.client, test.token_url, CLIENT_ID, key, options=options
+        )
+
+    rsa_key, p384 = shared_key().key, ECKey.generate_key("P-384")
+    public = RSAKey.import_key(rsa_key.as_dict(private=False))
+    for key in (None, OKPKey.generate_key("Ed25519"), "secret", public):
+        with pytest.raises(ValueError, match="RSA key or an EC key"):
+            new_provider(key)
+    for key, algorithm in ((rsa_key, "ES256"), (p384, "RS256"), (p384, "ES256"), (rsa_key, "HS256")):
+        with pytest.raises(ValueError, match="does not fit the key"):
+            new_provider(key, algorithm)
+    for algorithm in ("", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512"):
+        new_provider(rsa_key, algorithm)
+    new_provider(p384, "ES384")
+    # the keys of cryptography as well
+    new_provider(rsa_key.raw_value)
+    new_provider(p384.raw_value)
+    with pytest.raises(ValueError, match="client id"):
+        ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, " ", rsa_key)
+
+
+async def test_private_key_jwt_sends_a_new_signed_assertion_with_every_token_request():
+    test = TestTransmitter()
+    key = shared_key().with_key_id("receiver-key")
+    test.require_private_key_jwt(key)
+    requests = TokenRequests(test)
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+        requests.client(), test.token_url, CLIENT_ID, key.key, key_id="receiver-key"
+    )
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    header, claims = assertion_of(requests.last)
+    assert header == {"alg": "RS256", "typ": "JWT", "kid": "receiver-key"}
+    assert claims["iss"] == CLIENT_ID and claims["sub"] == CLIENT_ID
+    assert claims["aud"] == test.token_url and claims["jti"]
+    assert claims["exp"] - claims["iat"] == 60
+    assert requests.last["client_id"] == CLIENT_ID
+    assert "client_secret" not in requests.last and requests.basics[0] == ""
+    # the transmitter takes an assertion once: the next token request carries a new one
+    provider.invalidate()
+    await provider.access_token()
+    assert assertion_of(requests.last)[1]["jti"] != claims["jti"], "a new jti"
+    assert test.client_authentication_failures() == []
+    assert "PRIVATE" not in repr(provider) and "private_key_jwt" in repr(provider)
+
+
+async def test_private_key_jwt_algorithm_follows_the_key_and_audience_and_algorithm_are_configurable(
+    caplog: pytest.LogCaptureFixture,
+):
+    test = TestTransmitter()
+    for curve, algorithm in (("P-256", "ES256"), ("P-384", "ES384"), ("P-521", "ES512")):
+        key = ECKey.generate_key(curve)  # type: ignore[arg-type]
+        test.require_private_key_jwt(key)
+        requests = TokenRequests(test)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+                requests.client(), test.token_url, CLIENT_ID, key
+            )
+        assert await provider.access_token() == ACCESS_TOKEN, (algorithm, test.client_authentication_failures())
+        header, _ = assertion_of(requests.last)
+        assert header["alg"] == algorithm and "kid" not in header
+        # ES256 is being deprecated: used with a warning
+        warned = any("256-bit elliptic curves" in record.getMessage() for record in caplog.records)
+        assert warned == (algorithm == "ES256"), algorithm
+    key = shared_key()
+    test.require_private_key_jwt(key)
+    requests = TokenRequests(test)
+    # an authorization server that expects its issuer as the audience
+    options = replace(
+        default_client_credentials_options(), client_assertion_algorithm="PS384", client_assertion_audience=test.issuer
+    )
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+        requests.client(), test.token_url, CLIENT_ID, key.key, options=options
+    )
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    header, claims = assertion_of(requests.last)
+    assert header["alg"] == "PS384" and claims["aud"] == test.issuer
+
+
+async def test_assertion_signed_with_another_key_than_the_one_of_the_client_is_refused():
+    test = TestTransmitter()
+    test.require_private_key_jwt(ECKey.generate_key("P-384"))
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+        test.client, test.token_url, CLIENT_ID, ECKey.generate_key("P-384")
+    )
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    # nor is a client with a secret taken where an assertion is required
+    with_secret = ClientCredentialsTokenProvider(test.client, test.token_url, CLIENT_ID, CLIENT_SECRET)
+    with pytest.raises(TransmitterUnavailableError):
+        await with_secret.access_token()
+    failures = test.client_authentication_failures()
+    assert len(failures) == 2, failures
+    assert "not signed with a key of the client" in failures[0] and "client_assertion" in failures[1]
+    # an assertion for another audience
+    key = ECKey.generate_key("P-384")
+    test.require_private_key_jwt(key)
+    options = replace(default_client_credentials_options(), client_assertion_audience="https://another-server.example")
+    elsewhere = ClientCredentialsTokenProvider.with_private_key_jwt(
+        test.client, test.token_url, CLIENT_ID, key, options=options
+    )
+    with pytest.raises(TransmitterUnavailableError):
+        await elsewhere.access_token()
+    assert "aud" in test.client_authentication_failures()[-1]
+
+
+async def test_fails_without_client_assertion_and_asks_for_it_again():
+    test = TestTransmitter()
+    platform = generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    asked = 0
+    assertion: str | None = None
+
+    async def assertions() -> str:
+        nonlocal asked
+        asked += 1
+        if assertion is None:
+            raise RuntimeError("the platform has not issued the token yet")
+        return assertion
+
+    requests = TokenRequests(test)
+    provider = ClientCredentialsTokenProvider.with_client_assertion(requests.client(), test.token_url, "", assertions)
+    with pytest.raises(TransmitterUnavailableError, match="could not obtain the client assertion"):
+        await provider.access_token()
+    assert test.requests == 0, "fails like an unavailable token endpoint, without a request"
+    assertion = "  "
+    with pytest.raises(TransmitterUnavailableError, match="there is no client assertion"):
+        await provider.access_token()
+    assert test.requests == 0
+    assertion = issued = test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour())
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    assert asked == 3
+    # the assertion alone tells the client: no client_id
+    assert "client_id" not in requests.last and requests.last["client_assertion"] == issued
+    # the token of a platform is presented until the platform replaces it
+    provider.invalidate()
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+
+
+async def test_client_assertion_is_read_from_the_file_for_every_token_request(tmp_path: Path):
+    test = TestTransmitter()
+    platform = generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    file = tmp_path / "token"
+    requests = TokenRequests(test)
+    assertions = FileClientAssertionProvider(file)
+    provider = ClientCredentialsTokenProvider.with_client_assertion(
+        requests.client(), test.token_url, CLIENT_ID, assertions
+    )
+    # the file need not exist yet
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    # an expired token, an empty file, the token of another workload, of another platform
+    other = generate_key(2048, "other-cluster")
+    for content in (
+        test.sign_client_assertion(platform, CLUSTER, ACCOUNT, datetime.now(tz=UTC) - timedelta(minutes=1)),
+        "\n",
+        test.sign_client_assertion(platform, CLUSTER, "system:serviceaccount:apps:other", in_an_hour()),
+        test.sign_client_assertion(other, CLUSTER, ACCOUNT, in_an_hour()),
+    ):
+        file.write_text(content)
+        with pytest.raises(TransmitterUnavailableError):
+            await provider.access_token()
+    # the platform replaces the token
+    replaced = test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour())
+    file.write_text(replaced + "\n")
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    assert requests.last["client_assertion"] == replaced and requests.last["client_id"] == CLIENT_ID
+    # the file, never its content
+    assert str(file) in repr(assertions) and replaced not in repr(assertions)
+
+
+@pytest.fixture
+async def mutual_tls() -> AsyncIterator[tuple[TestTransmitter, TlsServer, TlsIdentity]]:
+    """A transmitter that serves over TLS and requires the certificate of the receiver."""
+    test = TestTransmitter()
+    identity = new_tls_identity("receiver")
+    test.require_client_certificate(identity)
+    async with await test.start_tls(new_tls_identity("transmitter", test.host), identity) as server:
+        yield test, server, identity
+
+
+async def test_client_without_certificate_gets_no_token(mutual_tls: tuple[TestTransmitter, TlsServer, TlsIdentity]):
+    test, server, _ = mutual_tls
+    provider = ClientCredentialsTokenProvider.with_tls_client_authentication(
+        server.client(None), test.token_url, CLIENT_ID
+    )
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    assert test.client_authentication_failures() == ["The client presented no certificate"]
+
+
+async def test_client_with_a_certificate_the_transmitter_does_not_trust_gets_no_token(
+    mutual_tls: tuple[TestTransmitter, TlsServer, TlsIdentity],
+):
+    test, server, _ = mutual_tls
+    stranger = new_tls_identity("stranger")
+    provider = ClientCredentialsTokenProvider.with_tls_client_authentication(
+        server.client(stranger), test.token_url, CLIENT_ID
+    )
+    # the handshake fails
+    with pytest.raises(TransmitterUnavailableError):
+        await provider.access_token()
+    assert test.token_requests == 0
+
+
+async def test_access_token_is_of_no_use_to_a_client_without_the_certificate_it_is_bound_to(
+    mutual_tls: tuple[TestTransmitter, TlsServer, TlsIdentity],
+):
+    test, server, identity = mutual_tls
+    tokens = ClientCredentialsTokenProvider.with_tls_client_authentication(
+        server.client(identity), test.token_url, CLIENT_ID
+    )
+    token = await tokens.access_token()
+    # RFC 8705, section 3: with the token, but without the certificate
+    without = server.client(None)
+    resolver = MetadataResolver(test.issuer, None, without)
+    with pytest.raises(StreamError) as refused:
+        await StreamClient(resolver, without, FixedToken(token)).streams()
+    assert refused.value.status == 401
+    assert await StreamClient(resolver, server.client(identity), FixedToken(token)).streams() == []
+
+
+def receiver_that_polls(test: TestTransmitter) -> ReceiverConfig:
+    """The configuration of a receiver that registers its stream and polls."""
+    config = default_receiver_config()
+    config.transmitter_issuer = test.issuer
+    config.delivery_method = "poll"
+    config.oauth2.token_uri = test.token_url
+    config.oauth2.client_id = CLIENT_ID
+    config.stream.management = STREAM_MANAGEMENT_RECEIVER
+    config.poll.interval = timedelta(milliseconds=50)
+    return config
+
+
+async def registers_its_stream_and_polls(test: TestTransmitter, config: ReceiverConfig, **parts: Any) -> None:
+    """Runs a receiver from the token request to an acknowledged SET."""
+    recorder = Recorder()
+    async with Receiver(config, handlers=[recorder], **parts):
+        await eventually(lambda: len(test.streams) > 0, what="the stream")
+        claims = test.set_claims("CaepSessionRevoked", iss_sub(test.issuer, "alice"))
+        claims["aud"] = audiences(test.streams[0]["aud"])[0]
+        test.queue_set(test.sign_set(claims))
+        await eventually(lambda: recorder.count == 1 and len(test.acknowledged_sets) == 1, what="the acknowledged SET")
+    assert test.client_authentication_failures() == []
+
+
+async def test_receiver_with_a_certificate_registers_its_stream_and_polls(
+    mutual_tls: tuple[TestTransmitter, TlsServer, TlsIdentity],
+):
+    test, server, identity = mutual_tls
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "tls-client-auth"
+    # the HTTP client presents the certificate, to the token endpoint and to the transmitter
+    await registers_its_stream_and_polls(test, config, http_client=server.client(identity))
+
+
+async def test_receiver_with_an_rsa_key_registers_its_stream_and_polls():
+    test = TestTransmitter()
+    key = shared_key().with_key_id("receiver-key")
+    test.require_private_key_jwt(key)
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    # the PEM content itself, PKCS #1
+    config.oauth2.private_key_jwt.private_key = pem_of(key.key, fmt=PrivateFormat.TraditionalOpenSSL)
+    config.oauth2.private_key_jwt.key_id = "receiver-key"
+    config.oauth2.private_key_jwt.algorithm = "PS256"
+    await registers_its_stream_and_polls(test, config, http_client=test.client)
+
+
+async def test_receiver_with_an_ec_key_registers_its_stream_and_polls(tmp_path: Path):
+    test = TestTransmitter()
+    key = ECKey.generate_key("P-384")
+    test.require_private_key_jwt(key)
+    # the location of the key
+    file = tmp_path / "receiver.key"
+    file.write_text(pem_of(key))
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "private_key_jwt"
+    config.oauth2.private_key_jwt.private_key = f"file:{file}"
+    await registers_its_stream_and_polls(test, config, http_client=test.client)
+
+
+async def test_receiver_with_an_encrypted_key_and_its_password_registers_its_stream_and_polls(tmp_path: Path):
+    test = TestTransmitter()
+    key = ECKey.generate_key("P-384")
+    test.require_private_key_jwt(key)
+    file = tmp_path / "receiver.key"
+    file.write_text(pem_of(key, b"s3same"))
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    config.oauth2.private_key_jwt.private_key = str(file)
+    # without the password, and with a wrong one: the start fails, and shows neither
+    for password in ("", "wr0ng"):
+        config.oauth2.private_key_jwt.private_key_password = password
+        with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.private-key") as failed:
+            Receiver(config, http_client=test.client)
+        assert "wr0ng" not in str(failed.value) and "BEGIN" not in str(failed.value)
+    config.oauth2.private_key_jwt.private_key_password = "s3same"
+    assert "s3same" not in repr(config)
+    await registers_its_stream_and_polls(test, config, http_client=test.client)
+
+
+async def test_receiver_with_an_assertion_of_the_platform_registers_its_stream_and_polls(tmp_path: Path):
+    test = TestTransmitter()
+    platform = generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    file = tmp_path / "token"
+    file.write_text(test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour()))
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "client-assertion"
+    config.oauth2.client_assertion.file = str(file)
+    await registers_its_stream_and_polls(test, config, http_client=test.client)
+    # or from a provider of the application, without a client id
+    test.reset()
+    config.oauth2.client_assertion.file, config.oauth2.client_id = "", ""
+    with pytest.raises(ConfigurationError, match=r"oauth2\.client-assertion\.file"):
+        Receiver(config, http_client=test.client)
+
+    async def provider() -> str:
+        return test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour())
+
+    await registers_its_stream_and_polls(test, config, http_client=test.client, client_assertion_provider=provider)
+
+
+async def test_sync_callable_provides_the_client_assertion_from_a_worker_thread():
+    test = TestTransmitter()
+    platform = generate_key(2048, "cluster")
+    test.require_client_assertion(CLUSTER, ACCOUNT, platform)
+    threads: list[str] = []
+
+    def provider() -> str:
+        threads.append(threading.current_thread().name)
+        return test.sign_client_assertion(platform, CLUSTER, ACCOUNT, in_an_hour())
+
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "client_assertion"
+    await registers_its_stream_and_polls(test, config, http_client=test.client, client_assertion_provider=provider)
+    assert threads and threading.current_thread().name not in threads
+
+
+def test_private_key_that_cannot_be_read_fails_the_start_without_showing_it(tmp_path: Path):
+    test = TestTransmitter()
+    config = receiver_that_polls(test)
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.private-key"):
+        config.validate()
+    for key in (
+        "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\nc2VjcmV0\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        "-----BEGIN CERTIFICATE-----\nc2VjcmV0\n-----END CERTIFICATE-----\n",
+        pem_of(OKPKey.generate_key("Ed25519")),  # type: ignore[arg-type]
+        str(tmp_path / "missing.key"),
+    ):
+        config.oauth2.private_key_jwt.private_key = key
+        with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.private-key") as failed:
+            Receiver(config, http_client=test.client)
+        assert "c2VjcmV0" not in str(failed.value) and "BEGIN" not in str(failed.value)
+    # a key that does not fit the configured algorithm
+    config.oauth2.private_key_jwt.private_key = pem_of(ECKey.generate_key("P-384"))
+    config.oauth2.private_key_jwt.algorithm = "RS256"
+    with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt: the algorithm RS256 does not fit"):
+        Receiver(config, http_client=test.client)
+    config.oauth2.private_key_jwt.algorithm = "HS256"
+    with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.algorithm"):
+        config.validate()
+    assert "PRIVATE KEY" not in repr(config)
+
+
+def test_private_key_is_read_from_a_pem_document_with_a_certificate_before_it():
+    identity = new_tls_identity("receiver")
+    key = parse_private_key_pem(identity.certificate_pem + identity.key_pem)
+    assert isinstance(key, ECKey) and key.is_private and key.curve_name == "P-256"
+    rsa_key = shared_key().key
+    for fmt in (PrivateFormat.PKCS8, PrivateFormat.TraditionalOpenSSL):
+        read = load_private_key(pem_of(rsa_key, fmt=fmt))
+        assert isinstance(read, RSAKey) and read.as_dict(private=False) == rsa_key.as_dict(private=False)
+    encrypted = pem_of(rsa_key, b"s3same")
+    assert isinstance(parse_private_key_pem(encrypted, "s3same"), RSAKey)
+    for password in (None, "", "wr0ng"):
+        with pytest.raises(ValueError) as failed:
+            parse_private_key_pem(encrypted, password)
+        assert "BEGIN" not in str(failed.value)
+    with pytest.raises(ValueError, match="no private key"):
+        parse_private_key_pem(identity.certificate_pem)
+
+
+# -- SsfTransmittersTests: the issuers a transmitter is responsible for --------------------------------
+
+
+async def test_transmitter_is_responsible_for_its_own_issuer_unless_given_others():
+    idp = "https://idp.example"
+    first = TestTransmitter.with_metadata(MetadataLocation.SSF, "first.example")
+    second = TestTransmitter.with_metadata(MetadataLocation.SSF, "second.example")
+    config = default_receiver_config()
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = AUDIENCE
+    other = default_transmitter_config()
+    other.transmitter_issuer = second.issuer
+    other.expected_audience = AUDIENCE
+    # an SSF service next to the identity provider that issues the tokens
+    other.subject_issuers = [idp, " "]
+    config.transmitters = {"second": other}
+    told: dict[str, tuple[str, ...]] = {}
+
+    async def handler(event: EventContext) -> None:
+        told[event.event_token.issuer] = event.subject_issuers
+
+    receiver = Receiver(config, http_client=client_for(first, second), handlers=[handler])
+    default, named = receiver.transmitter("default"), receiver.transmitter("second")
+    assert default is not None and default.subject_issuers == []
+    assert named is not None and named.subject_issuers == [idp]
+    # both transmitters name alice of the identity provider; only the second speaks for it
+    for transmitter in (first, second):
+        encoded_set = transmitter.set("CaepSessionRevoked", iss_sub(idp, "alice-of-" + transmitter.host))
+        assert (await receiver.push_handler.handle("", encoded_set)).is_accepted
+    assert told == {first.issuer: (first.issuer,), second.issuer: (second.issuer, idp)}
+    store = receiver.token_revocation_store
+    assert not await is_revoked(store, TokenClaims(issuer=idp, subject="alice-of-first.example")), (
+        "the tenant of the first transmitter revoked the tokens of a user of another issuer"
+    )
+    assert await is_revoked(store, TokenClaims(issuer=idp, subject="alice-of-second.example"))

@@ -4,8 +4,11 @@ receiver/stream_test.go of the Go port."""
 from __future__ import annotations
 
 import asyncio
+import json
+from collections.abc import Callable
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from easyssf.core import (
@@ -18,9 +21,12 @@ from easyssf.core import (
     StreamStatusValue,
 )
 from easyssf.core.subjects import email, iss_sub, opaque
+from easyssf.receiver.authorizer import Authorizers, BearerToken, StaticHeaders
 from easyssf.receiver.errors import ErrorCode, RejectedError, TransmitterUnavailableError
 from easyssf.receiver.event import EventContext
 from easyssf.receiver.stream import (
+    DEFAULT_PENDING_STATE_LIFETIME,
+    MAX_PENDING_VERIFICATION_STATES,
     IssuerMismatchError,
     ReceiverStream,
     StreamClient,
@@ -29,12 +35,13 @@ from easyssf.receiver.stream import (
     StreamRegistrarState,
     StreamVerification,
     changes_for,
+    has_desired_authorization_header,
     has_desired_delivery,
     has_desired_events,
     stream_status_of,
 )
-from easyssf.receiver.transmitter import ClientCredentialsTokenProvider, MetadataResolver, UriPolicy
-from easyssf.testing import CLIENT_ID, CLIENT_SECRET, TestTransmitter, during, eventually
+from easyssf.receiver.transmitter import ClientCredentialsTokenProvider, FixedToken, MetadataResolver, UriPolicy
+from easyssf.testing import CLIENT_ID, CLIENT_SECRET, ManualClock, TestTransmitter, during, eventually
 
 
 def metadata_resolver(transmitter: TestTransmitter) -> MetadataResolver:
@@ -568,3 +575,163 @@ async def test_processor_rejects_invalid_verification_event_without_handling_or_
     encoded = transmitter.sign_set(transmitter.set_claims_with_payload("SsfStreamVerification", opaque("s-1"), None))
     await processor.process(encoded, DeliveryMethod.PUSH)
     assert len(handled) == 1
+
+
+class Answering(httpx.AsyncBaseTransport):
+    """Answers the calls to the stream configuration endpoint itself and passes the others on."""
+
+    def __init__(self, transmitter: TestTransmitter, method: str, status: int, body: Callable[[bytes], str]) -> None:
+        self._next = transmitter.transport
+        self._method = method
+        self._status = status
+        self._body = body
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ssf/streams") and self._method in ("", request.method):
+            return httpx.Response(self._status, content=self._body(await request.aread()).encode(), request=request)
+        return await self._next.handle_async_request(request)
+
+
+async def test_failed_call_does_not_report_the_body_of_the_transmitter_as_it_is():
+    transmitter = TestTransmitter()
+
+    # a transmitter that echoes the rejected stream configuration with its error
+    def echo(request: bytes) -> str:
+        return (
+            '{"err": "invalid_stream", "description": "The delivery with Bearer s3cr3t is not acceptable", "stream": '
+            + request.decode()
+            + "}"
+        )
+
+    async with httpx.AsyncClient(transport=Answering(transmitter, "POST", 400, echo)) as echoing:
+        client = StreamClient(metadata_resolver(transmitter), echoing, token_provider(transmitter))
+        with pytest.raises(StreamError) as raised:
+            await client.create_stream(push_stream("CaepSessionRevoked"))
+    assert stream_status_of(raised.value) == 400
+    message = str(raised.value)
+    assert "s3cr3t" not in message and "authorization_header" not in message, (
+        "the Authorization header of the push endpoint is in the message"
+    )
+    assert "invalid_stream" in message and "The delivery with *** is not acceptable" in message
+    # a body that is no error document is left out
+    async with httpx.AsyncClient(
+        transport=Answering(transmitter, "", 502, lambda _: "<html>Bad Gateway</html>")
+    ) as plain:
+        client = StreamClient(metadata_resolver(transmitter), plain, token_provider(transmitter))
+        with pytest.raises(StreamError) as raised:
+            await client.streams()
+    assert "html" not in str(raised.value)
+    assert str(raised.value).endswith("failed with status 502")
+
+
+async def test_error_of_a_failed_call_is_the_code_and_description_of_oauth_too_and_not_longer_than_a_log_line():
+    transmitter = TestTransmitter()
+    document = json.dumps({"error": "access_denied", "error_description": "x" * 1000, "other": "left out"})
+    async with httpx.AsyncClient(transport=Answering(transmitter, "", 403, lambda _: document)) as refusing:
+        client = StreamClient(metadata_resolver(transmitter), refusing, token_provider(transmitter))
+        with pytest.raises(StreamError) as raised:
+            await client.streams()
+    message = str(raised.value)
+    assert "failed with status 403: access_denied, xxx" in message
+    assert message.endswith("...") and len(message) < 500 and "left out" not in message
+
+
+async def test_rejected_access_token_of_a_stream_call_is_not_sent_again_when_there_is_no_other():
+    transmitter = TestTransmitter()
+    stale = Authorizers(StaticHeaders({"X-Tenant": "acme"}), BearerToken(FixedToken("stale")))
+    client = StreamClient(metadata_resolver(transmitter), transmitter.client, stale)
+    # the metadata is resolved with the first call
+    with pytest.raises(StreamError):
+        await client.streams()
+    before = transmitter.requests
+    with pytest.raises(StreamError) as raised:
+        await client.streams()
+    assert stream_status_of(raised.value) == 401
+    assert transmitter.requests - before == 1, "the same token was sent once"
+
+
+async def test_registrar_sends_a_changed_authorization_header_to_the_existing_stream():
+    transmitter = TestTransmitter()
+
+    def desired(header: str) -> StreamConfiguration:
+        return StreamConfiguration.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], "test stream")
+
+    async def register(header: str) -> str:
+        registrar = StreamRegistrar.for_managed_stream(stream_client(transmitter), ReceiverStream(), desired(header))
+        return (await registrar.register()).stream_id
+
+    stream_id = await register("Bearer first")
+    assert transmitter.push_authorization_header(stream_id) == "Bearer first", "created with the header"
+    # the transmitter keeps the header to itself, so the registrar cannot tell that it changed:
+    # the delivery is sent again
+    assert await register("Bearer second") == stream_id
+    assert transmitter.push_authorization_header(stream_id) == "Bearer second"
+    assert len(transmitter.streams) == 1
+    # a stream without a header to expect is only looked up
+    before = transmitter.requests
+    await register("")
+    assert transmitter.requests - before == 3, "metadata, token, list"
+
+
+def test_registrar_takes_the_authorization_header_for_sent_only_when_the_transmitter_returns_it():
+    def stream(header: str) -> StreamConfiguration:
+        return StreamConfiguration.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], "")
+
+    assert has_desired_authorization_header(stream("Bearer a"), stream("Bearer a"))
+    assert not has_desired_authorization_header(stream("Bearer a"), stream("Bearer b"))
+    assert not has_desired_authorization_header(stream(""), stream("Bearer b")), "kept to itself, or not set"
+    assert has_desired_authorization_header(stream("Bearer a"), stream("")), "no header to expect"
+    assert has_desired_authorization_header(StreamConfiguration.poll(["CaepSessionRevoked"]), stream(""))
+
+
+def test_unanswered_verification_request_is_forgotten_after_its_lifetime():
+    clock = ManualClock()
+    verification = StreamVerification(lambda: "s-1", clock=clock)
+    verification.new_state()
+    with pytest.raises(RejectedError) as raised:
+        verification.check(verification_event("s-1", "other"))
+    assert code(raised.value) == ErrorCode.INVALID_STATE, "rejected while the request is waited for"
+    clock.advance(DEFAULT_PENDING_STATE_LIFETIME + timedelta(seconds=1))
+    assert not verification.is_pending, "forgotten"
+    # the answer went to another instance, say: events with another state are accepted again
+    verification.check(verification_event("s-1", "other"))
+    # and the state itself is one the receiver did not ask for
+    strict = StreamVerification(
+        lambda: "s-1", clock=clock, reject_unrequested_state=True, pending_state_lifetime=timedelta(minutes=1)
+    )
+    state = strict.new_state()
+    clock.advance(timedelta(minutes=1, seconds=1))
+    with pytest.raises(RejectedError) as raised:
+        strict.check(verification_event("s-1", state))
+    assert code(raised.value) == ErrorCode.INVALID_STATE, "expired"
+
+
+def test_keeps_the_most_recent_verification_requests_only():
+    clock = ManualClock()
+    verification = StreamVerification(lambda: "s-1", clock=clock, reject_unrequested_state=True)
+    first = verification.new_state()
+    clock.advance(timedelta(seconds=1))
+    second = verification.new_state()
+    for _ in range(MAX_PENDING_VERIFICATION_STATES - 1):
+        clock.advance(timedelta(milliseconds=1))
+        verification.new_state()
+    with pytest.raises(RejectedError) as raised:
+        verification.check(verification_event("s-1", first))
+    assert code(raised.value) == ErrorCode.INVALID_STATE, "the request that was sent first made room"
+    verification.check(verification_event("s-1", second))
+
+
+def test_verification_set_that_is_delivered_again_is_not_rejected_for_its_used_state():
+    clock = ManualClock()
+    verification = StreamVerification(lambda: "s-1", clock=clock, reject_unrequested_state=True)
+    state = verification.new_state()
+    verification.new_state()
+    verification.check(verification_event("s-1", state))
+    # a handler failed on the SET, or it is a duplicate: delivered again, while another request
+    # is pending
+    verification.check(verification_event("s-1", state))
+    assert verification.is_pending, "the other request is still pending"
+    clock.advance(DEFAULT_PENDING_STATE_LIFETIME + timedelta(seconds=1))
+    with pytest.raises(RejectedError) as raised:
+        verification.check(verification_event("s-1", state))
+    assert code(raised.value) == ErrorCode.INVALID_STATE, "only for the lifetime of a verification request"

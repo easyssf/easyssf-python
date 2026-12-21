@@ -1,10 +1,10 @@
 """The suite images and ports the conformance tests start the suite with, taken from ``CTS_*``
 environment variables; the port of ``settings.go``.
 
-The images are the suite release easyssf is tested with, release-v5.3.2 of 2026-10-09, the first
-release with the SSF receiver tests as they are on master (the poll race of release-v5.3.1
-included), pinned by the digest of its multi-platform image: the single place to change them, the
-same digests as in the Java, Go, .NET and Rust repositories.
+The images are the suite release easyssf is tested with, release-v5.3.5 of 2026-11-24, pinned by
+the digest of its multi-platform image. Its SSF receiver tests are those of release-v5.3.2, the
+first release with the fix of the poll race of release-v5.3.1; not older than that. The single
+place to change them, the same digests as in the Java and Go repositories.
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ __all__ = [
     "settings_from_environment",
 ]
 
-DEFAULT_SUITE_IMAGE: Final = "registry.gitlab.com/openid/conformance-suite@sha256:c795df1b151e0c2f2e40f17a2470991cc38bc91628449e9bb090e2372fe8b822"  # noqa: E501
+DEFAULT_SUITE_IMAGE: Final = "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961"  # noqa: E501
 """The conformance suite image."""
 
-DEFAULT_SUITE_NGINX_IMAGE: Final = "registry.gitlab.com/openid/conformance-suite/nginx@sha256:607458218abb58204201e4d283af90177d6b542535a99a21041d399a1505a6a0"  # noqa: E501
+DEFAULT_SUITE_NGINX_IMAGE: Final = "registry.gitlab.com/openid/conformance-suite/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d"  # noqa: E501
 """Its nginx image."""
 
 DEFAULT_SUITE_MONGODB_IMAGE: Final = "mongo@sha256:dc28ed5a9d0fc616903c3f463bb1e53b92b49f441721b91926e87d90bf957ce8"

@@ -10,7 +10,7 @@ import pytest
 
 from easyssf.core import Claims, DeliveryMethod
 from easyssf.core.subjects import iss_sub
-from easyssf.receiver.asgi import push_app
+from easyssf.receiver.asgi import AsgiApp, push_app, push_endpoints_app
 from easyssf.receiver.dedup import InMemoryJtiDedupStore
 from easyssf.receiver.event import EventContext, Handler
 from easyssf.receiver.jwks import HttpJwkSetSource
@@ -23,8 +23,8 @@ from easyssf.receiver.push import (
     PushHandler,
     PushResponse,
 )
-from easyssf.receiver.verifier import JwtVerifier, default_verifier_options
-from easyssf.receiver.wsgi import push_wsgi_app
+from easyssf.receiver.verifier import IssuerRoutingVerifier, JwtVerifier, default_verifier_options
+from easyssf.receiver.wsgi import push_endpoints_wsgi_app, push_wsgi_app
 from easyssf.testing import AUDIENCE, TestTransmitter, eventually
 
 JWKS_PATH = "/realms/test/protocol/openid-connect/certs"
@@ -256,6 +256,9 @@ async def test_asgi_app_buffers_no_more_than_the_limit_whatever_the_chunks():
     seen: list[int] = []
 
     class Spy:
+        def authenticate(self, authorization: str | None) -> PushResponse | None:
+            return None
+
         async def handle(self, authorization: str | None, body: bytes) -> PushResponse:
             seen.append(len(body))
             return PushResponse(413, None)
@@ -326,3 +329,163 @@ def test_serves_push_endpoint_over_wsgi():
         assert response.status_code == 405 and response.headers["Allow"] == "POST", "POST only"
         response = post(SECRET, "a" * (MAX_SET_SIZE + 1))
         assert response.status_code == 413
+
+
+# the header before the body, and an endpoint per transmitter
+
+
+async def unread() -> dict:
+    raise AssertionError("the body was read")
+
+
+async def asgi_post(app: AsgiApp, path: str, authorization: str, receive=unread) -> int:  # type: ignore[no-untyped-def]
+    """The status an ASGI app answers a POST with; ``receive`` fails the test by default."""
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": path, "headers": [(b"authorization", authorization.encode())]}
+    await app(scope, receive, send)  # type: ignore[arg-type]
+    return int(sent[0]["status"])
+
+
+async def test_rejects_transmitter_that_does_not_authenticate_before_the_body_is_read():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    handler = push_handler(transmitter, recorder)
+    response = handler.authenticate("Bearer wrong")
+    assert response is not None and response.status == 401
+    assert handler.authenticate(None) is not None
+    assert handler.authenticate(SECRET) is None, "the expected header"
+    assert await asgi_post(push_app(handler), "/ssf/push", "Bearer wrong") == 401
+    assert recorder.count == 0
+
+    class Unread:
+        def read(self, size: int = -1) -> bytes:
+            raise AssertionError("the body was read")
+
+    statuses: list[str] = []
+    environ = {"REQUEST_METHOD": "POST", "HTTP_AUTHORIZATION": "Bearer wrong", "wsgi.input": Unread()}
+    push_wsgi_app(handler, asyncio.run)(environ, lambda status, headers: statuses.append(status))
+    assert statuses == ["401 Unauthorized"]
+
+
+async def test_leaves_the_header_that_depends_on_the_issuer_to_the_handling_of_the_set():
+    transmitter = TestTransmitter()
+    handler = PushHandler.by_issuer(processor(transmitter, Recorder()), lambda issuer: "Bearer mine")
+    # the expected header depends on the issuer of the SET, which is in the body
+    assert handler.authenticate("") is None and handler.authenticate("Bearer other") is None
+    encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
+    assert (await handler.handle("Bearer other", encoded_set)).status == 401
+    assert (await handler.handle("Bearer mine", encoded_set)).status == 202, "checked with the SET"
+
+
+async def test_unauthenticated_set_with_a_made_up_issuer_counts_for_no_transmitter():
+    transmitter = TestTransmitter()
+    metrics = RecordingMetrics()
+    handler = PushHandler.by_issuer(
+        processor(transmitter, options=ProcessorOptions(metrics=metrics)), lambda issuer: "Bearer mine"
+    )
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["iss"] = "https://made-up.example"
+    assert (await handler.handle("Bearer other", transmitter.sign_set(claims))).status == 401
+    assert metrics.sets[-1] == ("", DeliveryMethod.PUSH, SetOutcome.UNAUTHENTICATED)
+
+
+def per_transmitter(recorder: Recorder) -> tuple[TestTransmitter, TestTransmitter, PushHandler]:
+    """A handler for two transmitters, each with a header of its own."""
+    first, second = TestTransmitter(host="first.example"), TestTransmitter(host="second.example")
+    routing = IssuerRoutingVerifier({first.issuer: verifier(first), second.issuer: verifier(second)})
+    headers = {first.issuer: "Bearer first", second.issuer: "Bearer second"}
+    p = Processor(routing).add_handler(recorder)
+    return first, second, PushHandler.by_issuer(p, lambda issuer: headers.get(issuer, ""))
+
+
+async def test_endpoint_of_a_transmitter_rejects_the_set_of_another_transmitter():
+    recorder = Recorder()
+    first, second, handler = per_transmitter(recorder)
+    # a valid SET of the second transmitter, at the endpoint and with the header of the first
+    encoded_set = second.set("CaepSessionRevoked", alice(second))
+    response = await handler.handle_for(first.issuer, "Bearer first", encoded_set)
+    assert response.status == 400 and error_code(response) == "invalid_issuer"
+    assert recorder.count == 0
+    # nor with the header of the second
+    assert (await handler.handle_for(first.issuer, "Bearer second", encoded_set)).status == 401
+
+
+async def test_endpoint_of_a_transmitter_rejects_what_is_no_set():
+    first, _, handler = per_transmitter(Recorder())
+    response = await handler.handle_for(first.issuer, "Bearer first", b"garbage")
+    assert response.status == 400 and error_code(response) == "invalid_request"
+    assert (await handler.handle_for(first.issuer, "Bearer first", b"a" * (MAX_SET_SIZE + 1))).status == 413
+    assert (await handler.handle_for(first.issuer, "Bearer first", b"\xff\xfe")).status == 400
+
+
+async def test_endpoint_of_a_transmitter_accepts_and_handles_its_set():
+    recorder = Recorder()
+    first, _, handler = per_transmitter(recorder)
+    encoded_set = first.set("CaepSessionRevoked", alice(first))
+    response = await handler.handle_for(first.issuer, "Bearer first", encoded_set)
+    assert response.is_accepted and recorder.count == 1
+
+
+async def test_endpoint_of_a_transmitter_checks_its_header_before_the_body_is_read():
+    recorder = Recorder()
+    first, second, handler = per_transmitter(recorder)
+    response = handler.authenticate_for(first.issuer, "Bearer second")
+    assert response is not None and response.status == 401
+    assert handler.authenticate_for(first.issuer, "Bearer first") is None
+    assert handler.authenticate_for(second.issuer, "Bearer second") is None, "its own header"
+    endpoint = handler.for_transmitter(first.issuer)
+    assert await asgi_post(push_app(endpoint), "/ssf/push/first", "Bearer second") == 401
+    body = first.set("CaepSessionRevoked", alice(first)).encode()
+
+    async def receive() -> dict:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    assert await asgi_post(push_app(endpoint), "/ssf/push/first", "Bearer first", receive) == 202
+    assert recorder.count == 1
+
+
+async def test_serves_several_endpoints_by_path_over_asgi():
+    recorder = Recorder()
+    first, second, handler = per_transmitter(recorder)
+    endpoints = {"/ssf/push": handler, "/ssf/push/second": handler.for_transmitter(second.issuer)}
+    app = push_endpoints_app(endpoints)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://receiver.example") as client:
+        of_first, of_second = (
+            first.set("CaepSessionRevoked", alice(first)),
+            second.set("CaepSessionRevoked", alice(second)),
+        )
+        assert (
+            await client.post("/ssf/push", content=of_first, headers={"Authorization": "Bearer first"})
+        ).status_code == 202
+        headers = {"Authorization": "Bearer second"}
+        assert (await client.post("/ssf/push/second", content=of_second, headers=headers)).status_code == 202
+        assert (await client.post("/ssf/push/first", content=of_first, headers=headers)).status_code == 404
+        assert (await client.post("/ssf/push/", content=of_first, headers=headers)).status_code == 404
+        assert (await client.get("/ssf/push/second")).status_code == 405
+    # mounted by a server that strips the mount point from the path
+    assert await asgi_post(app, "/second", "Bearer first") == 404
+    sent: list[dict] = []
+
+    async def send(message: dict) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "root_path": "/ssf/push", "path": "/second", "headers": []}
+    await app(scope, unread, send)  # type: ignore[arg-type]
+    assert sent[0]["status"] == 401, "found below the mount point, and the header checked first"
+
+
+def test_serves_several_endpoints_by_path_over_wsgi():
+    first, second, handler = per_transmitter(Recorder())
+    endpoints = {"/ssf/push": handler, "/ssf/push/second": handler.for_transmitter(second.issuer)}
+    wsgi = push_endpoints_wsgi_app(endpoints, asyncio.run)
+    headers = {"Authorization": "Bearer second"}
+    with httpx.Client(transport=httpx.WSGITransport(app=wsgi), base_url="http://receiver.example") as client:
+        of_second = second.set("CaepSessionRevoked", alice(second))
+        assert client.post("/ssf/push/second", content=of_second, headers=headers).status_code == 202
+        assert client.post("/ssf/push/first", content=of_second, headers=headers).status_code == 404
+        of_first = first.set("CaepSessionRevoked", alice(first))
+        assert client.post("/ssf/push", content=of_first, headers={"Authorization": "Bearer first"}).status_code == 202

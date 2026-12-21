@@ -133,11 +133,15 @@ async def test_token_endpoint_refuses_wrong_credentials_and_grants(transmitter: 
         transmitter.token_url, data={"grant_type": "client_credentials"}, auth=(CLIENT_ID, "nope")
     )
     assert wrong_secret.status_code == 401
-    assert wrong_secret.json() == {"error": "invalid_client"}
+    assert wrong_secret.json() == {
+        "error": "invalid_client",
+        "error_description": "The client secret is missing or wrong",
+    }
     wrong_grant = await transmitter.client.post(
         transmitter.token_url, data={"grant_type": "password"}, auth=(CLIENT_ID, CLIENT_SECRET)
     )
-    assert wrong_grant.status_code == 401
+    assert wrong_grant.status_code == 400
+    assert wrong_grant.json() == {"error": "unsupported_grant_type"}
     no_credentials = await transmitter.client.post(transmitter.token_url, data={"grant_type": "client_credentials"})
     assert no_credentials.status_code == 401
     garbage = await transmitter.client.post(
@@ -550,3 +554,47 @@ async def test_reset_forgets_streams_sets_and_reports_but_not_documents(transmit
     assert (await transmitter.client.post(transmitter.poll_url, json={}, headers=AUTH)).status_code == 200
     assert transmitter.add_stream({})["iss"] == transmitter.issuer
     assert (await transmitter.client.get(transmitter.jwks_url)).status_code == 200
+
+
+# -- 0.9.0: the push authorization header and keys of any type ---------------------------------------------
+
+
+async def test_keeps_the_push_authorization_header_to_itself(transmitter: TestTransmitter):
+    streams = transmitter.issuer + "/ssf/streams"
+    delivery = {"method": PUSH_URI, "endpoint_url": "https://receiver.example/ssf/push"}
+    created = await transmitter.client.post(
+        streams, json={"delivery": {**delivery, "authorization_header": "Bearer one"}}, headers=AUTH
+    )
+    stream_id = created.json()["stream_id"]
+    assert "authorization_header" not in created.json()["delivery"]
+    assert transmitter.push_authorization_header(stream_id) == "Bearer one"
+    assert transmitter.push_authorization_header("other") == ""
+    read = await transmitter.client.get(streams, params={"stream_id": stream_id}, headers=AUTH)
+    assert "authorization_header" not in read.json()["delivery"]
+    # an update without the header leaves the one the transmitter has
+    await transmitter.client.patch(streams, json={"stream_id": stream_id, "description": "renamed"}, headers=AUTH)
+    assert transmitter.push_authorization_header(stream_id) == "Bearer one"
+    patched = await transmitter.client.patch(
+        streams,
+        json={"stream_id": stream_id, "delivery": {**delivery, "authorization_header": "Bearer two"}},
+        headers=AUTH,
+    )
+    assert "authorization_header" not in patched.json()["delivery"]
+    assert transmitter.push_authorization_header(stream_id) == "Bearer two"
+    transmitter.reset()
+    assert transmitter.push_authorization_header(stream_id) == ""
+
+
+async def test_publishes_keys_of_any_type_as_the_jwk_set(transmitter: TestTransmitter):
+    from joserfc.jwk import ECKey
+
+    ec_key = ECKey.generate_key("P-384", parameters={"kid": "ec-key"})
+    jwk = {"kty": "OKP", "crv": "Ed25519", "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo", "kid": "okp"}
+    transmitter.publish_jwks(ec_key, jwk, shared_key())
+    keys = (await transmitter.client.get(transmitter.jwks_url)).json()["keys"]
+    assert [key["kid"] for key in keys] == ["ec-key", "okp", "test-key"]
+    assert keys[0]["kty"] == "EC"
+    assert keys[0]["crv"] == "P-384"
+    assert all("d" not in key for key in keys)
+    transmitter.publish_jwks()
+    assert (await transmitter.client.get(transmitter.jwks_url)).json() == {"keys": []}

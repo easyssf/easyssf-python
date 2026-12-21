@@ -45,7 +45,7 @@ The same on any other framework: `await receiver.start()` when the application s
 `await receiver.aclose()` when it stops, and the ASGI app `easyssf.receiver.asgi.push_app(receiver.push_handler)`
 (or `easyssf.receiver.wsgi.push_wsgi_app`) mounted at `receiver.push_endpoint_path`.
 
-Version 0.8.0 is at feature parity with [easyssf 0.8.0 for Java](https://github.com/easyssf/easyssf);
+Version 0.9.0 is at feature parity with [easyssf 0.9.0 for Java](https://github.com/easyssf/easyssf);
 the version follows the Java library, and below 1.0 a release may break the API when the
 CHANGELOG says so. Python 3.11 or later, Apache-2.0.
 
@@ -70,8 +70,11 @@ One `uv` workspace, one `easyssf` namespace:
   `exp` and a JWT library's claim validation would reject every SET.
 - **Caches the JWK Set** and fetches it again when a SET names a key it does not know, rate
   limited so that bogus SETs cannot make the receiver flood the transmitter.
-- Accepts only asymmetric signature algorithms (`RS256` by default) and RSA keys of at least 2048
-  bits.
+- Accepts only asymmetric signature algorithms, by default `RS256`, `RS384`, `RS512`, `PS256`,
+  `PS384`, `PS512`, `ES384` and `ES512`, and RSA keys of at least 2048 bits. The algorithms on
+  256-bit elliptic curves (`ES256`, `EdDSA`), which are being deprecated for JOSE, are accepted
+  when `set-validation.accepted-algorithms` lists them, with a warning. A `jti` of more than 255
+  characters, which the database stores could not keep, is rejected.
 - Resolves **subjects** (RFC 9493): every simple format, complex subjects, aliases, the `scim`
   format, and the conventions of early SSF drafts and of Keycloak behind explicit modes.
 - Knows the **event types** of SSF, CAEP, RISC and SCIM Events (RFC 9967) by URI and by alias
@@ -85,10 +88,14 @@ One `uv` workspace, one `easyssf` namespace:
   late instance whose handlers outlived the lease answers `503`), hands verified events to the
   handlers, answers `202`, `400` with an error document, `401`, `413`, `500` or `503`. The handlers run shielded from the request, so a
   transmitter that disconnects does not cancel them, and an exception in one is a failed handler.
+  The header is checked before the body is read; with several transmitters every one can have an
+  **endpoint of its own** (`push.endpoints`), which knows its header without reading the SET.
 - **Polls for SETs** (RFC 8936): short or long polling, acknowledgements and error reports ride on
   the next request and wait in a `PollAckStore` until it succeeded, invalid SETs are reported with
   their error code, `Retry-After` and `429` are honoured, the acknowledgements owed are flushed on
-  shutdown.
+  shutdown, batch after batch. An answer that is not a poll response (no `sets` object, RFC 8936,
+  section 2.3) fails the poll instead of passing for "no SETs", unless
+  `poll.allow-empty-response` says otherwise.
 - **Discovers the transmitter** from its `.well-known/ssf-configuration`, at the SSF location and
   at the one OpenID providers tend to use, and holds its issuer and endpoints to `https` unless a
   loopback address or `allow-insecure-http` says otherwise.
@@ -97,12 +104,16 @@ One `uv` workspace, one `easyssf` namespace:
   and the poll endpoint from it, refuses every stream the transmitter returns with another issuer,
   validates **verification events** by stream and state, and deletes the stream on shutdown when
   asked. The management and poll endpoints are called with a fixed token or one obtained with the
-  **client credentials grant**, renewed ahead of its expiry and after a `401`.
+  **client credentials grant**, renewed ahead of its expiry and after a `401`. The client
+  authenticates with its secret, with a JWT it signs (`private_key_jwt`), with a JWT of its
+  platform (a Kubernetes service account token, say) or with its TLS client certificate (RFC
+  8705), see [Authenticating without a secret](#authenticating-without-a-secret).
 - **Revokes access tokens and sessions**: `session-revoked` events fill a `TokenRevocationStore`;
   `RevocationMiddleware` (ASGI) and `reject_if_revoked` reject tokens with that `sid` or that
   `sub` issued up to the event. A `SessionTerminator` ends server-side sessions as the event
-  arrives; `subject_matches` tells which sessions belong to the subject of an event, `scim`
-  subjects included.
+  arrives; `subject_matches_within` tells which sessions belong to the subject of an event, `scim`
+  subjects included. Both act **only within the issuers the transmitter of the event is
+  responsible for**, see [The issuers of a transmitter](#the-issuers-of-a-transmitter).
 - **Shares its state between instances** through the store protocols `JtiDedupStore`,
   `TokenRevocationStore` and `PollAckStore`: in memory by default, in the tables of the Java
   library once `easyssf-receiver-sqlalchemy` lands, so that a SET pushed to one instance is
@@ -203,6 +214,89 @@ until the stream is registered, SETs are left for redelivery (`503`). Several tr
 is named `default`, and the push endpoint authenticates each by its own header.
 `transmitter_customizers=` replaces parts of any transmitter before it is assembled.
 
+### A push endpoint per transmitter
+
+The shared endpoint of a receiver with several transmitters has to read the SET before it knows
+whose `Authorization` header to expect. `easyssf.receiver.push.endpoints: per-transmitter` gives
+every transmitter that delivers by push an endpoint at the endpoint path followed by its name,
+`/ssf/push/default` and `/ssf/push/<name>`; `both` keeps the shared endpoint as well, and `shared`,
+the default, changes nothing. `Receiver.push_endpoints` are the endpoints the setting asks for, by
+their path:
+
+```python
+from easyssf.receiver.asgi import push_endpoints_app
+
+push = push_endpoints_app(receiver.push_endpoints)  # POST /ssf/push and /ssf/push/<name>, 404 otherwise
+app.mount(receiver.push_endpoint_path, push)  # Starlette; or serve it at the root
+```
+
+`push_router_for(receiver)` of `easyssf-receiver-fastapi` adds a route for each, and
+`easyssf.receiver.wsgi.push_endpoints_wsgi_app` serves them over WSGI. The endpoint of a
+transmitter checks the `expected-auth-header` of that transmitter before it reads the body and
+rejects a valid SET of another transmitter of the receiver with `invalid_issuer`; a name that is
+not the one of a transmitter that pushes is answered with `404`. `Receiver.push_handler_for(name)`
+is the endpoint of one transmitter, to mount it elsewhere, and `PushHandler.authenticate_for` and
+`handle_for` are what a framework adapter calls.
+
+### The issuers of a transmitter
+
+A transmitter is responsible for its own issuer, the `iss` of its SETs: the two ready-made
+handlers only act on the sessions and tokens of that issuer, ignore an event whose subject names
+another, with a warning, and hand the issuers to the `SessionTerminator` for the subjects that
+name none (an email address, a session identifier). The signature of a SET proves who sent it,
+not that the sender is responsible for the subject, which matters as soon as a receiver has more
+than one transmitter, the identity providers of the tenants of an application for instance. If a
+transmitter is not the issuer of the tokens and sessions, an SSF service next to the identity
+provider say, tell the receiver which issuers it is responsible for besides its own:
+
+```yaml
+easyssf:
+  receiver:
+    transmitter-issuer: https://ssf.example
+    subject-issuers: [https://idp.example/realms/demo]
+```
+
+Without that, its events are ignored. Your own handlers find the issuers in
+`context.subject_issuers` and ask `context.is_subject_issuer(issuer)`; a receiver assembled by
+hand sets `ProcessorOptions.subject_issuers`.
+
+### Authenticating without a secret
+
+`easyssf.receiver.oauth2.client-authentication-method` says how the receiver authenticates at the
+token endpoint: `client_secret_basic` (the default) or `client_secret_post` with
+`oauth2.client-secret`, or without a secret:
+
+```yaml
+oauth2:
+  token-uri: https://idp.example/realms/demo/protocol/openid-connect/token
+  client-id: my-app
+  client-authentication-method: private-key-jwt   # RFC 7523
+  private-key-jwt:
+    private-key: file:/etc/ssf/receiver.key        # RSA or EC, PEM; a path or the PEM content
+    # private-key-password: "..."                  # if the key is encrypted
+    key-id: receiver-key                           # optional kid
+    # algorithm: PS256                             # default RS256, or ES256/ES384/ES512 by the curve
+    # audience: https://idp.example/realms/demo    # default the token endpoint
+```
+
+- **`private-key-jwt`** (`private_key_jwt`, OpenID Connect Core 1.0, section 9; RFC 7523): every
+  token request carries a new JWT signed with the key of the receiver, valid for a minute. A key
+  of the curve P-256 is used with a warning, as `ES256` is being deprecated. In code:
+  `ClientCredentialsTokenProvider.with_private_key_jwt`, with `load_private_key` for the key.
+- **`client-assertion`**: a JWT the platform issues for the workload, such as the projected
+  service account token of a Kubernetes pod, read from `oauth2.client-assertion.file` with every
+  token request, or provided by the `client_assertion_provider=` given to `Receiver`, a
+  `ClientAssertionProvider` or a sync or async function. `client-id` is optional. In code:
+  `ClientCredentialsTokenProvider.with_client_assertion` with a `FileClientAssertionProvider`.
+- **`tls-client-auth`** (`tls_client_auth` and `self_signed_tls_client_auth`, RFC 8705): the
+  client certificate authenticates, the token request names the client with `client_id`. The
+  certificate is the one of the `httpx.AsyncClient` given as `http_client=`
+  (`httpx.AsyncClient(verify=context)` with an `ssl.SSLContext` that has the certificate,
+  `load_cert_chain`); there is no setting for it, as Python has no counterpart of Spring's SSL
+  bundles. The same client calls the transmitter, so certificate-bound access tokens (RFC 8705,
+  section 3) work at the stream management and poll endpoints. In code:
+  `ClientCredentialsTokenProvider.with_tls_client_authentication`.
+
 Every setting, with its default, is listed in [Configuration](#configuration) below and
 documented on `ReceiverConfig` and its sub-dataclasses; the keys are those of the Java starter,
 the Go, .NET and Rust ports. The HTTP timeout of `easyssf.receiver.http.timeout` applies per call,
@@ -251,14 +345,21 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `transmitter-metadata-url` | derived | By default `<host>/.well-known/ssf-configuration<issuer-path>` (SSF 1.0, section 7.2), falling back to `<issuer>/.well-known/ssf-configuration`. |
 | `transmitter-jwks-url` | from metadata | Skips metadata discovery for the keys when set. |
 | `allow-insecure-http` | `false` | Accepts `http` for the transmitter issuer and the endpoints it publishes on any host, with a warning on startup. For development only. |
+| `subject-issuers` | | Issuers the transmitter is responsible for besides its own: its events only take effect on the sessions and access tokens of users of these issuers. To set when the transmitter is not the identity provider that issues the tokens, see [The issuers of a transmitter](#the-issuers-of-a-transmitter). |
 | `expected-audience` | | Every SET must contain it in `aud`. Without it, the audience of the stream the receiver registers or looks up is used, and SETs that arrive before the stream is known are left for redelivery (503). Without either the receiver refuses to start, unless `set-validation.allow-any-audience` is set. |
 | `delivery-method` | `push` | `push` or `poll`. |
 | `transmitter-access-token` | | Static access token for stream management and polling. |
 | `headers.<name>` | | Headers sent with every call to the transmitter, metadata and keys included (an API key, a tenant). |
 | `oauth2.token-uri` | | Token endpoint for the client credentials grant. |
-| `oauth2.client-id` / `client-secret` | | |
+| `oauth2.client-id` / `client-secret` | | No secret with `tls-client-auth`, `private-key-jwt` and `client-assertion`; `client-id` is optional with `client-assertion`. |
 | `oauth2.scopes` | | |
-| `oauth2.client-authentication-method` | `client_secret_basic` | `client_secret_basic` or `client_secret_post`. |
+| `oauth2.client-authentication-method` | `client_secret_basic` | `client_secret_basic`, `client_secret_post`, `private-key-jwt`, `client-assertion` or `tls-client-auth`, see [Authenticating without a secret](#authenticating-without-a-secret). The names are accepted with `-` or `_`. |
+| `oauth2.private-key-jwt.private-key` | | The RSA or EC private key the client assertion is signed with, PEM: its location (`file:/etc/ssf/receiver.key` or a plain path) or the PEM content. Required with `private-key-jwt`. |
+| `oauth2.private-key-jwt.private-key-password` | | The password of the key, if it is encrypted. |
+| `oauth2.private-key-jwt.key-id` | | The `kid` of the client assertion; none is sent when not set. |
+| `oauth2.private-key-jwt.algorithm` | by the key | `RS256` for an RSA key (or `RS384`, `RS512`, `PS256`, `PS384`, `PS512`), `ES256`, `ES384` or `ES512` by the curve of an EC key. |
+| `oauth2.private-key-jwt.audience` | the token endpoint | The `aud` of the client assertion, for an authorization server that expects its issuer there. |
+| `oauth2.client-assertion.file` | | The file with the JWT of the platform, read for every token request; without it the `client_assertion_provider=` given to `Receiver` provides the JWT. |
 | `oauth2.expiry-safety-window` | `30s` | How long before its expiry an access token is renewed, at most a quarter of its lifetime. |
 | `oauth2.additional-parameters.<name>` | | Form parameters sent with the token request in addition to the grant. |
 | `stream.management` | `none` | `receiver` makes the application create or update its stream on startup. |
@@ -273,15 +374,17 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `poll.max-events` | `100` | SETs per request. |
 | `poll.long-polling` | `false` | Keep one request outstanding that the transmitter holds until SETs are available, instead of polling every `interval`. |
 | `poll.long-polling-hold` | `30s` | How long the transmitter holds a long poll request, agreed with it; the request waits that long plus a margin. |
+| `poll.allow-empty-response` | `false` | Takes a poll response with an empty body or without `sets` for one without SETs, for a transmitter that answers that way against RFC 8936, section 2.3; such an answer fails the poll otherwise. |
 | `poll.rate-limit.fallback-backoff` | `0s` | Pause after a `429` without `Retry-After`; `0s` means the next poll comes at the regular interval. |
 | `poll.rate-limit.max-backoff` | `5m` | Longest pause a `Retry-After` header or the fallback can cause. |
-| `set-validation.accepted-algorithms` | `RS256` | JWS algorithms accepted for SETs; asymmetric ones only (`RS*`, `PS*`, `ES*`, `EdDSA`). |
-| `set-validation.min-rsa-key-size` | `2048` | `0` disables the check. |
+| `set-validation.accepted-algorithms` | `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES384`, `ES512` | JWS algorithms accepted for SETs; asymmetric ones only (`RS*`, `PS*`, `ES*`, `EdDSA`). `ES256` and `EdDSA`, on 256-bit elliptic curves, are being deprecated for JOSE and accepted only when listed, with a warning. |
+| `set-validation.min-rsa-key-size` | `2048` | `0` disables the check; `3072` where the transmitter signs with such a key. |
 | `set-validation.require-type-header` | `true` | Requires `typ: secevent+jwt`. |
 | `set-validation.subject-compatibility` | `strict` | Requires the top-level `sub_id` claim of SSF 1.0. `legacy` accepts SETs of transmitters following earlier drafts, which put the subject into the event. |
 | `set-validation.clock-skew` | `1m` | Tolerance for `iat` in the future. |
 | `set-validation.allow-any-audience` | `false` | Accepts SETs with any `aud` when no audience is configured or known from a stream. For a transmitter that sends no `aud` only; with it the receiver also accepts SETs the transmitter issued for other receivers. |
-| `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver.push_endpoint_path`). |
+| `push.endpoint-path` | `/ssf/push` | Where the application mounts the push endpoint (`Receiver.push_endpoint_path`). At `easyssf.receiver.push` only. |
+| `push.endpoints` | `shared` | `shared`: one endpoint for all transmitters; `per-transmitter`: one for each at the endpoint path followed by its name; `both`. See [A push endpoint per transmitter](#a-push-endpoint-per-transmitter). At `easyssf.receiver.push` only. |
 | `push.expected-auth-header` | | Exact `Authorization` header value the transmitter must send. |
 | `push.delivery-endpoint-url` | | How the transmitter reaches the push endpoint, for a stream managed by the receiver. |
 | `understood-subject-members` | `user, session, device, application, tenant, org_unit, group` | The members of a complex subject the application interprets; a SET with a member the transmitter declared critical that is not listed is rejected. |
@@ -298,7 +401,7 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `dedup.retention` | `168h` | How long a database store remembers a processed SET. |
 | `revocation.enabled` | `true` | Record revocations and reject tokens of revoked sessions and users. |
 | `revocation.session-event-types` | `CaepSessionRevoked` | Events that revoke the session they name, or the user if they name none. |
-| `revocation.user-event-types` | | Events that revoke the user they name, session or not; `CaepCredentialChange` for cookie sessions. |
+| `revocation.user-event-types` | | Events that revoke all tokens of the user they name issued up to the event, also when the subject names a session as well (a subject that only names a session revokes that); `CaepCredentialChange` or `RiscAccountDisabled` for instance. |
 | `revocation.ttl` | `24h` | How long a revocation is remembered; at least the longest access token or cookie lifetime, or a revoked token is accepted again once the revocation is forgotten. |
 | `session-termination.enabled` | `true` | End server-side sessions through the `session_terminator=` given to `Receiver`. |
 | `session-termination.session-event-types` | `CaepSessionRevoked` | Events that terminate the session (or user sessions) of their subject. |
@@ -324,7 +427,7 @@ from easyssf.receiver import TokenClaims
 
 receiver = Receiver(config, handlers=[audit])
 app = FastAPI(lifespan=receiver_lifespan(receiver))  # start() on startup, stop() on shutdown
-app.include_router(push_router_for(receiver))  # POST easyssf.receiver.push.endpoint-path
+app.include_router(push_router_for(receiver))  # POST easyssf.receiver.push.endpoint-path, see push.endpoints
 app.include_router(health_router(receiver))  # GET /health, 503 when unhealthy
 
 
@@ -352,9 +455,16 @@ optional JSON body. The processing is shielded from the request's cancellation, 
 that disconnects does not cancel the handlers:
 
 ```python
-response = await receiver.push_handler.handle(request.headers.get("authorization"), await request.body())
+authorization = request.headers.get("authorization")
+refused = receiver.push_handler.authenticate(authorization)
+if refused is not None:
+    ...  # send refused.status and refused.body without reading the body of the request
+response = await receiver.push_handler.handle(authorization, await request.body())
 # send response.status and, if not None, response.body as application/json with Content-Language: en
 ```
+
+`authenticate` is optional, `handle` checks the header as well: called before the body is read, it
+keeps a caller without the expected header from making the endpoint read up to 256 KiB.
 
 `easyssf.receiver.asgi.push_app` and `easyssf.receiver.wsgi.push_wsgi_app` do exactly that as a
 raw ASGI or WSGI application. Assembling the parts by hand reads like the plain Java section of
@@ -385,17 +495,18 @@ dispatches with `dispatch_caep_event` when it wants to.
 ### Ending sessions
 
 An application whose sessions are not access tokens (an OIDC client with a session cookie) gives
-the receiver a `SessionTerminator` over its session store; `subject_matches` compares the subject
-of an event with the claims of the ID token a user logged in with:
+the receiver a `SessionTerminator` over its session store; `subject_matches_within` compares the
+subject of an event with the claims of the ID token a user logged in with, among the sessions of
+users of the issuers the transmitter of the event is responsible for:
 
 ```python
-from easyssf.receiver import subject_matches
+from easyssf.receiver import subject_matches_within
 
 
-async def terminate_sessions(subject):
+async def terminate_sessions(subject, issuers):
     ended = 0
     for session_id, session in sessions.items():
-        if subject_matches(subject, session.id_token_claims, session.username):
+        if subject_matches_within(subject, session.id_token_claims, session.username, issuers=issuers):
             sessions.end(session_id)
             ended += 1
     return ended
@@ -403,6 +514,14 @@ async def terminate_sessions(subject):
 
 receiver = Receiver(config, session_terminator=terminate_sessions)
 ```
+
+The `issuers` are those of [the transmitter of the event](#the-issuers-of-a-transmitter). An event
+whose subject names another issuer does not reach the terminator; for the subjects that name none
+(an email address, a session or opaque identifier, a `scim` resource) `subject_matches_within`
+only matches claims whose `iss` is one of them, so a session of a login that does not tell its
+issuer is not ended. Pass them on: with `subject_matches`, which matches whatever the issuer, a
+transmitter ends the sessions of the users of another identity provider. A terminator that takes
+the subject only, as before 0.9.0, is refused with a `TypeError` when the receiver is built.
 
 `easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
 ends the session named, `CaepCredentialChange` all sessions of the user) and how a `scim` subject
@@ -466,7 +585,32 @@ await eventually(lambda: len(transmitter.acknowledged_sets) == 1, timeout=5, wha
 rejected token, `transmitter.set_long_poll_hold(delta)` a transmitter that holds long polls,
 `client_for(a, b)` routes to several transmitters, `generate_key(1024, "weak")` makes keys a
 receiver has to reject, `sign` and `sign_with` sign claims with any key and algorithm, `unsigned`
-makes an `alg: none` token.
+makes an `alg: none` token. `transmitter.publish_jwks` publishes keys of any type, for a
+transmitter that does not sign with RSA, and `transmitter.push_authorization_header(stream_id)`
+returns the `Authorization` header the receiver set for a stream, which the stream configurations
+the transmitter returns do not contain.
+
+The client authenticates with `CLIENT_SECRET` by default. For a receiver that authenticates
+without a secret, `transmitter.require_private_key_jwt(public_key)` makes the token endpoint
+verify a signed assertion (`private_key_jwt`), and
+`transmitter.require_client_assertion(issuer, subject, issuer_key)` one that a platform issued,
+such as a Kubernetes service account token, which `transmitter.sign_client_assertion` makes.
+Mutual TLS needs a handshake, which the in-process client does not have: serve the transmitter
+over TLS on a loopback port and name the certificate of the client:
+
+```python
+from easyssf.testing import TestTransmitter, new_tls_identity
+
+transmitter = TestTransmitter()
+client_identity = new_tls_identity("receiver")
+transmitter.require_client_certificate(client_identity)
+async with await transmitter.start_tls(new_tls_identity("transmitter", transmitter.host), client_identity) as server:
+    receiver = Receiver(config, http_client=server.client(client_identity))  # presents the certificate
+```
+
+The transmitter keeps its issuer, issues its token to that certificate only and accepts the token
+at the stream management and poll endpoints only with it (RFC 8705, sections 2 and 3).
+`transmitter.client_authentication_failures()` tells why a client was refused.
 
 A SET of your own is built with `new_set` and signed with `easyssf.core.signing`, which the test
 transmitter uses too (`transmitter.signer`):
@@ -511,7 +655,7 @@ EASYSSF_CONFORMANCE_TESTS=true uv run pytest conformance/tests/test_plans.py -v
 ```
 
 See [`conformance/README.md`](conformance/README.md) for the plans, the suite image
-(`release-v5.3.2`, pinned by digest, the same as in the Java, Go, .NET and Rust repositories) and
+(`release-v5.3.5`, pinned by digest, the same as in the Java, Go, .NET and Rust repositories) and
 manual runs against a suite of your own.
 
 ## Not included (yet)

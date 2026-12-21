@@ -30,6 +30,7 @@ __all__ = [
     "describe_subject",
     "subject_matches",
     "subject_matches_with",
+    "subject_matches_within",
 ]
 
 DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES: Final[tuple[str, ...]] = ("CaepCredentialChange",)
@@ -41,17 +42,25 @@ _logger = logging.getLogger("easyssf.receiver.session")
 @runtime_checkable
 class SessionTerminator(Protocol):
     """Terminates the local sessions of a subject. Implement it over the session store of the
-    application; :func:`subject_matches` tells which sessions belong to the subject. A plain
-    callable, sync or async, is a terminator too: see :func:`as_session_terminator`."""
+    application; :func:`subject_matches_within` tells which sessions belong to the subject. A
+    plain callable, sync or async, is a terminator too: see :func:`as_session_terminator`."""
 
-    async def terminate_sessions(self, subject: Subject) -> int:
-        """Terminates the sessions that belong to the given subject: the session with the
-        subject's session identifier if it has one, otherwise all sessions of its user. Returns
-        the number of terminated sessions."""
+    async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
+        """Terminates the sessions that belong to the given subject among those of users of the
+        given issuers: the session with the subject's session identifier if it has one, otherwise
+        all sessions of its user. Returns the number of terminated sessions.
+
+        ``issuers`` are the issuers the transmitter of the event is responsible for
+        (:attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`).
+        Where sessions of users of several issuers exist, of several identity providers or
+        tenants, only sessions of these issuers may be terminated: a subject that names no issuer,
+        an email address or a session identifier for instance, otherwise ends the sessions of a
+        user of another issuer as well. :func:`subject_matches_within` matches within issuers.
+        """
         ...
 
 
-SessionTerminatorCallable: TypeAlias = Callable[[Subject], "int | Awaitable[int]"]
+SessionTerminatorCallable: TypeAlias = Callable[[Subject, Sequence[str]], "int | Awaitable[int]"]
 """A session terminator written as a function: ``async def`` is awaited, a sync ``def`` runs in
 a worker thread through ``asyncio.to_thread``."""
 
@@ -65,19 +74,27 @@ class SessionTerminatorFunc:
     it returned an awaitable).
 
     Args:
-        func: the callable, taking the :class:`~easyssf.core.Subject` and returning the number of
-            terminated sessions.
+        func: the callable, taking the :class:`~easyssf.core.Subject` and the issuers the
+            transmitter of the event is responsible for, and returning the number of terminated
+            sessions.
+
+    Raises:
+        TypeError: the callable does not take the subject and the issuers, as one written for
+            easyssf 0.8 does, which took the subject only.
     """
 
     __slots__ = ("_func", "_is_async")
 
     def __init__(self, func: SessionTerminatorCallable) -> None:
+        _check_takes_issuers(func)
         self._func = func
         self._is_async = inspect.iscoroutinefunction(func)
 
-    async def terminate_sessions(self, subject: Subject) -> int:
+    async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
         """Calls the function, in a worker thread if it is sync."""
-        result = self._func(subject) if self._is_async else await asyncio.to_thread(self._func, subject)
+        result = (
+            self._func(subject, issuers) if self._is_async else await asyncio.to_thread(self._func, subject, issuers)
+        )
         if inspect.isawaitable(result):
             result = await result
         return int(result)
@@ -87,11 +104,31 @@ class SessionTerminatorFunc:
         return f"SessionTerminatorFunc({name})"
 
 
+def _check_takes_issuers(func: Callable[..., object]) -> None:
+    """Refuses a terminator that takes the subject only, as one written for easyssf 0.8 does: it
+    would fail with the first event, or match subjects without issuer across issuers."""
+    try:
+        inspect.signature(func).bind(None, ())
+    except TypeError as error:
+        raise TypeError(
+            "a session terminator takes the subject and the issuers the transmitter is responsible for, "
+            f"terminate_sessions(subject, issuers): {error}"
+        ) from error
+    except ValueError:
+        pass  # a callable without a signature to inspect is taken at its word
+
+
 def as_session_terminator(terminator: SessionTerminator | SessionTerminatorCallable) -> SessionTerminator:
     """The given terminator as a :class:`SessionTerminator`: an object with an async
     ``terminate_sessions`` method as it is, a sync or async callable wrapped in a
-    :class:`SessionTerminatorFunc`."""
+    :class:`SessionTerminatorFunc`.
+
+    Raises:
+        TypeError: for something that is neither, and for a terminator that does not take the
+            issuers, as one written for easyssf 0.8 does, which took the subject only.
+    """
     if isinstance(terminator, SessionTerminator):
+        _check_takes_issuers(terminator.terminate_sessions)
         return terminator
     if not callable(terminator):
         raise TypeError(
@@ -107,6 +144,11 @@ class SessionTerminationHandler:
     Session events (by default CAEP session-revoked) terminate the session named by the event, or
     all sessions of its user if it names no session. User events (by default CAEP
     credential-change) always terminate all sessions of the user.
+
+    Only sessions of users of the issuers the transmitter is responsible for are terminated
+    (:attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`):
+    an event whose subject names another issuer is ignored, and the :class:`SessionTerminator` is
+    given the issuers for the subjects that name none.
 
     Args:
         terminator: the :class:`SessionTerminator` of the application, or a sync or async callable
@@ -162,7 +204,22 @@ class SessionTerminationHandler:
                 extra={"event": alias, "jti": context.event_token.jti},
             )
             return
-        terminated = await self._terminator.terminate_sessions(subject)
+        issuer = _issuer_of(subject)
+        if issuer and not context.is_subject_issuer(issuer):
+            # the signature of the SET proves who sent it, not that the sender is responsible for
+            # the subject
+            self._log.warning(
+                "event names a subject of an issuer the transmitter is not responsible for, no sessions were "
+                "terminated",
+                extra={
+                    "event": alias,
+                    "jti": context.event_token.jti,
+                    "issuer": issuer,
+                    "transmitter": context.event_token.issuer,
+                },
+            )
+            return
+        terminated = await self._terminator.terminate_sessions(subject, context.subject_issuers)
         self._log.info(
             "terminated session(s)",
             extra={"event": alias, "terminated": terminated, "subject": describe_subject(subject)},
@@ -170,6 +227,15 @@ class SessionTerminationHandler:
 
     def __repr__(self) -> str:
         return f"SessionTerminationHandler({self._terminator!r})"
+
+
+def _issuer_of(subject: Subject) -> str:
+    """The issuer the subject names: the one of its session or, as a session belongs to its user,
+    of the user; ``""`` if it names none."""
+    session = subject.session
+    if session is not None and session.issuer:
+        return session.issuer
+    return subject.issuer
 
 
 def describe_subject(subject: Subject) -> str:
@@ -202,6 +268,11 @@ def subject_matches(subject: Subject, claims: Claims, name: str = "") -> bool:
     A ``scim`` identifier (RFC 9967) names a resource of a SCIM service provider, whose
     identifiers an OpenID Provider may or may not share; it is matched with the
     :data:`DEFAULT_SCIM_ATTRIBUTE_CLAIMS`, see :func:`subject_matches_with`.
+
+    Most identifiers name no issuer: an email address, a phone number, a session or opaque
+    identifier and a SCIM resource match a user of any issuer. Where users of several issuers log
+    in, use :func:`subject_matches_within` with the issuers the transmitter of the event is
+    responsible for.
     """
     return subject_matches_with(subject, claims, name, DEFAULT_SCIM_ATTRIBUTE_CLAIMS)
 
@@ -214,6 +285,28 @@ def subject_matches_with(
     pair does. A SCIM attribute that is multi-valued, such as ``emails``, matches if any of its
     values (the ``value`` of each entry) does. Values compared with the ``email`` claim match
     ignoring case, all others exactly."""
+    return subject_matches_within(subject, claims, name, scim_attribute_claims, None)
+
+
+def subject_matches_within(
+    subject: Subject,
+    claims: Claims,
+    name: str = "",
+    scim_attribute_claims: Iterable[tuple[str, str]] | None = None,
+    issuers: Sequence[str] | None = None,
+) -> bool:
+    """:func:`subject_matches_with` within the issuers the transmitter of the event is responsible
+    for (:attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`,
+    what a :class:`SessionTerminator` is given): the subject only matches claims whose ``iss`` is
+    one of them, so claims without an ``iss`` never match. ``None`` for ``issuers`` matches
+    whatever the issuer; an empty sequence matches nothing. ``scim_attribute_claims`` are the
+    :data:`DEFAULT_SCIM_ATTRIBUTE_CLAIMS` if ``None``."""
+    if scim_attribute_claims is None:
+        scim_attribute_claims = DEFAULT_SCIM_ATTRIBUTE_CLAIMS
+    if issuers is not None:
+        claims_issuer = _claim_string(claims, "iss")
+        if not claims_issuer or claims_issuer not in issuers:
+            return False
     session_id = _claim_string(claims, "sid")
     user_subject = _claim_string(claims, "sub") or name
     session = subject.session

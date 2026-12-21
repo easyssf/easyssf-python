@@ -24,10 +24,21 @@ from .authorizer import (
     RetryOptions,
     StaticHeaders,
 )
+from .clientauth import (
+    ClientAssertionCallable,
+    ClientAssertionProvider,
+    FileClientAssertionProvider,
+    load_private_key,
+)
 from .config import (
+    CLIENT_ASSERTION,
     CONFIGURATION_SECTION,
     DEFAULT_TRANSMITTER_NAME,
+    PRIVATE_KEY_JWT,
+    PUSH_ENDPOINTS_PER_TRANSMITTER,
+    PUSH_ENDPOINTS_SHARED,
     STREAM_MANAGEMENT_RECEIVER,
+    TLS_CLIENT_AUTH,
     ReceiverConfig,
     TransmitterConfig,
 )
@@ -46,7 +57,7 @@ from .jwks import JWK_SET_ACCEPT, HttpJwkSetSource
 from .metrics import Metrics, NoopMetrics
 from .poll import InMemoryPollAckStore, PollAckStore, PollEndpoint, Poller, PollerOptions, fixed_poll_endpoint
 from .processor import Processor, ProcessorOptions
-from .push import PushHandler
+from .push import PushEndpoint, PushHandler
 from .revocation import (
     DEFAULT_SESSION_EVENT_TYPES,
     InMemoryTokenRevocationStore,
@@ -156,7 +167,13 @@ class Receiver:
         session_terminator: ends the server-side sessions of the application when a session event
             arrives, see :class:`~easyssf.receiver.session.SessionTerminationHandler` and
             ``easyssf.receiver.session-termination``; a
-            :class:`~easyssf.receiver.session.SessionTerminator` or a sync or async callable.
+            :class:`~easyssf.receiver.session.SessionTerminator` or a sync or async callable that
+            takes the subject and the issuers the transmitter is responsible for.
+        client_assertion_provider: provides the JWT the receiver authenticates with at the token
+            endpoint, for a transmitter with ``oauth2.client-authentication-method =
+            client-assertion`` and no ``oauth2.client-assertion.file``; a
+            :class:`~easyssf.receiver.clientauth.ClientAssertionProvider` or a sync or async
+            callable.
         transmitter_customizers: replace parts of any transmitter before the receiver is
             assembled, see :data:`TransmitterCustomizer`.
         logger: where the receiver logs; ``easyssf.receiver`` by default.
@@ -179,6 +196,7 @@ class Receiver:
         revocation_store: TokenRevocationStore | None = None,
         poll_ack_store: PollAckStore | None = None,
         session_terminator: SessionTerminator | SessionTerminatorCallable | None = None,
+        client_assertion_provider: ClientAssertionProvider | ClientAssertionCallable | None = None,
         transmitter_customizers: Sequence[TransmitterCustomizer] = (),
         logger: logging.Logger | None = None,
     ) -> None:
@@ -211,6 +229,7 @@ class Receiver:
         self._by_issuer: dict[str, Transmitter] = {}
         self._started = False
         self._closed = False
+        self._assertions = client_assertion_provider
 
         self._dedup: JtiDedupStore | None = None
         if config.dedup.enabled:
@@ -243,6 +262,7 @@ class Receiver:
                 stream_verifications=self._stream_verification,
                 understood_subject_members=_non_empty(config.understood_subject_members, MEMBERS),
                 critical_subject_members=self._critical_subject_members,
+                subject_issuers=self._subject_issuers,
                 claim_renewal=claim_renewal,
             ),
         )
@@ -303,6 +323,8 @@ class Receiver:
         does in .NET and ``transmitter_builder`` in Rust."""
         try:
             return self._build(name, config)
+        except ConfigurationError:
+            raise
         except (UriPolicyError, ValueError) as error:
             raise ConfigurationError([f"transmitter {name}: {error}"]) from error
 
@@ -340,7 +362,7 @@ class Receiver:
                 extra={"transmitter": described},
             )
 
-        tokens = self._token_provider(config, timeout, max_response_size, policy)
+        tokens = self._token_provider(prefix, config, timeout, max_response_size, policy)
         authorizer = Authorizers(headers, BearerToken(tokens))
         stream = ReceiverStream()
         stream_client = StreamClient(
@@ -365,6 +387,7 @@ class Receiver:
             verification=verification,
             auto_start_polling=config.poll.auto_startup,
             push_authorization_header=config.push.expected_auth_header.strip(),
+            subject_issuers=[issuer.strip() for issuer in config.subject_issuers if issuer.strip()],
         )
 
         # the keys: fetched like the metadata, with the configured headers but no token (the keys
@@ -412,6 +435,7 @@ class Receiver:
         verifier_options = replace(
             default_verifier_options(),
             clock=self._clock,
+            logger=self._log,
             min_rsa_key_size=config.set_validation.min_rsa_key_size,
             require_type_header=config.set_validation.require_type_header,
             clock_skew=config.set_validation.clock_skew,
@@ -486,7 +510,7 @@ class Receiver:
         return transmitter
 
     def _token_provider(
-        self, config: TransmitterConfig, timeout: timedelta, max_response_size: int, policy: UriPolicy
+        self, prefix: str, config: TransmitterConfig, timeout: timedelta, max_response_size: int, policy: UriPolicy
     ) -> TokenProvider:
         token = config.transmitter_access_token.strip()
         if token:
@@ -504,14 +528,63 @@ class Receiver:
             timeout=timeout,
             max_response_size=max_response_size,
             clock=self._clock,
+            logger=self._log,
         )
-        return ClientCredentialsTokenProvider(
-            self._client, config.oauth2.token_uri, config.oauth2.client_id, config.oauth2.client_secret, options
-        )
+        token_uri = config.oauth2.token_uri
+        client_id = config.oauth2.client_id.strip()
+        method = config.oauth2.authentication_method
+        if method == TLS_CLIENT_AUTH:
+            # the certificate is the one of the HTTP client, http_client
+            return ClientCredentialsTokenProvider.with_tls_client_authentication(
+                self._client, token_uri, client_id, options
+            )
+        if method == CLIENT_ASSERTION:
+            assertions = self._assertions
+            file = config.oauth2.client_assertion.file.strip()
+            if file:
+                # the file may appear later, it is read with every token request
+                assertions = FileClientAssertionProvider(file)
+            if assertions is None:
+                raise ConfigurationError(
+                    [
+                        f"{prefix}oauth2.client-assertion.file: The file with the client assertion or a "
+                        "client_assertion_provider of the receiver is required for "
+                        f"{prefix}oauth2.client-authentication-method = client-assertion"
+                    ]
+                )
+            return ClientCredentialsTokenProvider.with_client_assertion(
+                self._client, token_uri, client_id, assertions, options
+            )
+        if method == PRIVATE_KEY_JWT:
+            jwt = config.oauth2.private_key_jwt
+            try:
+                # never the value in a message: it may be the key itself
+                key = load_private_key(jwt.private_key, jwt.private_key_password or None)
+            except (OSError, ValueError) as error:
+                reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+                raise ConfigurationError(
+                    [f"{prefix}oauth2.private-key-jwt.private-key: The private key could not be read: {reason}"]
+                ) from None
+            options = replace(
+                options,
+                client_assertion_algorithm=jwt.algorithm.strip(),
+                client_assertion_audience=jwt.audience,
+            )
+            try:
+                return ClientCredentialsTokenProvider.with_private_key_jwt(
+                    self._client, token_uri, client_id, key, key_id=jwt.key_id, options=options
+                )
+            except ValueError as error:
+                raise ConfigurationError([f"{prefix}oauth2.private-key-jwt: {error}"]) from error
+        return ClientCredentialsTokenProvider(self._client, token_uri, client_id, config.oauth2.client_secret, options)
 
     def _critical_subject_members(self, issuer: str) -> Sequence[str]:
         transmitter = self._by_issuer.get(issuer)
         return transmitter.critical_subject_members if transmitter is not None else []
+
+    def _subject_issuers(self, issuer: str) -> Sequence[str]:
+        transmitter = self._by_issuer.get(issuer)
+        return transmitter.subject_issuers if transmitter is not None else ()
 
     def _stream_verification(self, issuer: str) -> Callable[[EventContext], None] | None:
         transmitter = self._by_issuer.get(issuer)
@@ -567,9 +640,49 @@ class Receiver:
 
     @property
     def push_handler(self) -> PushHandler:
-        """The push endpoint; mount it at :attr:`push_endpoint_path` with
-        :func:`easyssf.receiver.asgi.push_app` or :func:`easyssf.receiver.wsgi.push_wsgi_app`."""
+        """The push endpoint for all transmitters; mount it at :attr:`push_endpoint_path` with
+        :func:`easyssf.receiver.asgi.push_app` or :func:`easyssf.receiver.wsgi.push_wsgi_app`. It
+        is there whatever ``easyssf.receiver.push.endpoints`` says: :attr:`push_endpoints` are the
+        endpoints that setting asks for."""
         return self._push
+
+    def push_handler_for(self, name: str) -> PushEndpoint | None:
+        """The push endpoint of the transmitter with the given name alone, ``None`` if there is no
+        such transmitter or it does not deliver by push: it accepts only the SETs and the
+        ``Authorization`` header of that transmitter, and checks the header before the body is
+        read. :attr:`push_endpoints` has it at :attr:`push_endpoint_path` followed by the name."""
+        transmitter = self.transmitter(name)
+        if transmitter is None or transmitter.poller is not None:
+            return None
+        return self._push.for_transmitter(transmitter.issuer)
+
+    @property
+    def push_endpoints(self) -> dict[str, PushEndpoint]:
+        """The push endpoints ``easyssf.receiver.push.endpoints`` asks for, by their path: with
+        ``shared``, the default, the endpoint for all transmitters at :attr:`push_endpoint_path`;
+        with ``per-transmitter``, an endpoint for every transmitter that delivers by push at
+        :attr:`push_endpoint_path` followed by its name, ``/ssf/push/default`` and
+        ``/ssf/push/<name>``; with ``both``, all of them. Serve them with
+        :func:`easyssf.receiver.asgi.push_endpoints_app` or
+        :func:`easyssf.receiver.wsgi.push_endpoints_wsgi_app`, which answer any other path with
+        404, or mount each with the router of a framework.
+
+        The endpoint of a transmitter checks the ``expected-auth-header`` of that transmitter
+        before it reads the body, which the shared endpoint of a receiver with several
+        transmitters cannot, and rejects a valid SET of another transmitter of the receiver with
+        ``invalid_issuer``."""
+        mode = self._config.push.push_endpoints
+        shared = self._config.push.endpoint_path
+        endpoints: dict[str, PushEndpoint] = {}
+        if mode != PUSH_ENDPOINTS_PER_TRANSMITTER:
+            endpoints[shared] = self._push
+        if mode != PUSH_ENDPOINTS_SHARED:
+            below = shared.rstrip("/") + "/"
+            for transmitter in self._transmitters:
+                endpoint = self.push_handler_for(transmitter.name)
+                if endpoint is not None:
+                    endpoints[below + transmitter.name] = endpoint
+        return endpoints
 
     @property
     def push_endpoint_path(self) -> str:
@@ -740,7 +853,10 @@ class _LateBoundVerifier:
     __slots__ = ("verifier",)
 
     def __init__(self) -> None:
-        self.verifier: Verifier | None = None
+        self.verifier: IssuerRoutingVerifier | None = None
+
+    def knows_issuer(self, issuer: str) -> bool:
+        return self.verifier is not None and self.verifier.knows_issuer(issuer)
 
     async def verify(self, encoded_set: str) -> EventToken:
         if self.verifier is None:

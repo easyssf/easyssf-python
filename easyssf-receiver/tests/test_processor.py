@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import pytest
 
-from easyssf.core import Claims, DeliveryMethod, EventToken, EventTypes
+from easyssf.core import Claims, DeliveryMethod, EventToken, EventTypes, new_jti
 from easyssf.core.subjects import complex_members, complex_subject, iss_sub, opaque
 from easyssf.receiver.dedup import InMemoryJtiDedupStore, JtiClaim, JtiClaimState
 from easyssf.receiver.errors import ErrorCode, HandlingError, InProgressError, RejectedError, StoreError
@@ -397,3 +397,50 @@ def token_of(encoded_set: str) -> EventToken:
     token = EventToken.from_claims(unverified_payload(encoded_set))
     assert token is not None
     return token
+
+
+async def test_issuer_of_a_rejected_set_is_only_reported_if_it_is_a_transmitter_of_the_receiver():
+    transmitter = TestTransmitter()
+    metrics = RecordingMetrics()
+    p = Processor(verifier(transmitter), None, ProcessorOptions(metrics=metrics))
+    # rejected, of the transmitter: its issuer
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+    with pytest.raises(RejectedError) as rejected:
+        await p.process(transmitter.sign_set(claims), PUSH)
+    assert rejected.value.code == ErrorCode.INVALID_AUDIENCE
+    # rejected, with an issuer anyone can make up: no transmitter
+    claims["iss"] = "https://made-up.example/" + new_jti()
+    with pytest.raises(RejectedError) as rejected:
+        await p.process(transmitter.sign_set(claims), PUSH)
+    assert rejected.value.code == ErrorCode.INVALID_ISSUER
+    with pytest.raises(RejectedError):
+        await p.process("garbage", PUSH)
+    assert [counted[0] for counted in metrics.sets] == [transmitter.issuer, "", ""]
+
+
+async def test_verifier_that_does_not_know_its_issuers_counts_rejected_sets_for_no_transmitter():
+    transmitter = TestTransmitter()
+    metrics = RecordingMetrics()
+    inner = verifier(transmitter)
+
+    class Wrapping:
+        async def verify(self, encoded_set: str) -> EventToken:
+            return await inner.verify(encoded_set)
+
+    p = Processor(Wrapping(), None, ProcessorOptions(metrics=metrics))
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+    with pytest.raises(RejectedError):
+        await p.process(transmitter.sign_set(claims), PUSH)
+    assert metrics.sets[0][0] == ""
+
+
+async def test_handlers_are_told_the_issuers_the_transmitter_is_responsible_for():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    idp = "https://idp.example"
+    p = processor(transmitter, recorder, options=ProcessorOptions(subject_issuers=lambda issuer: [idp]))
+    await p.process(transmitter.set("CaepSessionRevoked", alice(transmitter)), POLL)
+    assert recorder.contexts[0].subject_issuers == (transmitter.issuer, idp)
+    assert recorder.contexts[0].delivery_method is POLL

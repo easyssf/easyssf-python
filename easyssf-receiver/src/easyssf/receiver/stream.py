@@ -11,7 +11,7 @@ import json
 import logging
 import secrets
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -27,16 +27,19 @@ from easyssf.core import (
     StreamStatus,
     TransmitterMetadata,
     event_types,
+    object_member,
     parse_claims,
     string_member,
 )
 
 from .authorizer import Authorizer, BearerToken, Endpoint, RetryOptions
-from .errors import EasyssfError, ErrorCode, RejectedError, _find
+from .errors import Clock, EasyssfError, ErrorCode, RejectedError, _find, system_clock
 from .event import EventContext
 from .transmitter import MetadataResolver, TokenProvider, UriPolicy, exchange
 
 __all__ = [
+    "DEFAULT_PENDING_STATE_LIFETIME",
+    "MAX_PENDING_VERIFICATION_STATES",
     "MAX_STREAM_RETRY_DELAY",
     "IssuerMismatchError",
     "ReceiverStream",
@@ -47,6 +50,7 @@ __all__ = [
     "StreamRegistrarState",
     "StreamVerification",
     "changes_for",
+    "has_desired_authorization_header",
     "has_desired_delivery",
     "has_desired_events",
     "stream_status_of",
@@ -59,10 +63,23 @@ MAX_STREAM_RETRY_DELAY: Final = timedelta(seconds=30)
 
 _DEFAULT_RETRY_DELAY: Final = timedelta(seconds=1)
 
+DEFAULT_PENDING_STATE_LIFETIME: Final = timedelta(minutes=5)
+"""How long the answer to a verification request is waited for unless
+:attr:`StreamVerification.pending_state_lifetime` says otherwise."""
+
+MAX_PENDING_VERIFICATION_STATES: Final = 100
+"""How many verification requests are waited for at a time; with one more, the one that was sent
+first is forgotten, as it is the least likely to be answered still."""
+
+_ERROR_MEMBERS: Final = ("err", "error", "description", "error_description")
+_MAX_ERROR_LENGTH: Final = 300
+
 
 class StreamError(EasyssfError):
     """A call to the stream management API of the transmitter failed: the transmitter could not
-    be called, or answered with an error status.
+    be called, or answered with an error status. The message of a call the transmitter refused
+    ends with the error code and description of its error document, not with the response body as
+    it is, which may echo the ``authorization_header`` of the push endpoint.
 
     Args:
         status: the HTTP status the transmitter answered with, 0 if it did not answer.
@@ -340,12 +357,39 @@ class StreamClient:
             raise StreamError(0, error, f"{method} {url} failed") from error
         if not response.successful:
             raise StreamError(
-                response.status, None, f"{method} {url} failed with status {response.status}: {response.text}"
+                response.status,
+                None,
+                f"{method} {url} failed with status {response.status}{_error_of(response.body, body)}",
             )
         return response.body
 
     def __repr__(self) -> str:
         return f"StreamClient({self._metadata.issuer!r})"
+
+
+def _error_of(response_body: bytes, request_body: Claims | None) -> str:
+    """What the transmitter says about a failed call, for the message of the error, which is
+    logged and shown by health checks. Only the error code and description of an error document
+    are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with ``err``
+    and ``description`` or with the ``error`` and ``error_description`` of OAuth 2.0), not the body
+    as it is: a transmitter that echoes the rejected stream configuration would put the
+    ``authorization_header`` of the push endpoint into the logs."""
+    try:
+        document = parse_claims(response_body)
+    except ValueError:
+        return ""
+    parts = [value.strip() for member in _ERROR_MEMBERS if isinstance(value := document.get(member), str)]
+    text = ", ".join(part for part in parts if part)
+    if not text:
+        return ""
+    result = ": " + text
+    if len(result) > _MAX_ERROR_LENGTH:
+        result = result[:_MAX_ERROR_LENGTH] + "..."
+    # a description may quote the request all the same
+    secret = string_member(object_member(request_body or {}, "delivery") or {}, "authorization_header")
+    if secret:
+        result = result.replace(secret, "***")
+    return result
 
 
 def _parse_stream(body: bytes) -> StreamConfiguration:
@@ -426,8 +470,14 @@ class StreamVerification:
 
     A verification event has to be about the stream of the receiver: its ``sub_id`` is an opaque
     identifier with the identifier of the stream. If it echoes a state, that has to be a state the
-    receiver sent with a verification request that was not answered yet. An event without state
-    was initiated by the transmitter and is accepted.
+    receiver sent with a verification request that was not answered yet, or was answered a moment
+    ago: the SET that answered it is delivered again when a handler failed on it. An event without
+    state was initiated by the transmitter and is accepted.
+
+    A verification request is waited for :attr:`pending_state_lifetime`, 5 minutes by default, and
+    at most :data:`MAX_PENDING_VERIFICATION_STATES` at a time. The states are kept in memory, so
+    with several instances the answer may arrive at another one than the instance that asked; that
+    instance must not reject the verification events that follow for good.
 
     Args:
         stream_id_provider: tells the identifier of the stream, ``""`` as long as it is not known;
@@ -437,6 +487,12 @@ class StreamVerification:
             not waiting for the answer to a verification request. By default such an event is
             accepted, since some transmitters add a state to the verification events they initiate
             themselves.
+        pending_state_lifetime: how long the answer to a verification request is waited for,
+            :data:`DEFAULT_PENDING_STATE_LIFETIME` if ``None`` or not positive. Afterwards its
+            state is forgotten: a verification event that echoes it is treated like one with a
+            state the receiver did not ask for, and the request no longer makes the receiver
+            reject events with another state.
+        clock: the clock the lifetime is measured by; the system clock by default.
         logger: where accepted unrequested states are logged; ``easyssf.receiver.stream`` by default.
     """
 
@@ -445,21 +501,48 @@ class StreamVerification:
         stream_id_provider: Callable[[], str] | None = None,
         *,
         reject_unrequested_state: bool = False,
+        pending_state_lifetime: timedelta | None = None,
+        clock: Clock = system_clock,
         logger: logging.Logger | None = None,
     ) -> None:
         self._stream_id = stream_id_provider if stream_id_provider is not None else _unknown_stream
-        self._pending: set[str] = set()
+        # the states of the verification requests not answered yet, with when they expire
+        self._pending: dict[str, datetime] = {}
+        # the states of the verification requests that were answered, with when they expire: the
+        # SET that answered a request is delivered again when a handler failed on it, or as a
+        # duplicate, and is not to be rejected for a state that was used up
+        self._answered: dict[str, datetime] = {}
         self.reject_unrequested_state = reject_unrequested_state
         """Rejects a verification event with a state when no verification request is pending."""
+        self.pending_state_lifetime = pending_state_lifetime
+        """How long the answer to a verification request is waited for;
+        :data:`DEFAULT_PENDING_STATE_LIFETIME` if ``None`` or not positive."""
+        self.clock = clock
+        """The clock the lifetime is measured by."""
         self.logger = logger if logger is not None else _log
         """Where accepted unrequested states are logged."""
 
     def new_state(self) -> str:
         """Creates a state for a verification request and remembers it until the verification
-        event that echoes it arrived."""
+        event that echoes it arrived, or until the :attr:`pending_state_lifetime` of the request
+        is over."""
         state = secrets.token_hex(16)
-        self._pending.add(state)
+        now = self._forget_expired()
+        _make_room(self._pending)
+        self._pending[state] = now + self._lifetime()
         return state
+
+    def _lifetime(self) -> timedelta:
+        lifetime = self.pending_state_lifetime
+        return lifetime if lifetime is not None and lifetime > timedelta(0) else DEFAULT_PENDING_STATE_LIFETIME
+
+    def _forget_expired(self) -> datetime:
+        """Removes the states whose lifetime is over and returns the time."""
+        now = self.clock()
+        for states in (self._pending, self._answered):
+            for state in [state for state, expiry in states.items() if expiry <= now]:
+                del states[state]
+        return now
 
     async def request_verification(self, client: StreamClient, stream_id: str) -> str:
         """Asks the transmitter to send a verification event on the stream through ``client``;
@@ -472,13 +555,15 @@ class StreamVerification:
         try:
             await client.request_verification(stream_id, state)
         except BaseException:
-            self._pending.discard(state)
+            self._pending.pop(state, None)
             raise
         return state
 
     @property
     def is_pending(self) -> bool:
-        """Whether a verification request was sent that has not been answered yet."""
+        """Whether a verification request was sent that has not been answered yet and is still
+        waited for."""
+        self._forget_expired()
         return bool(self._pending)
 
     def check(self, context: EventContext) -> None:
@@ -503,8 +588,14 @@ class StreamVerification:
         state = _string_of(payload.get("state"))
         if not state:
             return
+        now = self._forget_expired()
         if state in self._pending:
-            self._pending.discard(state)
+            del self._pending[state]
+            _make_room(self._answered)
+            self._answered[state] = now + self._lifetime()
+            return
+        if state in self._answered:
+            # the SET that answered the request, delivered again
             return
         if self._pending or self.reject_unrequested_state:
             raise RejectedError(
@@ -515,6 +606,12 @@ class StreamVerification:
 
 def _unknown_stream() -> str:
     return ""
+
+
+def _make_room(states: dict[str, datetime]) -> None:
+    """Removes the states that expire first until there is room for one more."""
+    while len(states) >= MAX_PENDING_VERIFICATION_STATES:
+        del states[min(states, key=lambda state: (states[state], state))]
 
 
 def _string_of(value: Any) -> str:
@@ -555,7 +652,9 @@ class StreamRegistrar:
     Either looks up a stream that was created at the transmitter by its identifier
     (:meth:`for_existing_stream`), or manages the stream itself (:meth:`for_managed_stream`): it
     reuses the stream the receiver already has at the transmitter, brings it in line with the
-    desired configuration, or creates it.
+    desired configuration, or creates it. The delivery of a push stream with an ``Authorization``
+    header is sent to the transmitter on every registration unless the transmitter returns that
+    very header, so that a changed header arrives.
 
     Listeners (:meth:`add_listener`) learn when the stream is registered;
     :meth:`~easyssf.receiver.transmitter.Transmitter.start` uses that to have the poller fetch right
@@ -764,7 +863,7 @@ class StreamRegistrar:
         for existing in streams:
             if not has_desired_delivery(existing, desired):
                 continue
-            if has_desired_events(existing, desired):
+            if has_desired_events(existing, desired) and has_desired_authorization_header(existing, desired):
                 return existing, "Using existing"
             return await self._client.update_stream(existing.stream_id, changes_for(desired)), "Updated"
         try:
@@ -807,6 +906,21 @@ def has_desired_delivery(stream: StreamConfiguration, desired: StreamConfigurati
     if stream.delivery_method_uri == POLL_URI:
         return True
     return stream.delivery_endpoint_url == desired.delivery_endpoint_url
+
+
+def has_desired_authorization_header(stream: StreamConfiguration, desired: StreamConfiguration) -> bool:
+    """Whether the transmitter is known to send the ``Authorization`` header the receiver expects
+    with a push (SSF 1.0, section 8.1.1, ``authorization_header`` of the delivery). A transmitter
+    that does not return the header, as it is a secret, leaves that open: the delivery is sent
+    again then, a header that was changed since the stream was created would otherwise never reach
+    the transmitter and every push would be answered with 401."""
+    want = _delivery_authorization_header(desired)
+    return want == "" or want == _delivery_authorization_header(stream)
+
+
+def _delivery_authorization_header(stream: StreamConfiguration) -> str:
+    header = (object_member(stream.claims, "delivery") or {}).get("authorization_header")
+    return header if isinstance(header, str) else ""
 
 
 def changes_for(desired: StreamConfiguration) -> Claims:

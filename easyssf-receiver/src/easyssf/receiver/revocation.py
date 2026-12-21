@@ -43,6 +43,9 @@ DEFAULT_SESSION_EVENT_TYPES: Final[tuple[str, ...]] = ("CaepSessionRevoked",)
 REVOKED_WWW_AUTHENTICATE: Final = 'Bearer error="invalid_token", error_description="The token was revoked"'
 """The ``WWW-Authenticate`` header of the 401 a revoked token is answered with (RFC 6750, 3.1)."""
 
+_MAX_CLEANUP_INTERVAL: Final = timedelta(minutes=1)
+"""How often the in-memory store goes through its revocations to remove the expired ones, at most."""
+
 _logger = logging.getLogger("easyssf.receiver.revocation")
 
 
@@ -121,6 +124,11 @@ class InMemoryTokenRevocationStore:
     content is lost on restart and not shared between instances. The methods do not await
     anything, so they are atomic on the event loop.
 
+    An expired revocation is no longer answered from the moment it expires. It is removed from
+    memory with a revocation that follows, at most once a minute (or once per ttl if that is
+    shorter): going through all revocations with every new one would make a burst of them take
+    quadratic time.
+
     Args:
         ttl: how long a revocation is kept, the maximum lifetime of an access token;
             :data:`DEFAULT_REVOCATION_TTL` if ``None`` or not positive.
@@ -130,18 +138,27 @@ class InMemoryTokenRevocationStore:
     def __init__(self, ttl: timedelta | None = None, clock: Clock | None = None) -> None:
         self._ttl = ttl if ttl is not None and ttl > timedelta(0) else DEFAULT_REVOCATION_TTL
         self._clock = clock if clock is not None else system_clock
+        self._cleanup_interval = min(self._ttl, _MAX_CLEANUP_INTERVAL)
+        self._next_cleanup = self._clock() + self._cleanup_interval
         self._sessions: dict[tuple[str, str], datetime] = {}  # expiry
         self._subjects: dict[tuple[str, str], _SubjectRevocation] = {}
 
     def __len__(self) -> int:
-        """The number of revocations kept, expired ones included until the next write."""
+        """The number of revocations in memory, the expired ones that were not removed yet
+        included (``Size`` of the Go port)."""
         return len(self._sessions) + len(self._subjects)
 
     def purge(self) -> None:
-        """Drops the revocations that expired. The store purges on every write as well."""
-        self._purge(self._clock())
+        """Drops the revocations that expired, now. The store does so on a write as well, at most
+        once a minute."""
+        now = self._clock()
+        self._next_cleanup = now
+        self._purge(now)
 
     def _purge(self, now: datetime) -> None:
+        if now < self._next_cleanup:
+            return
+        self._next_cleanup = now + self._cleanup_interval
         self._sessions = {key: expiry for key, expiry in self._sessions.items() if expiry > now}
         self._subjects = {key: revocation for key, revocation in self._subjects.items() if revocation.expires_at > now}
 
@@ -158,7 +175,9 @@ class InMemoryTokenRevocationStore:
         self._purge(now)
         key = (issuer, subject)
         existing = self._subjects.get(key)
-        if existing is not None and existing.revoked_at > revoked_at:
+        # an event delivered late must not shorten a more recent revocation; one that is expired
+        # does not count, it is only still there because expired ones are not removed every time
+        if existing is not None and existing.expires_at > now and existing.revoked_at > revoked_at:
             revoked_at = existing.revoked_at
         self._subjects[key] = _SubjectRevocation(revoked_at, now + self._ttl)
 
@@ -189,8 +208,14 @@ class TokenRevocationHandler:
 
     A session event that names a session revokes the tokens of that session; one that only names
     a user revokes all tokens of that user issued up to the time of the event. A user event (none
-    by default, ``CaepCredentialChange`` for an application whose sessions are cookies) always
-    revokes all tokens of the user.
+    by default, ``CaepCredentialChange`` or ``RiscAccountDisabled`` for instance) is about the
+    user even if its subject names a session as well: it revokes all tokens of the user issued up
+    to the time of the event; a subject that only names a session still revokes that.
+
+    Tokens are revoked at the issuer the subject names, else at the transmitter, and only at an
+    issuer the transmitter is responsible for
+    (:attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`):
+    an event whose subject names another issuer is ignored.
 
     Args:
         store: where revocations are recorded.
@@ -238,7 +263,11 @@ class TokenRevocationHandler:
     async def _revoke(self, context: EventContext, event_type: str, *, user_event: bool) -> None:
         subject = context.subject_for(event_type)
         if user_event:
-            subject = subject.without_session()
+            # widened to the user where the subject tells one; a subject that only names a session
+            # still revokes that
+            user_subject = subject.without_session()
+            if user_subject.sub:
+                subject = user_subject
         revoked_at = context.event_timestamp(event_type)
         alias = event_types.alias_of(event_type)
         transmitter = context.event_token.issuer
@@ -247,6 +276,8 @@ class TokenRevocationHandler:
         opaque_id = subject.opaque_id
         if session_id:
             issuer = _session_issuer(subject) or transmitter
+            if not self._is_subject_issuer(context, alias, issuer):
+                return
             await self._store.revoke_session(issuer, session_id)
             self._log.info(
                 "revoked access tokens of session",
@@ -255,6 +286,8 @@ class TokenRevocationHandler:
         elif sub:
             user = subject.user_identifier
             issuer = (user.issuer if user is not None else "") or transmitter
+            if not self._is_subject_issuer(context, alias, issuer):
+                return
             await self._store.revoke_subject(issuer, sub, revoked_at)
             self._log.info(
                 "revoked access tokens of subject",
@@ -273,6 +306,23 @@ class TokenRevocationHandler:
                 "event has no subject that identifies a session or user by sid or sub, no tokens were revoked",
                 extra={"event": alias, "jti": context.event_token.jti},
             )
+
+    def _is_subject_issuer(self, context: EventContext, alias: str, issuer: str) -> bool:
+        """Whether the transmitter of the event may revoke tokens of the given issuer: its own, or
+        one it was given besides. The signature of a SET proves who sent it, not that the sender
+        is responsible for the subject."""
+        if context.is_subject_issuer(issuer):
+            return True
+        self._log.warning(
+            "event names a subject of an issuer the transmitter is not responsible for, no tokens were revoked",
+            extra={
+                "event": alias,
+                "jti": context.event_token.jti,
+                "issuer": issuer,
+                "transmitter": context.event_token.issuer,
+            },
+        )
+        return False
 
     def __repr__(self) -> str:
         return (

@@ -23,20 +23,30 @@ from easyssf.core import DeliveryMethod, SubjectCompatibilityMode, event_types
 from .errors import ConfigurationError
 
 __all__ = [
+    "CLIENT_ASSERTION",
+    "CLIENT_SECRET_BASIC",
+    "CLIENT_SECRET_POST",
     "CONFIGURATION_SECTION",
     "DEFAULT_SCIM_ATTRIBUTE_CLAIMS",
     "DEFAULT_TRANSMITTER_NAME",
+    "PRIVATE_KEY_JWT",
+    "PUSH_ENDPOINTS_BOTH",
+    "PUSH_ENDPOINTS_PER_TRANSMITTER",
+    "PUSH_ENDPOINTS_SHARED",
     "SCHEMA_ALWAYS",
     "SCHEMA_EMBEDDED",
     "SCHEMA_NEVER",
     "STREAM_MANAGEMENT_NONE",
     "STREAM_MANAGEMENT_RECEIVER",
+    "TLS_CLIENT_AUTH",
+    "ClientAssertionConfig",
     "DataConfig",
     "DataSize",
     "DedupConfig",
     "HttpConfig",
     "OAuth2Config",
     "PollConfig",
+    "PrivateKeyJwtConfig",
     "PushConfig",
     "RateLimitConfig",
     "ReceiverConfig",
@@ -64,6 +74,28 @@ STREAM_MANAGEMENT_NONE: Final = "none"
 """The receiver does not touch the stream; the transmitter is configured out of band."""
 STREAM_MANAGEMENT_RECEIVER: Final = "receiver"
 """The receiver reuses, updates or creates the stream it wants."""
+
+CLIENT_SECRET_BASIC: Final = "client_secret_basic"  # noqa: S105 - the name of the method
+"""Client authentication with the secret, with HTTP basic authentication (RFC 6749, section 2.3.1)."""
+CLIENT_SECRET_POST: Final = "client_secret_post"  # noqa: S105 - the name of the method
+"""Client authentication with the secret, in the request body."""
+PRIVATE_KEY_JWT: Final = "private_key_jwt"
+"""Client authentication with a JWT signed with the private key of the client (OpenID Connect
+Core 1.0, section 9; RFC 7523)."""
+CLIENT_ASSERTION: Final = "client_assertion"
+"""Client authentication with a JWT the client is given instead of one it signs (RFC 7523, section
+2.2), such as the service account token of a Kubernetes pod."""
+TLS_CLIENT_AUTH: Final = "tls_client_auth"
+"""Client authentication with the client certificate the HTTP client presents in the TLS
+handshake, and ``client_id`` in the request body (``tls_client_auth`` or
+``self_signed_tls_client_auth``, RFC 8705, section 2)."""
+
+PUSH_ENDPOINTS_SHARED: Final = "shared"
+"""One push endpoint for all transmitters. The default."""
+PUSH_ENDPOINTS_PER_TRANSMITTER: Final = "per-transmitter"
+"""A push endpoint for each transmitter, at a path with its name."""
+PUSH_ENDPOINTS_BOTH: Final = "both"
+"""The shared push endpoint and the ones per transmitter."""
 
 SCHEMA_EMBEDDED: Final = "embedded"
 """Creates the tables only in an embedded database (SQLite), which has no migration tool of its
@@ -103,6 +135,17 @@ _SUPPORTED_ALGORITHMS: Final = (
     "ES512",
     "EdDSA",
 )
+_DEFAULT_ACCEPTED_ALGORITHMS: Final = (  # verifier.DEFAULT_ACCEPTED_ALGORITHMS
+    "RS256",
+    "RS384",
+    "RS512",
+    "PS256",
+    "PS384",
+    "PS512",
+    "ES384",
+    "ES512",
+)
+_CLIENT_ASSERTION_ALGORITHMS: Final = _SUPPORTED_ALGORITHMS[:9]  # RSA and ECDSA
 _DURATION_UNITS: Final[dict[str, float]] = {
     "ns": 1e-9,
     "us": 1e-6,
@@ -215,20 +258,64 @@ def valid_table_prefix(prefix: str) -> bool:
 
 
 @dataclass
+class PrivateKeyJwtConfig:
+    """The JWT the client authenticates with at the token endpoint, with the client authentication
+    method ``private-key-jwt``."""
+
+    private_key: str = field(default="", repr=False)
+    """The private key of this receiver to sign the JWT with, an RSA or EC key in PEM format: its
+    location (``file:/etc/ssf/receiver.key`` or a plain path) or the PEM content itself."""
+    private_key_password: str = field(default="", repr=False)
+    """The password of the private key, if it is encrypted."""
+    key_id: str = ""
+    """The key id (``kid``) of the JWT, by which the authorization server picks the key from the
+    JWK Set of the client. None is sent when not set."""
+    algorithm: str = ""
+    """The JWS algorithm of the JWT. When not set: ``RS256`` for an RSA key, ``ES256``, ``ES384``
+    or ``ES512`` by the curve of an EC key."""
+    audience: str = ""
+    """The audience (``aud``) of the JWT, for an authorization server that expects its issuer
+    there. The token endpoint when not set."""
+
+
+@dataclass
+class ClientAssertionConfig:
+    """The JWT of the platform the client authenticates with at the token endpoint, with the
+    client authentication method ``client-assertion``."""
+
+    file: str = ""
+    """The file that holds the JWT, such as the projected service account token of a Kubernetes
+    pod. It is read for every token request. When not set, the ``client_assertion_provider`` given
+    to the receiver provides the JWT."""
+
+
+@dataclass
 class OAuth2Config:
     """The client credentials grant for the transmitter's endpoints."""
 
     token_uri: str = ""
     """The token endpoint to obtain access tokens from with the client credentials grant."""
     client_id: str = ""
-    """The client id of this receiver."""
+    """The client id of this receiver. Optional with ``client-assertion``, for an authorization
+    server that tells the client by the assertion."""
     client_secret: str = field(default="", repr=False)
-    """The client secret of this receiver."""
+    """The client secret of this receiver. Not needed when it authenticates with its TLS client
+    certificate (``tls-client-auth``) or a JWT (``private-key-jwt``, ``client-assertion``)."""
     scopes: list[str] = field(default_factory=list)
     """The scopes to request."""
     client_authentication_method: str = "client_secret_basic"
-    """How the client authenticates at the token endpoint (RFC 6749, section 2.3.1):
-    ``client_secret_basic`` (also ``basic``, the default) or ``client_secret_post`` (also ``post``)."""
+    """How the client authenticates at the token endpoint: ``client_secret_basic`` (also
+    ``basic``, the default) or ``client_secret_post`` (also ``post``) with its secret (RFC 6749,
+    section 2.3.1); ``private-key-jwt`` with a JWT signed with the key of
+    ``private-key-jwt.private-key`` (``private_key_jwt``); ``client-assertion`` with a JWT of the
+    platform, read from ``client-assertion.file`` or provided by the ``client_assertion_provider``
+    of the receiver; or ``tls-client-auth`` with the client certificate of the
+    ``httpx.AsyncClient`` given as ``http_client`` (``tls_client_auth`` and
+    ``self_signed_tls_client_auth`` of RFC 8705). The names are accepted with ``-`` or ``_``."""
+    private_key_jwt: PrivateKeyJwtConfig = field(default_factory=PrivateKeyJwtConfig)
+    """The JWT the client authenticates with, with the method ``private-key-jwt``."""
+    client_assertion: ClientAssertionConfig = field(default_factory=ClientAssertionConfig)
+    """The JWT of the platform the client authenticates with, with the method ``client-assertion``."""
     expiry_safety_window: timedelta = timedelta(seconds=30)
     """How long before its expiry an access token is renewed; never more than a quarter of the
     token's lifetime."""
@@ -239,11 +326,23 @@ class OAuth2Config:
     def authenticates_with_request_body(self) -> bool | None:
         """Whether the client credentials are sent in the request body (``client_secret_post``)
         rather than with HTTP basic authentication; ``None`` for an unknown method."""
-        method = self.client_authentication_method.strip().lower()
-        if method in ("", "basic", "client_secret_basic"):
-            return False
-        if method in ("post", "client_secret_post"):
-            return True
+        method = self.authentication_method
+        return None if method is None else method == CLIENT_SECRET_POST
+
+    @property
+    def authentication_method(self) -> str | None:
+        """The configured client authentication method, one of :data:`CLIENT_SECRET_BASIC`,
+        :data:`CLIENT_SECRET_POST`, :data:`PRIVATE_KEY_JWT`, :data:`CLIENT_ASSERTION` and
+        :data:`TLS_CLIENT_AUTH`; ``None`` for an unknown name."""
+        method = self.client_authentication_method.strip().lower().replace("-", "_")
+        if method in ("", "basic", CLIENT_SECRET_BASIC):
+            return CLIENT_SECRET_BASIC
+        if method in ("post", CLIENT_SECRET_POST):
+            return CLIENT_SECRET_POST
+        if method in (PRIVATE_KEY_JWT, CLIENT_ASSERTION, TLS_CLIENT_AUTH):
+            return method
+        if method == "self_signed_tls_client_auth":
+            return TLS_CLIENT_AUTH
         return None
 
 
@@ -292,6 +391,9 @@ class PollConfig:
     """Asks the transmitter to hold a request until SETs are available (RFC 8936, section 2.5)."""
     long_polling_hold: timedelta = timedelta(seconds=30)
     """How long the transmitter holds a request, 30 seconds by default."""
+    allow_empty_response: bool = False
+    """Takes an empty body and a JSON object without ``sets`` for a poll response without SETs,
+    for a transmitter that answers that way against RFC 8936, section 2.3; ``False`` by default."""
     rate_limit: RateLimitConfig = field(default_factory=RateLimitConfig)
     """How the poller backs off on 429 and ``Retry-After``."""
 
@@ -301,9 +403,13 @@ class SetValidationConfig:
     """How SETs are verified."""
 
     accepted_algorithms: list[str] = field(default_factory=list)
-    """The JWS algorithms accepted; ``RS256`` while empty."""
+    """The JWS algorithms accepted; ``RS256``, ``RS384``, ``RS512``, ``PS256``, ``PS384``,
+    ``PS512``, ``ES384`` and ``ES512`` while empty
+    (:data:`~easyssf.receiver.verifier.DEFAULT_ACCEPTED_ALGORITHMS`). The algorithms on 256-bit
+    elliptic curves (``ES256``, ``EdDSA``) are being deprecated and accepted only when listed
+    here, with a warning."""
     min_rsa_key_size: int = 2048
-    """The minimum RSA key size in bits, 0 for any."""
+    """The minimum RSA key size in bits, 0 for any; 3072 where the transmitter signs with such a key."""
     require_type_header: bool = True
     """Requires the ``typ`` header of ``secevent+jwt``."""
     subject_compatibility: str = "strict"
@@ -325,7 +431,24 @@ class PushConfig:
     """The URL under which the transmitter reaches the push endpoint of this application, for a
     stream the receiver registers."""
     endpoint_path: str = "/ssf/push"
-    """Where the push endpoint is mounted, ``/ssf/push`` by default."""
+    """Where the push endpoint is mounted, ``/ssf/push`` by default. Read at
+    ``easyssf.receiver.push`` only, as it is one for the receiver."""
+    endpoints: str = PUSH_ENDPOINTS_SHARED
+    """Which push endpoints the receiver serves (``Receiver.push_endpoints``): ``shared`` (the
+    default), one for all transmitters at the endpoint path, which the issuer of a SET tells
+    apart; ``per-transmitter``, one for each transmitter at the endpoint path followed by its
+    name, that only accepts the SETs and the ``Authorization`` header of that transmitter; or
+    ``both``. Read at ``easyssf.receiver.push`` only."""
+
+    @property
+    def push_endpoints(self) -> str | None:
+        """The configured mode, :data:`PUSH_ENDPOINTS_SHARED` if none; ``None`` for an unknown name."""
+        mode = self.endpoints.strip().lower().replace("_", "-")
+        if mode in ("", PUSH_ENDPOINTS_SHARED):
+            return PUSH_ENDPOINTS_SHARED
+        if mode in (PUSH_ENDPOINTS_PER_TRANSMITTER, PUSH_ENDPOINTS_BOTH):
+            return mode
+        return None
 
 
 @dataclass
@@ -341,6 +464,10 @@ class TransmitterConfig:
     allow_insecure_http: bool = False
     """Accepts ``http`` for the issuer and the endpoints on hosts other than loopback. For
     development only."""
+    subject_issuers: list[str] = field(default_factory=list)
+    """Issuers the transmitter is responsible for besides its own: its events only take effect on
+    the sessions and access tokens of users of these issuers. To set when the transmitter is not
+    the identity provider that issues the tokens."""
     expected_audience: str = ""
     """The audience the SETs must be addressed to, this receiver. Learned from the stream when the
     receiver registers or looks it up."""
@@ -386,8 +513,9 @@ class TransmitterConfig:
 
     @property
     def effective_accepted_algorithms(self) -> list[str]:
-        """The accepted algorithms, ``RS256`` while none are configured."""
-        return list(self.set_validation.accepted_algorithms) or ["RS256"]
+        """The accepted algorithms, the
+        :data:`~easyssf.receiver.verifier.DEFAULT_ACCEPTED_ALGORITHMS` while none are configured."""
+        return list(self.set_validation.accepted_algorithms) or list(_DEFAULT_ACCEPTED_ALGORITHMS)
 
     def validate(self, name: str = DEFAULT_TRANSMITTER_NAME) -> list[str]:
         """Checks the settings of the transmitter named ``name``. Returns what is wrong, empty if
@@ -432,9 +560,11 @@ class TransmitterConfig:
                 f"or set {prefix}set-validation.allow-any-audience = true to accept SETs the transmitter issued for "
                 "other receivers as well"
             )
-        if self.oauth2.authenticates_with_request_body is None:
+        method = self.oauth2.authentication_method
+        if method is None:
             failures.append(
-                prefix + "oauth2.client-authentication-method: must be client_secret_basic or client_secret_post"
+                prefix + "oauth2.client-authentication-method: must be client_secret_basic, client_secret_post, "
+                "private-key-jwt, client-assertion or tls-client-auth"
             )
         for key, value in (
             ("oauth2.token-uri", self.oauth2.token_uri),
@@ -443,15 +573,33 @@ class TransmitterConfig:
         ):
             if value and not _is_absolute(value):
                 failures.append(f"{prefix}{key}: must be an absolute URI with a host: {value}")
-        if (
-            not self.transmitter_access_token.strip()
-            and self.oauth2.token_uri
-            and (not self.oauth2.client_id.strip() or not self.oauth2.client_secret.strip())
-        ):
-            failures.append(
-                f"{prefix}oauth2.client-id: {prefix}oauth2.client-id and {prefix}oauth2.client-secret are required to "
-                f"obtain access tokens from {prefix}oauth2.token-uri"
-            )
+        if not self.transmitter_access_token.strip() and self.oauth2.token_uri and method is not None:
+            # RFC 8705, section 2: the certificate of the HTTP client authenticates; RFC 7523,
+            # section 2.2: a JWT does, which may tell the client as well. No secret in either case.
+            needs_id = method != CLIENT_ASSERTION
+            needs_secret = method in (CLIENT_SECRET_BASIC, CLIENT_SECRET_POST)
+            if (needs_id and not self.oauth2.client_id.strip()) or (
+                needs_secret and not self.oauth2.client_secret.strip()
+            ):
+                failures.append(
+                    f"{prefix}oauth2.client-id: {prefix}oauth2.client-id and {prefix}oauth2.client-secret are "
+                    f"required to obtain access tokens from {prefix}oauth2.token-uri (no secret with "
+                    f"{prefix}oauth2.client-authentication-method = tls-client-auth, private-key-jwt or "
+                    "client-assertion)"
+                )
+            if method == PRIVATE_KEY_JWT:
+                if not self.oauth2.private_key_jwt.private_key.strip():
+                    failures.append(
+                        f"{prefix}oauth2.private-key-jwt.private-key: The private key to sign the client assertion "
+                        f"with is required for {prefix}oauth2.client-authentication-method = private-key-jwt"
+                    )
+                algorithm = self.oauth2.private_key_jwt.algorithm.strip()
+                if algorithm and algorithm not in _CLIENT_ASSERTION_ALGORITHMS:
+                    failures.append(
+                        prefix
+                        + "oauth2.private-key-jwt.algorithm: Not an RSA or ECDSA signature algorithm: "
+                        + algorithm
+                    )
         if (
             self.stream.management == STREAM_MANAGEMENT_RECEIVER
             and delivery is DeliveryMethod.PUSH
@@ -736,6 +884,11 @@ class ReceiverConfig(TransmitterConfig):
             failures.append(
                 f"{CONFIGURATION_SECTION}.push.endpoint-path: The path of the push endpoint must start with '/' "
                 f"(value: '{path}')"
+            )
+        if self.push.push_endpoints is None:
+            failures.append(
+                f"{CONFIGURATION_SECTION}.push.endpoints: must be shared, per-transmitter or both "
+                f"(value: '{self.push.endpoints}')"
             )
         for alias, uri in self.event_aliases.items():
             try:

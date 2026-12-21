@@ -18,7 +18,7 @@ from easyssf.core.signing import SECEVENT_JWT_TYPE, Signer
 if TYPE_CHECKING:
     from joserfc.jwk import ECKey, OKPKey
 
-__all__ = ["SigningKey", "claims_of", "generate_key", "shared_key", "sign", "sign_with", "unsigned"]
+__all__ = ["SigningKey", "claims_of", "generate_key", "public_jwk", "shared_key", "sign", "sign_with", "unsigned"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +69,19 @@ def shared_key() -> SigningKey:
         if _shared is None:
             _shared = generate_key(2048, "test-key")
         return _shared
+
+
+def public_jwk(key: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> Claims:
+    """The public JWK of a key of any type: of a :class:`SigningKey` with its ``kid`` and ``use``,
+    of a joserfc key with its ``kid`` if it has one; a ``dict`` is taken for a public JWK as it is."""
+    if isinstance(key, SigningKey):
+        return key.public_jwk()
+    if isinstance(key, dict):
+        return dict(key)
+    jwk: Claims = key.as_dict(private=False)
+    if key.kid and "kid" not in jwk:
+        jwk["kid"] = key.kid
+    return jwk
 
 
 def sign(key: SigningKey, typ: str | None, claims: Claims) -> str:
