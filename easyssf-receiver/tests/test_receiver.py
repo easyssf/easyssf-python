@@ -4,6 +4,7 @@ the configuration alone are in test_config.py."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -11,6 +12,7 @@ import pytest
 
 from easyssf.core import POLL_URI, Claims, Subject, audiences, event_types, object_member, string_member
 from easyssf.core.subjects import complex_subject, iss_sub, opaque
+from easyssf.receiver.asgi import push_endpoints_app
 from easyssf.receiver.config import (
     STREAM_MANAGEMENT_RECEIVER,
     DataSize,
@@ -21,6 +23,7 @@ from easyssf.receiver.config import (
 )
 from easyssf.receiver.errors import ConfigurationError, TransmitterUnavailableError
 from easyssf.receiver.event import EventContext, for_event
+from easyssf.receiver.metrics import NoopMetrics
 from easyssf.receiver.poll import InMemoryPollAckStore
 from easyssf.receiver.receiver import Receiver, ReceiverDisabledError, ReceiverHealth
 from easyssf.receiver.revocation import TokenClaims, is_revoked
@@ -185,15 +188,18 @@ async def test_customizer_replaces_parts_before_the_transmitter_is_built():
 async def test_session_terminator_is_called_for_session_events():
     transmitter = TestTransmitter()
     terminated: list[Subject] = []
+    within: list[Sequence[str]] = []
 
-    async def terminate(subject: Subject) -> int:
+    async def terminate(subject: Subject, issuers: Sequence[str]) -> int:
         terminated.append(subject)
+        within.append(issuers)
         return 1
 
     receiver = Receiver(push_config(transmitter), http_client=transmitter.client, session_terminator=terminate)
     encoded_set = transmitter.set("CaepSessionRevoked", complex_subject(alice(transmitter), opaque("s1")))
     assert (await receiver.push_handler.handle(SECRET, encoded_set)).status == 202
     assert len(terminated) == 1 and terminated[0].session_id == "s1", "terminated"
+    assert list(within[0]) == [transmitter.issuer], "within the issuer of the transmitter"
 
 
 async def test_user_agent_is_sent_when_configured():
@@ -407,3 +413,103 @@ async def test_failed_start_stops_the_transmitters_started_before_and_leaves_the
     assert receiver.started and all(poller.is_running for poller in pollers)
     await receiver.aclose()
     assert not any(poller.is_running for poller in pollers)
+
+
+# PerTransmitterPushEndpointIntegrationTests of the Spring Boot starter
+
+
+def pushing(endpoints: str) -> tuple[TestTransmitter, TestTransmitter, Receiver]:
+    """A receiver with two transmitters that push and one that is polled."""
+    first, second = TestTransmitter(host="first.example"), TestTransmitter(host="second.example")
+    polled = TestTransmitter(host="polled.example")
+    config = default_receiver_config()
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = AUDIENCE
+    config.push.expected_auth_header = "Bearer first"
+    config.push.endpoints = endpoints
+    other = TransmitterConfig(transmitter_issuer=second.issuer, expected_audience=AUDIENCE)
+    other.push.expected_auth_header = "Bearer second"
+    poll = TransmitterConfig(transmitter_issuer=polled.issuer, expected_audience=AUDIENCE, delivery_method="poll")
+    poll.poll.endpoint_url = polled.poll_url
+    poll.poll.auto_startup = False
+    config.transmitters = {"second": other, "polled": poll}
+    return first, second, Receiver(config, http_client=client_for(first, second, polled))
+
+
+def set_of(transmitter: TestTransmitter) -> str:
+    return transmitter.set("CaepSessionRevoked", alice(transmitter))
+
+
+async def post(receiver: Receiver, path: str, authorization: str, body: str) -> httpx.Response:
+    app = push_endpoints_app(receiver.push_endpoints)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://receiver.example") as client:
+        return await client.post(path, content=body, headers={"Authorization": authorization})
+
+
+async def test_serves_an_endpoint_per_transmitter_next_to_the_shared_one():
+    first, second, receiver = pushing("both")
+    assert list(receiver.push_endpoints) == ["/ssf/push", "/ssf/push/default", "/ssf/push/second"]
+    # the shared endpoint tells the transmitters apart by the issuer of the SET
+    assert (await post(receiver, "/ssf/push", "Bearer first", set_of(first))).status_code == 202
+    assert (await post(receiver, "/ssf/push", "Bearer second", set_of(second))).status_code == 202
+    # the endpoint of a transmitter
+    assert (await post(receiver, "/ssf/push/default", "Bearer first", set_of(first))).status_code == 202
+    assert (await post(receiver, "/ssf/push/second", "Bearer second", set_of(second))).status_code == 202
+    # the header of the transmitter of the endpoint, checked before the body is read
+    endpoint = receiver.push_endpoints["/ssf/push/second"]
+    unauthenticated = endpoint.authenticate("Bearer first")
+    assert unauthenticated is not None and unauthenticated.status == 401
+    assert receiver.push_handler.authenticate("Bearer first") is None, "the shared endpoint cannot tell yet"
+    # a valid SET of another transmitter of the receiver
+    wrong = await post(receiver, "/ssf/push/second", "Bearer second", set_of(first))
+    assert wrong.status_code == 400 and wrong.json()["err"] == "invalid_issuer"
+    # no transmitter of that name, one that is polled, and paths below
+    for path in [
+        "/ssf/push/unknown",
+        "/ssf/push/polled",
+        "/ssf/push/",
+        "/ssf/push/second/more",
+        "/ssf/pushy",
+        "/other",
+    ]:
+        assert (await post(receiver, path, "Bearer second", set_of(second))).status_code == 404, path
+    assert receiver.push_handler_for("second") is not None
+    assert receiver.push_handler_for("polled") is None, "a handler per transmitter that pushes"
+    assert receiver.push_handler_for("unknown") is None
+
+
+async def test_serves_the_endpoints_the_configuration_asks_for():
+    first, _, shared = pushing("")
+    assert list(shared.push_endpoints) == ["/ssf/push"], "shared, the default: the endpoint for all transmitters"
+    assert (await post(shared, "/ssf/push", "Bearer first", set_of(first))).status_code == 202
+    assert (await post(shared, "/ssf/push/default", "Bearer first", set_of(first))).status_code == 404
+    _, _, per_transmitter = pushing("per-transmitter")
+    assert list(per_transmitter.push_endpoints) == ["/ssf/push/default", "/ssf/push/second"], "no shared endpoint"
+    assert (await post(per_transmitter, "/ssf/push", "Bearer first", set_of(first))).status_code == 404
+    assert (await post(per_transmitter, "/ssf/push/default", "Bearer first", set_of(first))).status_code == 202
+    config = push_config(first)
+    config.push.endpoints = "each"
+    with pytest.raises(ConfigurationError, match=r"push\.endpoints"):
+        Receiver(config, http_client=first.client)
+    # a single transmitter has its endpoint as well
+    config.push.endpoints = "PER_TRANSMITTER"
+    single = Receiver(config, http_client=first.client)
+    assert (await post(single, "/ssf/push/default", SECRET, set_of(first))).status_code == 202
+    assert (await post(single, "/ssf/push/default", "Bearer wrong", set_of(first))).status_code == 401
+
+
+async def test_rejected_set_of_a_made_up_issuer_counts_for_no_transmitter():
+    transmitter = TestTransmitter()
+    counted: list[str] = []
+
+    class Counting(NoopMetrics):
+        def set_received(self, transmitter: str, delivery: object, outcome: str) -> None:
+            counted.append(transmitter)
+
+    receiver = Receiver(push_config(transmitter), http_client=transmitter.client, metrics=Counting())
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["aud"] = "https://another-receiver.example"
+    assert (await receiver.push_handler.handle(SECRET, transmitter.sign_set(claims))).status == 400
+    claims["iss"] = "https://made-up.example"
+    assert (await receiver.push_handler.handle(SECRET, transmitter.sign_set(claims))).status == 400
+    assert counted == [transmitter.issuer, ""]

@@ -5,9 +5,18 @@ import pytest
 
 from easyssf.core import DeliveryMethod, SubjectCompatibilityMode, event_types
 from easyssf.receiver.config import (
+    CLIENT_ASSERTION,
+    CLIENT_SECRET_BASIC,
+    CLIENT_SECRET_POST,
     CONFIGURATION_SECTION,
     DEFAULT_SCIM_ATTRIBUTE_CLAIMS,
+    PRIVATE_KEY_JWT,
+    PUSH_ENDPOINTS_BOTH,
+    PUSH_ENDPOINTS_PER_TRANSMITTER,
+    PUSH_ENDPOINTS_SHARED,
     STREAM_MANAGEMENT_RECEIVER,
+    TLS_CLIENT_AUTH,
+    OAuth2Config,
     ReceiverConfig,
     TransmitterConfig,
     default_receiver_config,
@@ -19,6 +28,7 @@ from easyssf.receiver.config import (
     valid_table_prefix,
 )
 from easyssf.receiver.errors import ConfigurationError
+from easyssf.receiver.verifier import DEFAULT_ACCEPTED_ALGORITHMS
 
 
 def test_config_binds_from_json_with_defaults_and_kebab_case_keys():
@@ -262,13 +272,27 @@ def test_defaults_are_the_ones_of_the_java_starter():
     assert config.poll.interval == timedelta(seconds=10)
     assert config.poll.max_events == 100
     assert config.poll.long_polling_hold == timedelta(seconds=30)
+    assert config.poll.allow_empty_response is False
     assert config.poll.rate_limit.max_backoff == timedelta(minutes=5)
     assert config.set_validation.min_rsa_key_size == 2048
     assert config.set_validation.require_type_header is True
     assert config.set_validation.clock_skew == timedelta(minutes=1)
     assert config.subject_compatibility is SubjectCompatibilityMode.STRICT
-    assert config.effective_accepted_algorithms == ["RS256"]
+    assert config.effective_accepted_algorithms == list(DEFAULT_ACCEPTED_ALGORITHMS)
+    assert config.effective_accepted_algorithms == [
+        "RS256",
+        "RS384",
+        "RS512",
+        "PS256",
+        "PS384",
+        "PS512",
+        "ES384",
+        "ES512",
+    ]
+    assert config.subject_issuers == []
     assert config.push.endpoint_path == "/ssf/push"
+    assert config.push.push_endpoints == PUSH_ENDPOINTS_SHARED
+    assert config.oauth2.authentication_method == CLIENT_SECRET_BASIC
     assert config.http.timeout == timedelta(seconds=5)
     assert config.http.retry.max_retries == 2
     assert config.http.retry.initial_backoff == timedelta(milliseconds=250)
@@ -640,3 +664,88 @@ def test_schema_initialization_and_other_open_names_are_case_and_space_tolerant(
     termination = default_receiver_config().session_termination
     termination.scim_attribute_claims = {"userName": "preferred_username", "externalId": "sub"}
     assert termination.effective_scim_attribute_claims == [("externalId", "sub"), ("userName", "preferred_username")]
+
+
+def test_new_settings_bind_from_json():
+    config = ReceiverConfig.from_mapping(
+        json.loads("""{
+        "transmitter-issuer": "https://ssf.example",
+        "subject-issuers": ["https://idp.example"],
+        "expected-audience": "https://app.example",
+        "poll": {"allow-empty-response": true},
+        "push": {"endpoints": "both"},
+        "oauth2": {"token-uri": "https://idp.example/token", "client-id": "app",
+            "client-authentication-method": "private-key-jwt",
+            "private-key-jwt": {"private-key": "file:/etc/ssf/receiver.key", "private-key-password": "pw",
+                "key-id": "k1", "algorithm": "PS256", "audience": "https://idp.example"},
+            "client-assertion": {"file": "/var/run/secrets/tokens/ssf"}}
+    }""")
+    )
+    config.validate()
+    assert config.subject_issuers == ["https://idp.example"]
+    assert config.poll.allow_empty_response is True
+    assert config.push.push_endpoints == PUSH_ENDPOINTS_BOTH
+    assert config.oauth2.authentication_method == PRIVATE_KEY_JWT
+    jwt = config.oauth2.private_key_jwt
+    assert (jwt.key_id, jwt.algorithm, jwt.audience) == ("k1", "PS256", "https://idp.example")
+    assert jwt.private_key_password == "pw"
+    assert config.oauth2.client_assertion.file == "/var/run/secrets/tokens/ssf"
+    # neither the key nor its password shows
+    assert "receiver.key" not in repr(config) and "'pw'" not in repr(config)
+    assert ReceiverConfig.from_mapping(config.to_mapping()).oauth2 == config.oauth2
+    for name, expected in {
+        "": CLIENT_SECRET_BASIC,
+        "basic": CLIENT_SECRET_BASIC,
+        "POST": CLIENT_SECRET_POST,
+        "client_secret_post": CLIENT_SECRET_POST,
+        "private_key_jwt": PRIVATE_KEY_JWT,
+        "client-assertion": CLIENT_ASSERTION,
+        "tls-client-auth": TLS_CLIENT_AUTH,
+        "self_signed_tls_client_auth": TLS_CLIENT_AUTH,
+    }.items():
+        assert OAuth2Config(client_authentication_method=name).authentication_method == expected, name
+    # without a secret: tls-client-auth needs the client id, client-assertion not even that
+    config.oauth2.client_authentication_method, config.oauth2.client_id = "tls-client-auth", ""
+    with pytest.raises(ConfigurationError, match=r"oauth2\.client-id"):
+        config.validate()
+    config.oauth2.client_authentication_method = "client-assertion"
+    config.validate()
+    config.oauth2.client_authentication_method = "none"
+    with pytest.raises(ConfigurationError, match="client-authentication-method"):
+        config.validate()
+
+
+def test_private_key_jwt_needs_a_key_and_an_rsa_or_ecdsa_algorithm():
+    config = default_receiver_config()
+    config.transmitter_issuer = "https://ssf.example"
+    config.expected_audience = "https://app.example"
+    config.oauth2.token_uri = "https://idp.example/token"
+    config.oauth2.client_id = "app"
+    config.oauth2.client_authentication_method = "private-key-jwt"
+    with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.private-key"):
+        config.validate()
+    config.oauth2.private_key_jwt.private_key = "/etc/ssf/receiver.key"
+    config.validate()
+    for algorithm in ["HS256", "EdDSA", "none"]:
+        config.oauth2.private_key_jwt.algorithm = algorithm
+        with pytest.raises(ConfigurationError, match=r"oauth2\.private-key-jwt\.algorithm"):
+            config.validate()
+
+
+def test_push_endpoints_are_shared_per_transmitter_or_both():
+    config = default_receiver_config()
+    config.transmitter_issuer = "https://ssf.example"
+    config.expected_audience = "https://app.example"
+    for name, expected in {
+        "": PUSH_ENDPOINTS_SHARED,
+        "shared": PUSH_ENDPOINTS_SHARED,
+        "PER_TRANSMITTER": PUSH_ENDPOINTS_PER_TRANSMITTER,
+        "per-transmitter": PUSH_ENDPOINTS_PER_TRANSMITTER,
+        " Both ": PUSH_ENDPOINTS_BOTH,
+    }.items():
+        config.push.endpoints = name
+        assert config.push.push_endpoints == expected, name
+        config.validate()
+    config.push.endpoints = "each"
+    with pytest.raises(ConfigurationError, match=r"push\.endpoints"):
+        config.validate()

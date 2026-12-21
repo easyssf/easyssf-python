@@ -15,11 +15,12 @@ from __future__ import annotations
 import base64
 import binascii
 import inspect
+import logging
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Final, Protocol, TypeAlias
+from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 from joserfc import jws
 from joserfc.errors import BadSignatureError, JoseError
@@ -34,12 +35,15 @@ from .errors import Clock, ErrorCode, RejectedError, system_clock
 from .jwks import JwkSetSource
 
 __all__ = [
+    "DEFAULT_ACCEPTED_ALGORITHMS",
+    "MAX_JTI_LENGTH",
     "MAX_SET_SIZE",
     "SECEVENT_JWT_TYPE",
     "SUPPORTED_ALGORITHMS",
     "ExpectedAudiencesProvider",
     "IssuerRoutingVerifier",
     "JwtVerifier",
+    "KnowsIssuer",
     "Verifier",
     "VerifierOptions",
     "default_verifier_options",
@@ -71,6 +75,34 @@ algorithms of RFC 7518, section 3, and EdDSA with an Ed25519 key (RFC 8037), als
 ``Ed25519`` that RFC 9864 gives it. ``EdDSA`` and ``Ed25519`` are one algorithm here: accepting
 either accepts SETs under both names."""
 
+MAX_JTI_LENGTH: Final = 255
+"""The longest ``jti`` a SET may have, in characters. RFC 7519 sets no limit, but the ``jti`` is
+what the receiver remembers a SET by, and the SQL stores of the other ports (and of
+``easyssf-receiver-sqlalchemy``) keep it in a column of this length: a SET with a longer one could
+neither be recorded as processed nor be acknowledged, and would be delivered again for good."""
+
+DEFAULT_ACCEPTED_ALGORITHMS: Final[tuple[str, ...]] = (
+    "RS256",
+    "RS384",
+    "RS512",
+    "PS256",
+    "PS384",
+    "PS512",
+    "ES384",
+    "ES512",
+)
+"""The JWS algorithms a SET may be signed with unless others are configured: RSA with PKCS #1 v1.5
+or PSS padding and ECDSA on the curves P-384 and P-521. Neither SSF 1.0 nor the CAEP
+Interoperability Profile prescribes an algorithm; the profile required ``RS256`` in earlier
+drafts. The algorithms on 256-bit elliptic curves (``ES256``, ``EdDSA``, ``Ed25519``) are left
+out, as draft-jones-jose-update-alg-recommendations deprecates them; they are accepted when asked
+for, with a warning."""
+
+# draft-jones-jose-update-alg-recommendations-00, section 3: deprecated
+_ALGORITHMS_ON_256_BIT_CURVES: Final = ("ES256", "EdDSA", "Ed25519")
+
+_logger = logging.getLogger("easyssf.receiver")
+
 _EDDSA_NAMES: Final = frozenset({"EdDSA", "Ed25519"})
 _JWS_HEADER_LIMIT: Final = 8 * 1024
 _JWS_SIGNATURE_LIMIT: Final = 4 * 1024
@@ -87,6 +119,20 @@ class Verifier(Protocol):
             RejectedError: the SET is invalid, with the error code of RFC 8935.
             TransmitterUnavailableError: the keys could not be obtained.
         """
+        ...
+
+
+@runtime_checkable
+class KnowsIssuer(Protocol):
+    """Implemented by a :class:`Verifier` that can tell whether it verifies the SETs of an issuer,
+    that is whether the issuer is one of the transmitters of the receiver; :class:`JwtVerifier`
+    and :class:`IssuerRoutingVerifier` do. The issuer of a SET that was rejected is not verified:
+    before it is used for something that is kept, a metric tag for instance, it has to be a known
+    one, or every caller of the push endpoint could add a value of its own. A verifier that wraps
+    one of them should pass the method on, or all rejected SETs count for no transmitter."""
+
+    def knows_issuer(self, issuer: str) -> bool:
+        """Whether the issuer is one whose SETs this verifier verifies."""
         ...
 
 
@@ -120,11 +166,14 @@ class VerifierOptions:
     Any audience is accepted while this is empty and no provider is set."""
     expected_audiences_provider: ExpectedAudiencesProvider | None = None
     """Supplies the audiences instead of :attr:`expected_audiences`."""
-    accepted_algorithms: Sequence[str] = ("RS256",)
-    """The JWS algorithms SETs may be signed with, ``RS256`` by default; only the
-    :data:`SUPPORTED_ALGORITHMS` are allowed."""
+    accepted_algorithms: Sequence[str] = DEFAULT_ACCEPTED_ALGORITHMS
+    """The JWS algorithms SETs may be signed with, the :data:`DEFAULT_ACCEPTED_ALGORITHMS` by
+    default; only the :data:`SUPPORTED_ALGORITHMS` are allowed. An algorithm on a 256-bit elliptic
+    curve (``ES256``, ``EdDSA``, ``Ed25519``) is accepted when listed, with a warning."""
     min_rsa_key_size: int = 2048
-    """The minimum size of RSA signing keys in bits, 0 to accept any. 2048 by default."""
+    """The minimum size of RSA signing keys in bits, 0 to accept any. 2048 by default; neither
+    SSF 1.0 nor the CAEP Interoperability Profile prescribes a size, set 3072 where the
+    transmitter signs with such a key."""
     require_type_header: bool = True
     """Whether a SET must have a ``typ`` header of ``secevent+jwt`` (RFC 8417, section 2.3)."""
     subject_compatibility: SubjectCompatibilityMode = SubjectCompatibilityMode.STRICT
@@ -135,10 +184,14 @@ class VerifierOptions:
     """How far in the future a SET may be issued according to the local clock."""
     clock: Clock = system_clock
     """The clock ``iat`` is checked against."""
+    logger: logging.Logger | None = None
+    """Where the verifier warns about accepted algorithms that are being deprecated;
+    ``easyssf.receiver`` by default."""
 
 
 def default_verifier_options() -> VerifierOptions:
-    """The defaults: RS256, 2048 bit keys, ``typ`` required, strict subjects, one minute of skew."""
+    """The defaults: the :data:`DEFAULT_ACCEPTED_ALGORITHMS`, 2048 bit keys, ``typ`` required,
+    strict subjects, one minute of skew."""
     return VerifierOptions()
 
 
@@ -167,6 +220,17 @@ class JwtVerifier:
         self._issuer = issuer
         self._keys = keys
         self._options = options
+        deprecated = [a for a in _ALGORITHMS_ON_256_BIT_CURVES if a in options.accepted_algorithms]
+        if deprecated:
+            (options.logger if options.logger is not None else _logger).warning(
+                "SETs may be signed with algorithms on 256-bit elliptic curves, which are being deprecated for "
+                "JOSE; ask the transmitter for RSA with 3072 bits or more, ES384 or ES512",
+                extra={"transmitter": issuer, "algorithms": deprecated},
+            )
+
+    def knows_issuer(self, issuer: str) -> bool:
+        """Implements :class:`KnowsIssuer`: the issuer of this verifier."""
+        return bool(issuer) and issuer == self._issuer
 
     @property
     def issuer(self) -> str:
@@ -282,8 +346,13 @@ class JwtVerifier:
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The aud claim of the SET is malformed")
         if expected and not any(audience in expected for audience in audiences(claims.get("aud"))):
             raise RejectedError(ErrorCode.INVALID_AUDIENCE, "The SET is not addressed to this receiver")
-        if not _string_member(claims, "jti"):
+        jti = _string_member(claims, "jti")
+        if not jti:
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET has no jti claim")
+        if len(jti) > MAX_JTI_LENGTH:
+            raise RejectedError(
+                ErrorCode.INVALID_REQUEST, f"The jti claim of the SET is longer than {MAX_JTI_LENGTH} characters"
+            )
         issued_at = as_int(claims.get("iat"))
         if issued_at is None:
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET has no iat claim")
@@ -380,6 +449,10 @@ class IssuerRoutingVerifier:
     def issuers(self) -> list[str]:
         """The issuers the verifier knows."""
         return list(self._verifiers)
+
+    def knows_issuer(self, issuer: str) -> bool:
+        """Implements :class:`KnowsIssuer`: the issuers that have a verifier."""
+        return bool(issuer) and issuer in self._verifiers
 
     async def verify(self, encoded_set: str) -> EventToken:
         """Verifies the SET with the verifier of its issuer."""

@@ -33,6 +33,14 @@ from .authorizer import (
     retrying,
     with_endpoint,
 )
+from .clientauth import (
+    CLIENT_ASSERTION_TYPE,
+    ClientAssertionCallable,
+    ClientAssertionKey,
+    ClientAssertionProvider,
+    ClientAssertionSigner,
+    as_client_assertion_provider,
+)
 from .config import DEFAULT_TRANSMITTER_NAME, TransmitterConfig
 from .errors import Clock, EasyssfError, TransmitterUnavailableError, system_clock
 
@@ -446,6 +454,9 @@ class HttpResponse:
     """The response headers."""
     body: bytes
     """The body, at most as large as the call allowed, :data:`MAX_RESPONSE_SIZE` bytes by default."""
+    sent: httpx.Headers | None = field(default=None, repr=False, compare=False)
+    """The headers of the request as it was authorized and sent, ``None`` for a response that was
+    not made by :func:`send`. Never logged: they carry the access token."""
 
     @property
     def successful(self) -> bool:
@@ -503,7 +514,7 @@ async def send(
                 next_request = response.next_request
                 if next_request is None:
                     data = await _read_bounded(response, limit, target)
-                    return HttpResponse(response.status_code, response.headers, data)
+                    return HttpResponse(response.status_code, response.headers, data, request.headers)
             finally:
                 await response.aclose()
             policy.check_redirect(str(next_request.url), url, followed)
@@ -586,10 +597,12 @@ async def exchange(
     endpoint: str = "",
 ) -> HttpResponse:
     """Calls an endpoint of the transmitter, authorized by ``authorizer``, with a JSON body if
-    given, tried again per ``retry``, and once more with a new token when the transmitter
-    answers 401 and the authorizer can invalidate its token
-    (:class:`~easyssf.receiver.authorizer.TokenInvalidator`): the access token expired or was
-    revoked. The response comes back whatever its status.
+    given, tried again per ``retry``, and once more when the transmitter answers 401 and the
+    authorizer, told to invalidate its token
+    (:class:`~easyssf.receiver.authorizer.TokenInvalidator`), authorizes the request differently:
+    the access token expired or was revoked and there is a new one. An authorizer that has no
+    other token, a configured one for example, is not asked the same question twice. The response
+    comes back whatever its status.
 
     Raises:
         TransmitterUnavailableError: if the request could not be authorized.
@@ -615,9 +628,44 @@ async def exchange(
         )
 
     response = await retrying(options, call)
-    if response.status == 401 and invalidate_token(authorizer):
+    if (
+        response.status == 401
+        and authorizer is not None
+        and invalidate_token(authorizer)
+        and await _authorizes_differently(
+            client,
+            authorizer,
+            method=method,
+            url=url,
+            headers=headers,
+            body=json_body,
+            endpoint=endpoint,
+            sent=response.sent,
+        )
+    ):
         return await retrying(options, call)
     return response
+
+
+async def _authorizes_differently(
+    client: httpx.AsyncClient,
+    authorizer: Authorizer,
+    *,
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+    endpoint: str,
+    sent: httpx.Headers | None,
+) -> bool:
+    """Whether the authorizer now sends other headers than the ones a request was sent with:
+    whether trying the request again asks the transmitter another question."""
+    if sent is None:
+        return True
+    probe = client.build_request(method, url, headers=headers, content=body)
+    with_endpoint(probe, endpoint)
+    await authorizer.authorize(probe)
+    return probe.headers != sent
 
 
 @runtime_checkable
@@ -688,7 +736,22 @@ class ClientCredentialsOptions:
     """The scopes to request, none by default."""
     authenticate_with_request_body: bool = False
     """Sends the client credentials in the request body (``client_secret_post``) instead of with
-    HTTP basic authentication (``client_secret_basic``, RFC 6749, section 2.3.1)."""
+    HTTP basic authentication (``client_secret_basic``, RFC 6749, section 2.3.1). Without effect
+    on a client that authenticates with its certificate
+    (:meth:`ClientCredentialsTokenProvider.with_tls_client_authentication`) or with a JWT
+    (:meth:`~ClientCredentialsTokenProvider.with_private_key_jwt`,
+    :meth:`~ClientCredentialsTokenProvider.with_client_assertion`)."""
+    client_assertion_algorithm: str = ""
+    """The JWS algorithm of the client assertion of
+    :meth:`ClientCredentialsTokenProvider.with_private_key_jwt`, when the default for the key does
+    not suit the authorization server: ``RS256``, ``RS384``, ``RS512``, ``PS256``, ``PS384`` or
+    ``PS512`` for an RSA key."""
+    client_assertion_audience: str = ""
+    """The ``aud`` of the client assertion of
+    :meth:`ClientCredentialsTokenProvider.with_private_key_jwt`, for an authorization server that
+    expects its issuer identifier there instead of the token endpoint; the token endpoint if
+    ``""``. Without effect on an assertion the client is given
+    (:meth:`~ClientCredentialsTokenProvider.with_client_assertion`)."""
     expiry_safety_window: timedelta = timedelta(seconds=30)
     """How long before its expiry a token is renewed, 30 seconds by default; never more than a
     quarter of the token's lifetime."""
@@ -704,6 +767,18 @@ class ClientCredentialsOptions:
     """The largest token response read, in bytes; :data:`MAX_RESPONSE_SIZE` if ``None``."""
     clock: Clock = system_clock
     """The clock the expiry is measured by."""
+    logger: logging.Logger | None = None
+    """Where the provider warns about a key that is being deprecated;
+    ``easyssf.receiver.transmitter`` by default."""
+
+
+class _ClientAuthentication(Enum):
+    """How a :class:`ClientCredentialsTokenProvider` authenticates."""
+
+    SECRET = "secret"  # noqa: S105 - the name of the method
+    TLS = "tls"
+    PRIVATE_KEY_JWT = "private_key_jwt"
+    CLIENT_ASSERTION = "client_assertion"
 
 
 def default_client_credentials_options() -> ClientCredentialsOptions:
@@ -715,6 +790,12 @@ class ClientCredentialsTokenProvider:
     """A :class:`TokenProvider` (and :class:`~easyssf.receiver.authorizer.Authorizer`) that
     obtains access tokens with the OAuth2 client credentials grant (RFC 6749, section 4.4) and
     caches them until shortly before they expire.
+
+    The client authenticates with its secret (``client_secret_basic``, or ``client_secret_post``
+    with :attr:`ClientCredentialsOptions.authenticate_with_request_body`), or with its TLS client
+    certificate, see :meth:`with_tls_client_authentication`, or with a JWT it signs with its
+    private key, see :meth:`with_private_key_jwt`, or with a JWT of the platform it runs on, see
+    :meth:`with_client_assertion`.
 
     Args:
         client: the client the token endpoint is called with.
@@ -737,9 +818,104 @@ class ClientCredentialsTokenProvider:
         self._client_id = client_id
         self._client_secret = client_secret
         self._options = options if options is not None else default_client_credentials_options()
+        self._authentication = _ClientAuthentication.SECRET
+        self._assertion_signer: ClientAssertionSigner | None = None
+        self._assertions: ClientAssertionProvider | None = None
         self._lock = asyncio.Lock()
         self._cached = ""
         self._expires_at: datetime | None = None
+
+    @classmethod
+    def with_tls_client_authentication(
+        cls,
+        client: httpx.AsyncClient,
+        token_url: str,
+        client_id: str,
+        options: ClientCredentialsOptions | None = None,
+    ) -> ClientCredentialsTokenProvider:
+        """A provider for a client that authenticates with its X.509 certificate in the TLS
+        handshake, OAuth 2.0 Mutual-TLS Client Authentication (RFC 8705, section 2): the methods
+        ``tls_client_auth`` and ``self_signed_tls_client_auth``, which differ only in how the
+        authorization server checks the certificate. The token request names the client with
+        ``client_id`` (RFC 8705, section 2) and carries no secret.
+
+        The certificate is not part of the request, the HTTP client presents it: give an
+        ``httpx.AsyncClient`` whose ``verify`` is an ``ssl.SSLContext`` with the key material
+        (``load_cert_chain``). The access tokens of such a client are usually bound to its
+        certificate (RFC 8705, section 3), so the calls to the transmitter have to present it as
+        well: give the stream client and the poller the same HTTP client. ``token_url`` is the
+        token endpoint; of an authorization server that publishes ``mtls_endpoint_aliases``
+        (RFC 8705, section 5) the ``token_endpoint`` of those.
+        """
+        provider = cls(client, token_url, client_id, "", options)
+        provider._authentication = _ClientAuthentication.TLS
+        return provider
+
+    @classmethod
+    def with_client_assertion(
+        cls,
+        client: httpx.AsyncClient,
+        token_url: str,
+        client_id: str,
+        assertions: ClientAssertionProvider | ClientAssertionCallable,
+        options: ClientCredentialsOptions | None = None,
+    ) -> ClientCredentialsTokenProvider:
+        """A provider for a client that authenticates with a JWT it is given instead of one it
+        signs (RFC 7523, section 2.2): the token of the workload that the platform issues, such as
+        the projected service account token of a Kubernetes pod, accepted by an authorization
+        server that federates with the issuer of the platform. The assertion is asked for with
+        every token request. ``client_id`` is sent as ``client_id``; ``""`` sends none, for an
+        authorization server that tells the client by the assertion alone.
+        """
+        provider = cls(client, token_url, client_id.strip(), "", options)
+        provider._authentication = _ClientAuthentication.CLIENT_ASSERTION
+        provider._assertions = as_client_assertion_provider(assertions)
+        return provider
+
+    @classmethod
+    def with_private_key_jwt(
+        cls,
+        client: httpx.AsyncClient,
+        token_url: str,
+        client_id: str,
+        private_key: ClientAssertionKey,
+        *,
+        key_id: str = "",
+        options: ClientCredentialsOptions | None = None,
+    ) -> ClientCredentialsTokenProvider:
+        """A provider for a client that authenticates with a JWT it signs with its private key,
+        the method ``private_key_jwt`` (OpenID Connect Core 1.0, section 9; RFC 7523, sections 2.2
+        and 3). The authorization server verifies the JWT with the public key registered for the
+        client, as a certificate or in its JWK Set. Every token request carries a new assertion
+        that is valid for a minute, with the client id as ``iss`` and ``sub``, a ``jti`` of its
+        own and the token endpoint as ``aud``, unless
+        :attr:`ClientCredentialsOptions.client_assertion_audience` names another audience.
+
+        ``private_key`` is the RSA or EC key to sign with, see
+        :func:`~easyssf.receiver.clientauth.load_private_key`. The algorithm is ``RS256`` for an
+        RSA key and ``ES256``, ``ES384`` or ``ES512`` by the curve of an EC key, unless
+        :attr:`ClientCredentialsOptions.client_assertion_algorithm` names another one that fits
+        the key. A key of the curve P-256 is used with a warning, as ``ES256`` is being deprecated
+        (draft-jones-jose-update-alg-recommendations); prefer an RSA key of 3072 bits or more or
+        the curve P-384. ``key_id`` is the ``kid`` header of the assertion, by which an
+        authorization server picks the key from the JWK Set of the client; ``""`` sends none.
+
+        Raises:
+            ValueError: for an empty client id, a key that is not a private RSA or EC key, and an
+                algorithm that does not fit the key.
+        """
+        provider = cls(client, token_url, client_id, "", options)
+        signer = ClientAssertionSigner(client_id, private_key, key_id, provider._options.client_assertion_algorithm)
+        provider._authentication = _ClientAuthentication.PRIVATE_KEY_JWT
+        provider._assertion_signer = signer
+        if signer.algorithm == "ES256":
+            # draft-jones-jose-update-alg-recommendations-00, section 3.1: deprecated
+            (provider._options.logger or _log).warning(
+                "The client assertions are signed with ES256: algorithms on 256-bit elliptic curves are being "
+                "deprecated for JOSE, use an RSA key of 3072 bits or more or an EC key of the curve P-384 or P-521",
+                extra={"client": client_id, "token_endpoint": token_url},
+            )
+        return provider
 
     @property
     def token_url(self) -> str:
@@ -782,7 +958,20 @@ class ClientCredentialsTokenProvider:
             if name not in ("grant_type", "scope"):
                 form[name] = value
         headers = {"Accept": _JSON, "Content-Type": "application/x-www-form-urlencoded"}
-        if self._options.authenticate_with_request_body:
+        if self._authentication in (_ClientAuthentication.PRIVATE_KEY_JWT, _ClientAuthentication.CLIENT_ASSERTION):
+            if self._authentication is _ClientAuthentication.CLIENT_ASSERTION:
+                assertion = await self._provided_client_assertion()
+            else:
+                assertion = self._signed_client_assertion()
+            # RFC 7523, section 2.2; client_id is not needed, but some servers ask for it
+            if self._client_id:
+                form["client_id"] = self._client_id
+            form["client_assertion_type"] = CLIENT_ASSERTION_TYPE
+            form["client_assertion"] = assertion
+        elif self._authentication is _ClientAuthentication.TLS:
+            # RFC 8705, section 2: the certificate authenticates, client_id tells whose
+            form["client_id"] = self._client_id
+        elif self._options.authenticate_with_request_body:
             form["client_id"] = self._client_id
             form["client_secret"] = self._client_secret
         else:
@@ -822,8 +1011,38 @@ class ClientCredentialsTokenProvider:
         window = min(self._options.expiry_safety_window, timedelta(seconds=expires_in // 4))
         return token, self._options.clock() + timedelta(seconds=expires_in) - window
 
+    def _signed_client_assertion(self) -> str:
+        assert self._assertion_signer is not None  # set with the authentication
+        audience = self._options.client_assertion_audience.strip() or self._token_url
+        try:
+            return self._assertion_signer.sign(audience, self._options.clock())
+        except Exception as error:
+            raise TransmitterUnavailableError(
+                error, f"could not sign the client assertion for the token endpoint {self._token_url}"
+            ) from error
+
+    async def _provided_client_assertion(self) -> str:
+        if self._assertions is None:
+            raise TransmitterUnavailableError(
+                None, f"there is no client assertion provider for the token endpoint {self._token_url}"
+            )
+        try:
+            assertion = await self._assertions.client_assertion()
+        except Exception as error:
+            raise TransmitterUnavailableError(
+                error, f"could not obtain the client assertion for the token endpoint {self._token_url}"
+            ) from error
+        if not isinstance(assertion, str) or not assertion.strip():
+            raise TransmitterUnavailableError(
+                None, f"there is no client assertion for the token endpoint {self._token_url}"
+            )
+        return assertion.strip()
+
     def __repr__(self) -> str:
-        return f"ClientCredentialsTokenProvider(token_url={self._token_url!r}, client_id={self._client_id!r})"
+        return (
+            f"ClientCredentialsTokenProvider(token_url={self._token_url!r}, client_id={self._client_id!r}, "
+            f"authentication={self._authentication.value!r})"
+        )
 
 
 class HealthStatus(Enum):
@@ -951,6 +1170,12 @@ class Transmitter:
     push_authorization_header: str = field(default="", repr=False)
     """The ``Authorization`` header the transmitter has to send to the push endpoint, ``""`` if
     none is expected."""
+    subject_issuers: list[str] = field(default_factory=list)
+    """The issuers the transmitter is responsible for besides its own; its events take effect on
+    the users, sessions and tokens of its own issuer and these only, see
+    :attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`. An
+    identity provider is responsible for its own users; a transmitter that is a service of its
+    own, next to the identity provider that issues the tokens, is given the issuer of that."""
 
     def __str__(self) -> str:
         """The name and issuer."""
@@ -968,11 +1193,14 @@ class Transmitter:
             await _maybe_await(self.poller.start())
 
     async def stop(self) -> None:
-        """Stops the background work and sends the acknowledgements the poller owes."""
-        if self.poller is not None:
-            await _maybe_await(self.poller.stop())
-        if self.registrar is not None:
-            await self.registrar.stop()
+        """Stops the background work and sends the acknowledgements the poller owes. The
+        registrar is stopped whatever the poller did; a failure of the poller is raised after."""
+        try:
+            if self.poller is not None:
+                await _maybe_await(self.poller.stop())
+        finally:
+            if self.registrar is not None:
+                await self.registrar.stop()
 
     @property
     def critical_subject_members(self) -> list[str]:

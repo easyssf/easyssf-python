@@ -14,9 +14,12 @@ from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.receiver.errors import ErrorCode, RejectedError, TransmitterUnavailableError
 from easyssf.receiver.jwks import HttpJwkSetSource, StaticJwkSet
 from easyssf.receiver.verifier import (
+    DEFAULT_ACCEPTED_ALGORITHMS,
+    MAX_JTI_LENGTH,
     SUPPORTED_ALGORITHMS,
     IssuerRoutingVerifier,
     JwtVerifier,
+    KnowsIssuer,
     VerifierOptions,
     default_verifier_options,
     rsa_key_bits,
@@ -91,7 +94,8 @@ async def test_rejects_algorithm_that_is_not_accepted():
     transmitter = TestTransmitter()
     claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
     encoded_set = sign_with(transmitter.key, "RS512", SECEVENT_JWT_TYPE, claims)
-    assert await code(verifier(transmitter), encoded_set) == ErrorCode.INVALID_KEY
+    rs256 = replace(options(), accepted_algorithms=["RS256"])
+    assert await code(verifier_with(transmitter, rs256), encoded_set) == ErrorCode.INVALID_KEY
     accepting = replace(options(), accepted_algorithms=["RS256", "RS512"])
     await verifier_with(transmitter, accepting).verify(encoded_set)
     ps = sign_with(transmitter.key, "PS256", SECEVENT_JWT_TYPE, claims)
@@ -413,3 +417,53 @@ async def test_routes_sets_to_the_verifier_of_their_issuer():
         await routing.verify(one.sign_set(claims))
     assert rejected.value.code == ErrorCode.INVALID_AUDIENCE, "verified by the verifier of two"
     assert sorted(routing.issuers) == sorted([one.issuer, two.issuer])
+
+
+async def test_accepts_rsa_and_the_larger_curves_by_default(caplog: pytest.LogCaptureFixture):
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    assert default_verifier_options().accepted_algorithms == DEFAULT_ACCEPTED_ALGORITHMS
+    for algorithm in ["RS256", "RS384", "RS512", "PS256", "PS384", "PS512"]:
+        await verifier(transmitter).verify(sign_with(transmitter.key, algorithm, SECEVENT_JWT_TYPE, claims))
+    p384 = ECKey.generate_key("P-384", parameters={"kid": "ec", "use": "sig"})
+    transmitter.publish_jwks(p384)
+    await verifier(transmitter).verify(sign_with(p384, "ES384", SECEVENT_JWT_TYPE, claims))
+    # the algorithms on 256-bit curves are being deprecated: only when asked for, with a warning
+    p256 = ECKey.generate_key("P-256", parameters={"kid": "ec", "use": "sig"})
+    transmitter.publish_jwks(p256)
+    es256 = sign_with(p256, "ES256", SECEVENT_JWT_TYPE, claims)
+    assert await code(verifier(transmitter), es256) == ErrorCode.INVALID_KEY
+    with caplog.at_level("WARNING", logger="easyssf.receiver"):
+        asked = verifier_with(transmitter, replace(options(), accepted_algorithms=["RS256", "ES256"]))
+    await asked.verify(es256)
+    assert "256-bit elliptic curves" in caplog.text
+    assert caplog.records[-1].algorithms == ["ES256"]
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="easyssf.receiver"):
+        verifier_with(transmitter, replace(options(), accepted_algorithms=["RS256", "ES384"]))
+    assert caplog.text == ""
+
+
+async def test_rejects_set_with_a_jti_the_stores_cannot_keep():
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["jti"] = "a" * MAX_JTI_LENGTH
+    await verifier(transmitter).verify(transmitter.sign_set(claims))
+    claims["jti"] = "a" * (MAX_JTI_LENGTH + 1)
+    with pytest.raises(RejectedError, match="255") as rejected:
+        await verifier(transmitter).verify(transmitter.sign_set(claims))
+    assert rejected.value.code == ErrorCode.INVALID_REQUEST
+
+
+def test_knows_its_issuer_only():
+    transmitter = TestTransmitter()
+    v = verifier(transmitter)
+    assert isinstance(v, KnowsIssuer)
+    assert v.knows_issuer(transmitter.issuer)
+    assert not v.knows_issuer("https://other.example")
+    assert not v.knows_issuer("")
+    routing = IssuerRoutingVerifier({transmitter.issuer: v})
+    assert isinstance(routing, KnowsIssuer)
+    assert routing.knows_issuer(transmitter.issuer)
+    assert not routing.knows_issuer("https://other.example")
+    assert not routing.knows_issuer("")

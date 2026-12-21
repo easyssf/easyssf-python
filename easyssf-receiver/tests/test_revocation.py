@@ -36,7 +36,9 @@ def claims(issuer: str, subject: str = "", session: str = "", issued_at: datetim
 def context(set_claims: Claims) -> EventContext:
     token = EventToken.from_claims(set_claims)
     assert token is not None
-    return EventContext(token, DeliveryMethod.PUSH)
+    # the test transmitter is an SSF service next to the identity provider that issues the
+    # tokens: it is given the issuer of that
+    return EventContext(token, DeliveryMethod.PUSH, [IDP])
 
 
 async def revoke(
@@ -112,12 +114,46 @@ async def test_session_is_revoked_at_the_issuer_of_its_user():
     assert await store.is_session_revoked(IDP, "s3")
 
 
-async def test_identifier_of_another_issuer_is_revoked_at_that_issuer():
+async def test_identifier_of_a_further_issuer_of_the_transmitter_is_revoked_at_that_issuer():
     transmitter = TestTransmitter()
     store = InMemoryTokenRevocationStore()
-    await revoke(transmitter, store, "CaepSessionRevoked", iss_sub("https://third.example", "carol"))
-    assert await store.subject_revoked_at("https://third.example", "carol") is not None
-    assert await store.subject_revoked_at(transmitter.issuer, "carol") is None
+    await revoke(transmitter, store, "CaepSessionRevoked", iss_sub(IDP, "alice"))
+    # an identifier without issuer is one of the transmitter itself
+    await revoke(transmitter, store, "CaepSessionRevoked", opaque("bob"))
+    assert await is_revoked(store, claims(IDP, "alice")), "alice at the further issuer"
+    assert not await is_revoked(store, claims(transmitter.issuer, "alice"))
+    assert await is_revoked(store, claims(transmitter.issuer, "bob")), "bob at the transmitter"
+    assert not await is_revoked(store, claims(IDP, "bob"))
+
+
+async def test_subject_of_an_issuer_the_transmitter_is_not_responsible_for_revokes_nothing():
+    transmitter = TestTransmitter()
+    store = InMemoryTokenRevocationStore()
+    other = "https://other-tenant.example"
+    await revoke(transmitter, store, "CaepSessionRevoked", iss_sub(other, "alice"))
+    await revoke(transmitter, store, "CaepSessionRevoked", complex_subject(iss_sub(other, "alice"), opaque("s1")))
+    await revoke(transmitter, store, "CaepSessionRevoked", complex_subject(None, iss_sub(other, "s1")))
+    assert len(store) == 0, "the transmitter revoked tokens of an issuer it is not responsible for"
+
+
+async def test_user_event_revokes_all_tokens_of_the_user_even_if_its_subject_names_a_session():
+    transmitter = TestTransmitter()
+    store = InMemoryTokenRevocationStore()
+    handler = TokenRevocationHandler(store, None, ["CaepCredentialChange"])
+    subject = complex_subject(iss_sub(IDP, "alice"), opaque("s1"))
+    await revoke(transmitter, store, "CaepCredentialChange", subject, handler)
+    before = now() - timedelta(minutes=1)
+    assert await is_revoked(store, claims(IDP, "alice", "s2", before)), "the other sessions of the user as well"
+    assert not await is_revoked(store, claims(IDP, "bob", "s3", before))
+
+
+async def test_user_event_that_only_names_a_session_revokes_that_session():
+    transmitter = TestTransmitter()
+    store = InMemoryTokenRevocationStore()
+    handler = TokenRevocationHandler(store, None, ["CaepCredentialChange"])
+    await revoke(transmitter, store, "CaepCredentialChange", complex_subject(None, iss_sub(IDP, "s1")), handler)
+    assert await is_revoked(store, claims(IDP, "alice", "s1")), "the session the subject names"
+    assert not await is_revoked(store, claims(IDP, "alice", "s2")), "and only that"
 
 
 async def test_ignores_other_events_and_subjects_without_session_or_subject():
@@ -311,3 +347,52 @@ async def test_revocation_middleware_passes_other_scopes_through():
 
     await middleware({"type": "lifespan"}, receive, send)
     assert seen == ["lifespan"]
+
+
+async def test_expired_revocations_are_removed_now_and_then_not_with_every_revocation():
+    clock = ManualClock()
+    store = InMemoryTokenRevocationStore(timedelta(minutes=10), clock)
+    await store.revoke_session(IDP, "s1")
+    await store.revoke_subject(IDP, "alice", clock.now)
+    clock.advance(timedelta(minutes=10, seconds=1))
+    # expired: no longer answered, although still in memory
+    assert not await is_revoked(store, claims(IDP, "alice", "s1"))
+    await store.revoke_session(IDP, "s2")
+    assert len(store) == 1, "the expired ones are removed with the revocation that follows"
+    # not again within a minute
+    clock.advance(timedelta(minutes=9, seconds=1))
+    await store.revoke_session(IDP, "s3")
+    clock.advance(timedelta(seconds=30))
+    await store.revoke_session(IDP, "s4")
+    clock.advance(timedelta(seconds=20))
+    await store.revoke_session(IDP, "s5")
+    assert len(store) == 4, "s2 expired and stays until the next cleanup"
+    clock.advance(timedelta(seconds=15))
+    await store.revoke_session(IDP, "s6")
+    assert len(store) == 4, "s2 removed a minute after the last cleanup"
+
+
+async def test_expired_revocation_that_was_not_removed_yet_does_not_count_for_a_revocation_that_follows():
+    clock = ManualClock()
+    store = InMemoryTokenRevocationStore(timedelta(minutes=10), clock)
+    late = clock.now + timedelta(hours=1)
+    await store.revoke_subject(IDP, "alice", late)
+    # a revocation that is still valid is not shortened by an event delivered late
+    early = clock.now - timedelta(hours=1)
+    await store.revoke_subject(IDP, "alice", early)
+    assert await store.subject_revoked_at(IDP, "alice") == late
+    # keep the cleanup away: it ran a moment ago when the revocation expires
+    clock.advance(timedelta(minutes=9, seconds=30))
+    await store.revoke_session(IDP, "s1")
+    clock.advance(timedelta(seconds=40))
+    await store.revoke_subject(IDP, "alice", early)
+    assert await store.subject_revoked_at(IDP, "alice") == early, "the expired revocation counted"
+
+
+async def test_many_revocations_at_once_do_not_go_through_all_revocations_each_time():
+    store = InMemoryTokenRevocationStore(timedelta(hours=1))
+    started = now()
+    for i in range(50_000):
+        await store.revoke_subject(IDP, f"user-{i}", started)
+    assert len(store) == 50_000
+    assert now() - started < timedelta(seconds=5)

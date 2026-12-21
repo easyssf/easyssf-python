@@ -3,8 +3,10 @@ clock and waiting helpers. The port of ``easyssf-test`` of the Java library."""
 
 from easyssf.core.signing import JWT_TYPE, SECEVENT_JWT_TYPE
 
+from .clientauth import JWT_BEARER, PEER_CERTIFICATE_EXTENSION
 from .clock import ManualClock
-from .keys import SigningKey, claims_of, generate_key, shared_key, sign, sign_with, unsigned
+from .keys import SigningKey, claims_of, generate_key, public_jwk, shared_key, sign, sign_with, unsigned
+from .tls import TlsIdentity, TlsServer, TlsTransport, new_tls_identity
 from .transmitter import (
     ACCESS_TOKEN,
     AUDIENCE,
@@ -23,7 +25,9 @@ __all__ = [
     "AUDIENCE",
     "CLIENT_ID",
     "CLIENT_SECRET",
+    "JWT_BEARER",
     "JWT_TYPE",
+    "PEER_CERTIFICATE_EXTENSION",
     "SECEVENT_JWT_TYPE",
     "InProcessTransport",
     "ManualClock",
@@ -31,11 +35,16 @@ __all__ = [
     "ReportedError",
     "SigningKey",
     "TestTransmitter",
+    "TlsIdentity",
+    "TlsServer",
+    "TlsTransport",
     "claims_of",
     "client_for",
     "during",
     "eventually",
     "generate_key",
+    "new_tls_identity",
+    "public_jwk",
     "shared_key",
     "sign",
     "sign_with",

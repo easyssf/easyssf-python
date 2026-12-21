@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
@@ -31,14 +31,23 @@ class EventContext:
     Args:
         token: the verified SET.
         delivery: how the SET arrived.
+        subject_issuers: the issuers the transmitter of the SET is responsible for besides its
+            own, see :attr:`subject_issuers`; none by default.
     """
 
-    __slots__ = ("_delivery", "_subject", "_token")
+    __slots__ = ("_delivery", "_subject", "_subject_issuers", "_token")
 
-    def __init__(self, token: EventToken, delivery: DeliveryMethod) -> None:
+    def __init__(
+        self, token: EventToken, delivery: DeliveryMethod, subject_issuers: Iterable[str] | None = None
+    ) -> None:
         self._token = token
         self._subject = Subject.from_claims(token.subject_id)
         self._delivery = delivery
+        issuers = [token.issuer] if token.issuer else []
+        for issuer in subject_issuers or ():
+            if issuer.strip() and issuer not in issuers:
+                issuers.append(issuer)
+        self._subject_issuers = tuple(issuers)
 
     @property
     def event_token(self) -> EventToken:
@@ -55,6 +64,21 @@ class EventContext:
         """The key for making the side effects of a handler idempotent, the issuer and ``jti`` of
         the SET: a SET is handled at least once, not exactly once (see :class:`Handler`)."""
         return self._token.idempotency_key
+
+    @property
+    def subject_issuers(self) -> tuple[str, ...]:
+        """The issuers the transmitter of the SET is responsible for: its own, the ``iss`` of the
+        SET, first, and those the receiver was told it may name subjects of
+        (``easyssf.receiver.subject-issuers``). A handler acts on the users, sessions and tokens
+        of these issuers only, whatever the subject of the event names: the signature of a SET
+        proves who sent it, not that the sender is responsible for the subject. With several
+        transmitters, the identity providers of the tenants of an application for instance, this
+        keeps one from ending the sessions of the users of another."""
+        return self._subject_issuers
+
+    def is_subject_issuer(self, issuer: str) -> bool:
+        """Whether ``issuer`` is one of the :attr:`subject_issuers`."""
+        return issuer in self._subject_issuers
 
     @property
     def event_types(self) -> list[str]:

@@ -6,6 +6,13 @@ transport routes requests for the transmitter's host to :meth:`TestTransmitter.h
 socket, and :meth:`TestTransmitter.asgi` mounts the same handler on an ASGI server when a real
 port is wanted. The port of ``ssftest`` of the Go port.
 
+The client authenticates at the token endpoint with its secret (``CLIENT_SECRET``,
+``client_secret_basic`` or ``client_secret_post``) unless the transmitter is told to require a
+signed assertion (:meth:`TestTransmitter.require_private_key_jwt`), an assertion of the platform
+(:meth:`TestTransmitter.require_client_assertion`) or, when it serves over TLS
+(:meth:`TestTransmitter.start_tls`), a client certificate
+(:meth:`TestTransmitter.require_client_certificate`).
+
 Example:
     >>> transmitter = TestTransmitter()
     >>> subject = complex_subject(iss_sub(transmitter.issuer, "alice"), opaque("session-1"))
@@ -18,15 +25,13 @@ Example:
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -47,7 +52,14 @@ from easyssf.core import (
 )
 from easyssf.core.signing import JWT_TYPE, SECEVENT_JWT_TYPE, Signer
 
-from .keys import SigningKey, claims_of, shared_key, sign
+from .clientauth import ClientAuthentication
+from .keys import SigningKey, claims_of, public_jwk, shared_key, sign
+
+if TYPE_CHECKING:
+    from cryptography import x509
+    from joserfc.jwk import ECKey, OKPKey, RSAKey
+
+    from .tls import TlsIdentity, TlsServer
 
 __all__ = [
     "ACCESS_TOKEN",
@@ -153,6 +165,10 @@ class TestTransmitter:
         self._valid_access_token = ACCESS_TOKEN
         self._stream_issuer = ""
         self._user_agent = ""
+        # the authorization_header of the delivery by stream, kept to itself as transmitters do with
+        # the secret of the receiver
+        self._push_authorization_headers: dict[str, str] = {}
+        self._client_auth = ClientAuthentication(CLIENT_ID, CLIENT_SECRET)
         self._waiters: list[asyncio.Future[None]] = []  # the held poll requests, woken when a SET is queued
         self._transport: InProcessTransport | None = None
         self._client: httpx.AsyncClient | None = None
@@ -330,8 +346,17 @@ class TestTransmitter:
         self._queued.append(_QueuedSet(jti, encoded_set))
         self._wake_polls()
 
+    def push_authorization_header(self, stream_id: str) -> str:
+        """The ``Authorization`` header the receiver last asked the transmitter to send with a push
+        on the stream, ``""`` if none was set; the stream configurations the transmitter returns do
+        not contain it."""
+        return self._push_authorization_headers.get(stream_id, "")
+
     def reset(self) -> None:
-        """Forgets streams, queued SETs and what the receiver reported."""
+        """Forgets streams, queued SETs and what the receiver reported. How the client
+        authenticates stays as it was set."""
+        self._push_authorization_headers = {}
+        self._client_auth.failures.clear()
         self._streams, self._queued, self._acknowledged, self._reported_errors = [], [], [], []
         self._verification_requests, self._added_subjects, self._removed_subjects = [], [], []
         self._polls = 0
@@ -341,6 +366,92 @@ class TestTransmitter:
         self._valid_access_token = ACCESS_TOKEN
         self._stream_issuer = ""
         self._wake_polls()
+
+    # -- how the client authenticates --------------------------------------------------------------------
+
+    def require_private_key_jwt(self, *client_keys: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> None:
+        """Makes the token endpoint authenticate the client with ``private_key_jwt`` (RFC 7523;
+        OpenID Connect Core 1.0, section 9) instead of its secret: the token request has to carry a
+        JWT signed with one of the given keys, with the client id as ``iss`` and ``sub``, the token
+        endpoint or the issuer as ``aud``, an ``exp`` in the future and a ``jti`` that was not used
+        before. ``client_keys`` are the public keys of the client, as for :meth:`publish_jwks`."""
+        self._client_auth.require_private_key_jwt([public_jwk(key) for key in client_keys])
+
+    def require_client_assertion(
+        self, issuer: str, subject: str, *issuer_keys: SigningKey | RSAKey | ECKey | OKPKey | Claims
+    ) -> None:
+        """Makes the token endpoint authenticate the client by a JWT the platform it runs on issued
+        for it (RFC 7523, section 2.2), such as the projected service account token of a Kubernetes
+        pod, instead of its secret: the transmitter federates with the issuer of the platform. The
+        token request has to carry a JWT signed with one of the given keys, with the given ``iss``
+        and ``sub``, the token endpoint or the issuer of the transmitter as ``aud`` and an ``exp``
+        in the future. The same JWT is accepted again until it expires, as the platform replaces it
+        only then. :meth:`sign_client_assertion` makes such a JWT.
+
+        Args:
+            issuer: the issuer of the platform, for Kubernetes the one of the cluster.
+            subject: the name of the client at the platform, for Kubernetes
+                ``system:serviceaccount:<namespace>:<name>``.
+            *issuer_keys: the public keys of the platform, as for :meth:`publish_jwks`.
+        """
+        self._client_auth.require_client_assertion(issuer, subject, [public_jwk(key) for key in issuer_keys])
+
+    def require_client_certificate(self, client_certificate: x509.Certificate | TlsIdentity) -> None:
+        """Makes the token endpoint authenticate the client by the certificate of its TLS handshake
+        (RFC 8705, section 2) instead of its secret, and binds the access token to it: stream
+        management and poll requests with the token are answered with 401 unless the client
+        presents the certificate there as well (RFC 8705, section 3). For a transmitter that serves
+        over TLS, see :meth:`start_tls`."""
+        from .tls import certificate_der
+
+        self._client_auth.require_client_certificate(certificate_der(client_certificate))
+
+    def require_client_secret(self) -> None:
+        """Makes the token endpoint authenticate the client by its secret again, the default."""
+        self._client_auth.require_client_secret()
+
+    def client_authentication_failures(self) -> list[str]:
+        """Why the transmitter refused clients, in the order of the requests: at the token endpoint,
+        and at the other endpoints for an access token without the certificate it is bound to. A
+        snapshot."""
+        return list(self._client_auth.failures)
+
+    def sign_client_assertion(self, issuer_key: SigningKey, issuer: str, subject: str, expires_at: datetime) -> str:
+        """Signs a JWT as a platform does for a workload, to authenticate with where
+        :meth:`require_client_assertion` asks for one: with the token endpoint as ``aud``, a ``jti``
+        and an ``iat`` of its own.
+
+        Args:
+            issuer_key: the key of the platform.
+            issuer: the issuer of the platform.
+            subject: the name of the client at the platform.
+            expires_at: the ``exp`` of the JWT.
+        """
+        claims: Claims = {
+            "iss": issuer,
+            "sub": subject,
+            "aud": self.token_url,
+            "jti": new_jti(),
+            "iat": int(time.time()),
+            "exp": int(expires_at.timestamp()),
+        }
+        return sign(issuer_key, JWT_TYPE, claims)
+
+    async def start_tls(self, server: TlsIdentity, *trusted_clients: TlsIdentity) -> TlsServer:
+        """Serves the transmitter over TLS on a loopback port, for tests of mutual TLS, which the
+        in-process :attr:`client` cannot do: there is no handshake. The issuer stays the one of the
+        transmitter; :meth:`TlsServer.client` hands out clients that reach the port under it, so
+        ``server`` has to be valid for the host of the issuer,
+        ``new_tls_identity("transmitter", transmitter.host)``.
+
+        The server asks every client for a certificate without requiring one: a client without
+        certificate is refused where one is needed, at the token endpoint once
+        :meth:`require_client_certificate` was called, and a client with a certificate that is not
+        one of ``trusted_clients`` fails the handshake. Close the server when the test is done,
+        ``async with await transmitter.start_tls(...) as server:`` does."""
+        from .tls import TlsServer
+
+        return await TlsServer.start(self, server, trusted_clients)
 
     # -- documents and streams -------------------------------------------------------------------------
 
@@ -352,9 +463,12 @@ class TestTransmitter:
         """Stops serving the document at the path, so that requests for it are answered with 404."""
         self._documents.pop(path, None)
 
-    def publish_jwks(self, *keys: SigningKey) -> None:
-        """Serves the public keys as the JWK Set, replacing the one before."""
-        self.publish_document(_REALM + _JWKS_PATH, _dumps({"keys": [key.public_jwk() for key in keys]}))
+    def publish_jwks(self, *keys: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> None:
+        """Serves the public keys as the JWK Set, replacing the one before. A key is a
+        :class:`SigningKey`, a joserfc key of any type or a public JWK as a ``dict``, for tests with
+        a transmitter that does not sign with RSA; the ``PublishJWKS`` and ``PublishJWKs`` of the
+        Go port."""
+        self.publish_document(_REALM + _JWKS_PATH, _dumps({"keys": [public_jwk(key) for key in keys]}))
 
     def publish_metadata(self, location: MetadataLocation) -> None:
         """Serves the transmitter metadata at the given location, removing it from the other."""
@@ -391,7 +505,10 @@ class TestTransmitter:
         requested = stream.get("events_requested")
         stream["events_delivered"] = list(requested) if isinstance(requested, list) else []
         delivery = dict(object_member(stream, "delivery") or {})
-        delivery.pop("authorization_header", None)
+        # kept to itself, as transmitters do with the secret of the receiver
+        header = delivery.pop("authorization_header", None)
+        if isinstance(header, str):
+            self._push_authorization_headers[stream_id] = header
         if string_member(delivery, "method") == POLL_URI:
             delivery["endpoint_url"] = self.poll_url
         stream["delivery"] = delivery
@@ -514,6 +631,9 @@ class TestTransmitter:
             return self._handle_token(request, body)
         if request.headers.get("Authorization") != "Bearer " + self._valid_access_token:
             return _respond(401)
+        if not self._client_auth.presents_bound_certificate(request, endpoint):
+            # RFC 8705, section 3: the token is of no use without the certificate it is bound to
+            return httpx.Response(401, headers={**_JSON_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"'})
         claims: Claims = {}
         if body.strip():
             try:
@@ -544,12 +664,12 @@ class TestTransmitter:
         form = {
             name: values[0] for name, values in parse_qs(body.decode(errors="replace"), keep_blank_values=True).items()
         }
-        basic = _basic_auth(request.headers.get("Authorization", ""))
-        authenticated = basic == (CLIENT_ID, CLIENT_SECRET) or (
-            form.get("client_id") == CLIENT_ID and form.get("client_secret") == CLIENT_SECRET
-        )
-        if not authenticated or form.get("grant_type") != "client_credentials":
-            return _respond_json(401, {"error": "invalid_client"})
+        failure = self._client_auth.authenticate(request, form, self.token_url, self._issuer)
+        if failure:
+            return _respond_json(401, {"error": "invalid_client", "error_description": failure})
+        if form.get("grant_type") != "client_credentials":
+            return _respond_json(400, {"error": "unsupported_grant_type"})
+        self._client_auth.bind_access_token(request)
         self._tokens += 1
         return _respond_json(200, {"access_token": self._valid_access_token, "token_type": "Bearer", "expires_in": 300})
 
@@ -692,18 +812,6 @@ def client_for(*transmitters: TestTransmitter) -> httpx.AsyncClient:
 def _resolve(waiter: asyncio.Future[None]) -> None:
     if not waiter.done():
         waiter.set_result(None)
-
-
-def _basic_auth(header: str) -> tuple[str, str] | None:
-    scheme, _, credentials = header.partition(" ")
-    if scheme.lower() != "basic":
-        return None
-    try:
-        decoded = base64.b64decode(credentials.strip(), validate=True).decode()
-    except (binascii.Error, ValueError):
-        return None
-    user, separator, password = decoded.partition(":")
-    return (user, password) if separator else None
 
 
 def _respond(status: int, body: str = "") -> httpx.Response:

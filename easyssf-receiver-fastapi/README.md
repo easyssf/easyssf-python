@@ -30,7 +30,13 @@ app = FastAPI(lifespan=receiver_lifespan(receiver))  # or receiver_lifespan(rece
 ## The push endpoint
 
 `push_router_for` mounts `POST easyssf.receiver.push.endpoint-path` (`/ssf/push` by default),
-`push_router(handler, path)` any push handler at any path. The transmitter authenticates with its
+`push_router(handler, path)` any push handler at any path. With
+`easyssf.receiver.push.endpoints: per-transmitter` (or `both`) `push_router_for` also mounts an
+endpoint for every transmitter that delivers by push, at the path followed by its name
+(`/ssf/push/default`, `/ssf/push/<name>`), which accepts the SETs and the `Authorization` header
+of that transmitter only; `push_router(receiver.push_handler_for(name), path)` mounts one of them
+elsewhere. A request without the expected header is answered with `401` before its body is read,
+where the endpoint knows the header without the SET. The transmitter authenticates with its
 `Authorization` header and the SET with its signature, so the route belongs outside the
 authentication of the application; it is left out of the OpenAPI schema. The response is the
 one of RFC 8935: `202` for an accepted SET, `400` with an error document (`application/json`,

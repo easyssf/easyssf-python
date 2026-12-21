@@ -23,13 +23,21 @@ from easyssf.fastapi import (
     receiver_lifespan,
     revocation_dependency,
 )
-from easyssf.receiver.config import ReceiverConfig, default_receiver_config
+from easyssf.receiver.config import ReceiverConfig, TransmitterConfig, default_receiver_config
 from easyssf.receiver.errors import StoreError
 from easyssf.receiver.event import EventContext, for_event
 from easyssf.receiver.push import MAX_SET_SIZE, PushResponse
 from easyssf.receiver.receiver import Receiver
 from easyssf.receiver.revocation import InMemoryTokenRevocationStore, TokenClaims
-from easyssf.testing import AUDIENCE, SECEVENT_JWT_TYPE, TestTransmitter, eventually, shared_key, sign
+from easyssf.testing import (
+    AUDIENCE,
+    SECEVENT_JWT_TYPE,
+    TestTransmitter,
+    client_for,
+    eventually,
+    shared_key,
+    sign,
+)
 
 SECRET = "Bearer s3cr3t"
 PUSH_HEADERS = {"Authorization": SECRET, "Content-Type": "application/secevent+jwt"}
@@ -181,6 +189,9 @@ async def test_push_route_buffers_no_more_than_the_limit_whatever_the_chunks():
     seen: list[int] = []
 
     class Spy:
+        def authenticate(self, authorization: str | None) -> PushResponse | None:
+            return None
+
         async def handle(self, authorization: str | None, body: bytes) -> PushResponse:
             seen.append(len(body))
             return PushResponse(413, None)
@@ -405,3 +416,55 @@ async def test_health_route_is_mounted_at_the_given_path(path: str):
     app.include_router(health_router(receiver, path=path))
     async with client_of(app) as client:
         assert (await client.get(path)).status_code == 200
+
+
+# an endpoint per transmitter
+
+
+async def test_push_route_rejects_a_request_without_the_header_before_its_body_is_read():
+    transmitter = TestTransmitter()
+    receiver = Receiver(push_config(transmitter), http_client=transmitter.client)
+    app = FastAPI()
+    app.include_router(push_router_for(receiver))
+
+    async def unread() -> AsyncIterator[bytes]:
+        raise AssertionError("the body was read")
+        yield b""
+
+    async with client_of(app) as client:
+        response = await client.post("/ssf/push", content=unread(), headers={"Authorization": "Bearer wrong"})
+    assert response.status_code == 401 and response.json()["err"] == "authentication_failed"
+
+
+async def test_push_router_for_mounts_the_endpoints_the_configuration_asks_for():
+    first, second = TestTransmitter(host="first.example"), TestTransmitter(host="second.example")
+    config = default_receiver_config()
+    config.transmitter_issuer = first.issuer
+    config.expected_audience = AUDIENCE
+    config.push.expected_auth_header = "Bearer first"
+    config.push.endpoints = "both"
+    other = TransmitterConfig(transmitter_issuer=second.issuer, expected_audience=AUDIENCE)
+    other.push.expected_auth_header = "Bearer second"
+    config.transmitters = {"second": other}
+    receiver = Receiver(config, http_client=client_for(first, second))
+    app = FastAPI()
+    app.include_router(push_router_for(receiver))
+    of_first = first.set("CaepSessionRevoked", iss_sub(first.issuer, "alice"))
+    of_second = second.set("CaepSessionRevoked", iss_sub(second.issuer, "alice"))
+    async with client_of(app) as client:
+
+        async def post(path: str, authorization: str, body: str) -> httpx.Response:
+            return await client.post(path, content=body, headers={"Authorization": authorization})
+
+        assert (await post("/ssf/push", "Bearer second", of_second)).status_code == 202
+        assert (await post("/ssf/push/default", "Bearer first", of_first)).status_code == 202
+        assert (await post("/ssf/push/second", "Bearer first", of_second)).status_code == 401
+        wrong = await post("/ssf/push/second", "Bearer second", of_first)
+        assert wrong.status_code == 400 and wrong.json()["err"] == "invalid_issuer"
+        assert (await post("/ssf/push/unknown", "Bearer second", of_second)).status_code == 404
+    config.push.endpoints = "per-transmitter"
+    app = FastAPI()
+    app.include_router(push_router_for(Receiver(config, http_client=client_for(first, second))))
+    async with client_of(app) as client:
+        response = await client.post("/ssf/push", content=of_first, headers={"Authorization": "Bearer first"})
+        assert response.status_code == 404, "no shared endpoint"

@@ -299,3 +299,19 @@ def test_configuration_error_lists_the_failures():
     assert str(error) == (
         "the SSF receiver configuration is invalid:\n  transmitter-issuer: must be set\n  poll.interval: must be positive"
     )
+
+
+# SsfEventContextTests: the issuers a transmitter is responsible for
+
+
+def test_transmitter_is_responsible_for_its_own_issuer_and_those_it_was_given():
+    idp = "https://idp.example"
+    token = EventToken.from_claims({"jti": "1", "iss": "https://t.example", "iat": 1, "events": {"e": {}}})
+    assert token is not None
+    own = EventContext(token, DeliveryMethod.PUSH)
+    assert own.subject_issuers == ("https://t.example",)
+    given = EventContext(token, DeliveryMethod.PUSH, [idp, " ", "", "https://t.example", idp])
+    assert given.subject_issuers == ("https://t.example", idp)
+    assert given.is_subject_issuer(idp)
+    assert not own.is_subject_issuer(idp)
+    assert not own.is_subject_issuer("")
