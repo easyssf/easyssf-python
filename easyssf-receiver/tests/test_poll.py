@@ -231,11 +231,17 @@ async def test_fetches_the_backlog_past_a_set_that_could_not_be_handled():
 
     options = replace(poller_options(), max_events=2)
     p = poller_with(transmitter, processor(transmitter).add_handler(failing_on_the_first), options)
-    first, second, third = queue(transmitter), queue(transmitter), queue(transmitter)
-    await p.poll_now()
-    assert transmitter.acknowledged_sets == [second, third], "the SETs behind the failing one were not fetched"
-    assert handled.count(second) == 1 and handled.count(third) == 1
+    first = queue(transmitter)
+    others = [queue(transmitter) for _ in range(10)]
+    assert await p.poll_now() == 11, "a SET that came back within the poll is counted once"
+    assert sorted(transmitter.acknowledged_sets) == sorted(others), "the SETs behind the failing one were not fetched"
+    # the SETs of a response are handled in the order of their jti
+    assert handled.count(first) == 1, "the failing handler was called again within the poll"
+    assert sorted(handled) == sorted([first, *others])
     assert transmitter.queued_set_count == 1
+    # the next poll tries the one left again
+    await p.poll_now()
+    assert handled.count(first) == 2
 
 
 async def test_poller_obtains_new_access_token_when_the_transmitter_rejects_the_current_one():

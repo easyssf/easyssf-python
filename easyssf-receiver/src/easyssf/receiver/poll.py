@@ -560,18 +560,27 @@ class Poller:
 
     async def _poll_requests(self, endpoint: str, key: str, hold: bool) -> _PollResult:
         result = _PollResult()
+        # the SETs of this poll that were neither acknowledged nor reported
+        unsettled: set[str] = set()
 
         async def process_all(response: Claims) -> int:
             """Processes the SETs of a response and returns how many of them were settled."""
             sets = _sets_of(response)
             settled_before = result.settled
             for jti, encoded in sets:
+                if jti in unsettled:
+                    # it comes back with every request of this poll (RFC 8936, section 2.4), next
+                    # to the SETs fetched behind it: the handlers that failed on it are not called
+                    # again before the next poll
+                    continue
                 settled, failure = await self._process(key, jti, encoded)
                 if settled:
                     result.settled += 1
+                else:
+                    unsettled.add(jti)
                 if failure:
                     result.failures.append(failure)
-            result.fetched += len(sets)
+                result.fetched += 1
             return result.settled - settled_before
 
         more_available = True

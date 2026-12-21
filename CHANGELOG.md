@@ -17,7 +17,8 @@ All notable changes to this project are documented in this file. The format foll
   with a handler that fails on the first SET and `poll.max-events` of 1 the same SET was fetched
   and handled a hundred times within one poll. More is now only asked for after a request
   settled a SET, as the Go receiver does; the SETs left are fetched with the next poll, after the
-  interval.
+  interval. A SET that could not be settled and comes back next to the ones fetched behind it is
+  handled once per poll, not with every request of it; this the Go receiver does not do yet.
 - Handlers that are cancelled release the claim of their SET. When a poller stopped while a
   handler ran, the claim stayed until its lease ran out (`dedup.lease`, one minute by default), and
   the SET, delivered again, was left as being handled elsewhere until then. The claim is now given
