@@ -196,6 +196,48 @@ async def test_does_not_acknowledge_set_that_could_not_be_handled_so_that_it_is_
     assert attempts == 2, "redelivered"
 
 
+async def test_does_not_fetch_the_backlog_while_no_set_could_be_settled():
+    # RFC 8936, section 2.4: a SET that was neither acknowledged nor reported comes back with the
+    # next request, so asking for more would only call the handler that failed on it again
+    transmitter = TestTransmitter()
+    handled: list[str] = []
+
+    async def failing_on_the_first(context: EventContext) -> None:
+        handled.append(context.event_token.jti)
+        if context.event_token.jti == first:
+            raise RuntimeError("the handler is down")
+
+    options = replace(poller_options(), max_events=1)
+    p = poller_with(transmitter, processor(transmitter).add_handler(failing_on_the_first), options)
+    first, second = queue(transmitter), queue(transmitter)
+    assert await p.poll_now() == 1
+    assert transmitter.poll_requests == 1, "more was asked for although nothing was settled"
+    assert handled == [first], "the failing handler was called again within the poll"
+    assert transmitter.acknowledged_sets == []
+    # the next poll tries again, and the backlog is fetched once the handler recovered
+    first = ""
+    assert await p.poll_now() == 2
+    assert transmitter.acknowledged_sets == [handled[0], second]
+
+
+async def test_fetches_the_backlog_past_a_set_that_could_not_be_handled():
+    transmitter = TestTransmitter()
+    handled: list[str] = []
+
+    async def failing_on_the_first(context: EventContext) -> None:
+        handled.append(context.event_token.jti)
+        if context.event_token.jti == first:
+            raise RuntimeError("the handler is down")
+
+    options = replace(poller_options(), max_events=2)
+    p = poller_with(transmitter, processor(transmitter).add_handler(failing_on_the_first), options)
+    first, second, third = queue(transmitter), queue(transmitter), queue(transmitter)
+    await p.poll_now()
+    assert transmitter.acknowledged_sets == [second, third], "the SETs behind the failing one were not fetched"
+    assert handled.count(second) == 1 and handled.count(third) == 1
+    assert transmitter.queued_set_count == 1
+
+
 async def test_poller_obtains_new_access_token_when_the_transmitter_rejects_the_current_one():
     transmitter = TestTransmitter()
     p = Poller(

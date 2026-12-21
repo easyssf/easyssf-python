@@ -6,7 +6,6 @@ the Go port and of ``org.easyssf.receiver.session``."""
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -15,6 +14,7 @@ from typing import Final, Protocol, TypeAlias, runtime_checkable
 from easyssf.core import Claims, Format, Subject, SubjectIdentifier, event_types, string_member
 from easyssf.core.scim import ScimSubject
 
+from ._threads import run_in_thread
 from .config import DEFAULT_SCIM_ATTRIBUTE_CLAIMS
 from .event import EventContext
 from .revocation import DEFAULT_SESSION_EVENT_TYPES, resolve_event_types
@@ -92,9 +92,7 @@ class SessionTerminatorFunc:
 
     async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
         """Calls the function, in a worker thread if it is sync."""
-        result = (
-            self._func(subject, issuers) if self._is_async else await asyncio.to_thread(self._func, subject, issuers)
-        )
+        result = self._func(subject, issuers) if self._is_async else await run_in_thread(self._func, subject, issuers)
         if inspect.isawaitable(result):
             result = await result
         return int(result)

@@ -562,7 +562,9 @@ class Poller:
         result = _PollResult()
 
         async def process_all(response: Claims) -> int:
+            """Processes the SETs of a response and returns how many of them were settled."""
             sets = _sets_of(response)
+            settled_before = result.settled
             for jti, encoded in sets:
                 settled, failure = await self._process(key, jti, encoded)
                 if settled:
@@ -570,15 +572,18 @@ class Poller:
                 if failure:
                     result.failures.append(failure)
             result.fetched += len(sets)
-            return len(sets)
+            return result.settled - settled_before
 
         more_available = True
         request = 0
         while more_available and request < _MAX_REQUESTS_PER_POLL:
             # only the first request of a poll is held, a backlog is fetched right away
             response = await self._request(endpoint, key, self._options.max_events, not (hold and request == 0))
-            sets = await process_all(response)
-            more_available = response.get("moreAvailable") is True and sets > 0
+            settled = await process_all(response)
+            # more is only asked for after progress: SETs that were neither acknowledged nor
+            # reported come back with the next request (RFC 8936, section 2.4), which would fetch
+            # the same ones and call the handlers that failed on them again, request after request
+            more_available = response.get("moreAvailable") is True and settled > 0
             request += 1
         if not hold and await self._pending_size(key) > 0:
             # acknowledge right away instead of with the next poll; a long poll sends its next

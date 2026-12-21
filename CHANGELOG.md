@@ -9,6 +9,25 @@ All notable changes to this project are documented in this file. The format foll
 
 - The Keycloak of the examples is 26.8.4-0 (was 26.8.2-3).
 
+### Fixed
+
+- A poll no longer calls a failing handler up to a hundred times in a row. While the transmitter
+  said `moreAvailable`, the poller asked for the next batch although no SET of the last one could
+  be acknowledged or reported: these come back with the next request (RFC 8936, section 2.4), so
+  with a handler that fails on the first SET and `poll.max-events` of 1 the same SET was fetched
+  and handled a hundred times within one poll. More is now only asked for after a request
+  settled a SET, as the Go receiver does; the SETs left are fetched with the next poll, after the
+  interval.
+- Handlers that are cancelled release the claim of their SET. When a poller stopped while a
+  handler ran, the claim stayed until its lease ran out (`dedup.lease`, one minute by default), and
+  the SET, delivered again, was left as being handled elsewhere until then. The claim is now given
+  up before the cancellation goes on. A sync handler or `SessionTerminator` cannot be cancelled in
+  its worker thread: its claim is renewed and released once the thread ended, so that the SET is
+  not handled a second time next to it.
+- `Receiver.start`, `stop` and `aclose` no longer overlap. A `stop` during a `start` stopped the
+  transmitters started so far and left the others running in a receiver that counted as stopped;
+  the calls now wait for each other.
+
 ## [0.9.0] - 2026-12-21
 
 A release for receivers with several transmitters, and for authorization servers that take no

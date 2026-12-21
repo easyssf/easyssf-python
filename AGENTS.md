@@ -101,7 +101,9 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
   Background work (`StreamRegistrar`, `Poller`, `Transmitter`, `Receiver`) runs as `asyncio.Task`s
   owned by the component: `start()` returns at once, `stop()` cancels and awaits them. No threads
   in the library; a sync callable a user hands in as a handler or session terminator runs in a
-  worker thread through `asyncio.to_thread`, an async one is awaited. Sync adapters for sync
+  worker thread through `run_in_thread` of `_threads.py` (`asyncio.to_thread` that tells the
+  processor about a thread that outlived a cancellation, so that the claim of the SET is only
+  released when the thread ended), an async one is awaited. Sync adapters for sync
   frameworks (Flask) live in the framework distribution and run the receiver in a loop of their own.
 - **Raw claims are `dict[str, Any]`** (`easyssf.core.Claims`), decoded with `json.loads`: Python
   integers are exact, so there is no `json.Number`; the accessors (`string_member`,
@@ -140,7 +142,8 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
 - **A dropped request must not cancel the handlers.** `PushHandler.handle` runs the processing in
   a task shielded from the caller's cancellation (`asyncio.shield` over a task the handler owns); an
   exception in a handler is caught by the processor, counted as a failed handler and becomes a 500,
-  and the dedup store releases the claim.
+  and the dedup store releases the claim. A cancellation of `Processor.process` itself (a poller
+  that stops) releases the claim too, before it goes on.
 - **Time is `datetime` with `tzinfo=UTC`** and durations are `timedelta`. Components that measure
   time take a `Clock` (`Callable[[], datetime]`, `system_clock` by default) the tests move by hand.
 - **Calls to the transmitter go through `exchange`/`send` in `transmitter.py`**: a per-call timeout

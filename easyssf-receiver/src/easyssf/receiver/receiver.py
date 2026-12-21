@@ -6,6 +6,7 @@ of the Go port.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -229,6 +230,7 @@ class Receiver:
         self._by_issuer: dict[str, Transmitter] = {}
         self._started = False
         self._closed = False
+        self._lifecycle = asyncio.Lock()
         self._assertions = client_assertion_provider
 
         self._dedup: JtiDedupStore | None = None
@@ -738,6 +740,12 @@ class Receiver:
         Raises:
             RuntimeError: when the receiver was closed.
         """
+        # one transition at a time: a stop that ran while the transmitters are being started
+        # would stop the ones started so far and leave the others running in a stopped receiver
+        async with self._lifecycle:
+            await self._start()
+
+    async def _start(self) -> None:
         if self._closed:
             raise RuntimeError("The SSF receiver was closed, a closed receiver cannot start again")
         if self._started:
@@ -775,6 +783,10 @@ class Receiver:
         """Ends the background work: pollers send the acknowledgements they owe, registrars delete
         streams configured for it. Every transmitter is stopped even when one fails to; the first
         failure is raised afterwards."""
+        async with self._lifecycle:
+            await self._stop()
+
+    async def _stop(self) -> None:
         if not self._started:
             return
         self._started = False
@@ -799,21 +811,22 @@ class Receiver:
         of its own when no ``http_client`` was given, and the one that adds the configured
         ``user-agent``. A given client is the caller's and stays open. A closed receiver cannot
         start again; ``async with receiver:`` closes it on exit. Calling it again has no effect."""
-        try:
-            await self.stop()
-        finally:
-            if not self._closed:
-                self._closed = True
-                failure: Exception | None = None
-                for client in reversed(self._owned_clients):
-                    try:
-                        await client.aclose()
-                    except Exception as error:  # every client is closed, the first failure is raised
-                        self._log.error("Could not close the HTTP client of the receiver", exc_info=error)
-                        if failure is None:
-                            failure = error
-                if failure is not None:
-                    raise failure
+        async with self._lifecycle:
+            try:
+                await self._stop()
+            finally:
+                if not self._closed:
+                    self._closed = True
+                    failure: Exception | None = None
+                    for client in reversed(self._owned_clients):
+                        try:
+                            await client.aclose()
+                        except Exception as error:  # every client is closed, the first failure is raised
+                            self._log.error("Could not close the HTTP client of the receiver", exc_info=error)
+                            if failure is None:
+                                failure = error
+                    if failure is not None:
+                        raise failure
 
     async def __aenter__(self) -> Receiver:
         await self.start()

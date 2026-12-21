@@ -243,6 +243,73 @@ async def test_sync_handler_runs_in_a_worker_thread():
     assert seen and seen[0] != "MainThread"
 
 
+async def test_cancelled_handlers_release_the_claim_so_that_the_set_is_handled_when_delivered_again():
+    transmitter = TestTransmitter()
+    store = InMemoryJtiDedupStore(10, timedelta(seconds=60), ManualClock())
+    started = asyncio.Event()
+    attempts = 0
+
+    async def slow_at_first(context: EventContext) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            started.set()
+            await asyncio.Event().wait()
+
+    p = Processor(verifier(transmitter), store, ProcessorOptions(claim_renewal=timedelta(milliseconds=10)))
+    p.add_handler(slow_at_first)
+    encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
+    processing = asyncio.create_task(p.process(encoded_set, POLL))
+    await started.wait()
+    processing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await processing
+    # at once, not when the lease of the claim ran out
+    assert (await p.process(encoded_set, POLL)).is_handled
+    assert attempts == 2
+
+
+async def test_claim_of_cancelled_sync_handler_is_released_when_its_thread_ended():
+    # a thread cannot be cancelled: the SET must not be handled a second time next to it
+    import threading
+
+    transmitter = TestTransmitter()
+    store = InMemoryJtiDedupStore(10, timedelta(seconds=60), ManualClock())
+    started, finish = threading.Event(), threading.Event()
+    attempts = 0
+
+    def slow_at_first(context: EventContext) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            started.set()
+            finish.wait(5)
+
+    p = Processor(verifier(transmitter), store, ProcessorOptions(claim_renewal=timedelta(milliseconds=10)))
+    p.add_handler(slow_at_first)
+    encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
+    processing = asyncio.create_task(p.process(encoded_set, POLL))
+    await eventually(started.is_set, what="the handler to run")
+    processing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await processing
+    with pytest.raises(InProgressError):
+        await p.process(encoded_set, POLL)
+    finish.set()
+
+    async def handled_again() -> bool:
+        try:
+            return (await p.process(encoded_set, POLL)).is_handled
+        except InProgressError:
+            return False
+
+    for _ in range(200):
+        if await handled_again():
+            break
+        await asyncio.sleep(0.005)
+    assert attempts == 2, "not handled again after the thread ended"
+
+
 async def test_claim_is_renewed_while_a_long_handler_runs():
     transmitter = TestTransmitter()
     clock = ManualClock()

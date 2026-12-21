@@ -3,7 +3,6 @@ callables as handlers, and ``for_event`` to react to one event type only."""
 
 from __future__ import annotations
 
-import asyncio
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
@@ -11,6 +10,8 @@ from datetime import datetime
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
 from easyssf.core import Claims, DeliveryMethod, EventToken, Subject, event_timestamp, event_types, object_member
+
+from ._threads import run_in_thread
 
 __all__ = [
     "EventContext",
@@ -185,7 +186,7 @@ class HandlerFunc:
         if self._is_async:
             result = self._func(context)
         else:
-            result = await asyncio.to_thread(self._func, context)
+            result = await run_in_thread(self._func, context)
         if inspect.isawaitable(result):
             await result
 

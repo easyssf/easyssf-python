@@ -4,16 +4,18 @@ was processed before, hand it to the handlers. The port of ``receiver/processor.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
-from typing import TypeAlias
+from typing import Any, TypeAlias
 
 from easyssf.core import MEMBERS, DeliveryMethod, EventToken, EventTypes, event_types
 
+from ._threads import abandoned_threads
 from .dedup import JtiClaim, JtiClaimState, JtiDedupStore
 from .errors import ErrorCode, HandlingError, InProgressError, RejectedError, StoreError, TransmitterUnavailableError
 from .event import EventContext, Handler, HandlerCallable, as_handler, handler_name
@@ -138,6 +140,7 @@ class Processor:
         self._dedup = dedup_store
         self._options = options if options is not None else ProcessorOptions()
         self._handlers: list[Handler] = []
+        self._releases: set[asyncio.Task[None]] = set()
         self._metrics: Metrics = self._options.metrics if self._options.metrics is not None else NoopMetrics()
         self._log = self._options.logger if self._options.logger is not None else _logger
         self._understood: Sequence[str] = (
@@ -201,6 +204,10 @@ class Processor:
             HandlingError: a handler failed; every handler ran, the SET is forgotten and expected
                 to be delivered again.
             StoreError: the dedup store failed.
+            asyncio.CancelledError: the caller was cancelled while the handlers ran. The claim of
+                the SET is released first, so that it is handled when it is delivered again
+                instead of once the lease of the claim ran out; while a sync handler still runs
+                in its worker thread, which cannot be cancelled, only when that one ended.
         """
         try:
             token, event = await self._verify(encoded_set, delivery)
@@ -243,6 +250,8 @@ class Processor:
         # from reacting to the event
         failed = 0
         first: tuple[str, Exception] | None = None
+        threads: list[asyncio.Future[Any]] = []
+        tracking = abandoned_threads.set(threads)
         try:
             for handler in self._handlers:
                 try:
@@ -257,10 +266,24 @@ class Processor:
                     failed += 1
                     if first is None:
                         first = (name, error)
+        except asyncio.CancelledError:
+            # the handlers were cancelled, with the poller that stops for instance: nobody records
+            # an outcome, so the claim would keep the SET from being handled again until its lease
+            # ran out. It is released before the cancellation goes on, so that the redelivery is
+            # handled at once; a second cancellation leaves the release to finish on its own
+            release = self._release_cancelled(token, renewal, threads)
+            if not threads:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.shield(release)
+            raise
+        except BaseException:
+            renewal.cancel()
+            raise
         finally:
-            # the claim as last renewed; a taken-over one no longer belongs to this instance, so
-            # the outcome of the handlers is neither recorded nor acknowledged
-            claim, owned = await renewal.stop()
+            abandoned_threads.reset(tracking)
+        # the claim as last renewed; a taken-over one no longer belongs to this instance, so the
+        # outcome of the handlers is neither recorded nor acknowledged
+        claim, owned = await renewal.stop()
 
         if first is not None:
             if self._dedup is not None and owned:
@@ -333,6 +356,33 @@ class Processor:
                 "and this receiver does not understand",
             )
 
+    def _release_cancelled(
+        self, token: EventToken, renewal: _ClaimRenewal, threads: list[asyncio.Future[Any]]
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._release(token, renewal, threads), name=f"easyssf-claim-release-{token.jti}")
+        # the loop keeps weak references only
+        self._releases.add(task)
+        task.add_done_callback(self._releases.discard)
+        return task
+
+    async def _release(self, token: EventToken, renewal: _ClaimRenewal, threads: list[asyncio.Future[Any]]) -> None:
+        """Gives up the claim of a SET whose handlers were cancelled, once they have stopped."""
+        if threads:
+            # a thread cannot be cancelled: the sync handler in it goes on, and a SET delivered
+            # again must not be handled next to it. The claim is renewed until the thread ends
+            await asyncio.wait(threads)
+        claim, owned = await renewal.stop()
+        if self._dedup is None or not owned:
+            return
+        try:
+            await self._dedup.forget(token, claim)
+        except Exception as error:  # the lease ends the claim then
+            self._log.warning(
+                "Could not release the claim of a SET whose handlers were cancelled: %s",
+                error,
+                extra={"jti": token.jti, "transmitter": token.issuer},
+            )
+
     def _start_renewal(self, token: EventToken, claim: JtiClaim) -> _ClaimRenewal:
         renewal = _ClaimRenewal(claim, owned=claim.is_granted or self._dedup is None)
         interval = self._options.claim_renewal
@@ -374,6 +424,12 @@ class _ClaimRenewal:
         self.claim = claim
         self.owned = owned
         self.task: asyncio.Task[None] | None = None
+
+    def cancel(self) -> None:
+        """Ends the renewal without waiting for it."""
+        if self.task is not None:
+            self.task.cancel()
+            self.task = None
 
     async def stop(self) -> tuple[JtiClaim, bool]:
         """Ends the renewal and returns the claim as last renewed and whether it is still owned."""

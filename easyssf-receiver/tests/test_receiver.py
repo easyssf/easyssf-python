@@ -4,6 +4,7 @@ the configuration alone are in test_config.py."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -413,6 +414,45 @@ async def test_failed_start_stops_the_transmitters_started_before_and_leaves_the
     assert receiver.started and all(poller.is_running for poller in pollers)
     await receiver.aclose()
     assert not any(poller.is_running for poller in pollers)
+
+
+async def test_stop_during_a_start_waits_for_it_and_stops_every_transmitter():
+    first, second = TestTransmitter(), TestTransmitter(host="two.example")
+    config = default_receiver_config()
+    for name, transmitter in (("a", first), ("b", second)):
+        polling = TransmitterConfig(
+            transmitter_issuer=transmitter.issuer,
+            expected_audience=AUDIENCE,
+            delivery_method="poll",
+            transmitter_access_token=ACCESS_TOKEN,
+        )
+        polling.poll.endpoint_url = transmitter.poll_url
+        config.transmitters[name] = polling
+    receiver = Receiver(config, http_client=client_for(first, second))
+    pollers = [t.poller for t in receiver.transmitters]
+    assert all(pollers)
+    slow = receiver.transmitter("a")
+    assert slow is not None
+    entered, proceed = asyncio.Event(), asyncio.Event()
+    start_of_poller = slow.poller.start
+
+    async def start_slowly() -> None:
+        entered.set()
+        await proceed.wait()
+        await start_of_poller()
+
+    slow.poller.start = start_slowly  # type: ignore[method-assign]
+    starting = asyncio.create_task(receiver.start())
+    await entered.wait()
+    # the first transmitter is being started, the second is not started yet
+    stopping = asyncio.create_task(receiver.stop())
+    closing = asyncio.create_task(receiver.aclose())
+    await asyncio.sleep(0.01)
+    assert not stopping.done(), "stop did not wait for the start"
+    proceed.set()
+    await asyncio.gather(starting, stopping, closing)
+    assert not receiver.started and receiver.closed
+    assert not any(poller.is_running for poller in pollers), "a poller runs in a stopped receiver"
 
 
 # PerTransmitterPushEndpointIntegrationTests of the Spring Boot starter
