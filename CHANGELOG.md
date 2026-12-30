@@ -107,6 +107,25 @@ All notable changes to this project are documented in this file. The format foll
   `ES512` with a key of the curve P-384 for instance, is refused with `invalid_key` and no longer
   with `invalid_request`: the key is no key for that SET, which is what RFC 8935, section 2.4 has
   the code for.
+- A poller that stops does not send its pending acknowledgements while the transmitter asked it
+  to wait with `Retry-After`; they stay pending, as after any flush that does not get through.
+- A polled SET whose `jti` an acknowledgement store cannot keep, one longer than 255 characters,
+  one that is not Unicode or one with U+0000, could never be settled with a database store: the
+  SET is rejected, but the report of the rejection could not be recorded, so the transmitter was
+  never told and delivered the SET again for good. The same held for a SET listed under another
+  key than its `jti`, which is reported under that key, as long as the transmitter likes. The
+  poller now keeps such a report in memory until a request carried it, whatever the
+  acknowledgement store, for at most 100 SETs and a `jti` of up to 8192 characters; these reports
+  count for `max_ack_batch` like the others, go first, and are sent by the flush on stop. They
+  are kept under the key the store uses, the transmitter or the endpoint, so that they are never
+  sent to another one; the bound holds for all keys together, and when it is reached a report
+  for the endpoint polled now takes the place of the oldest one that waits for another. A SET
+  beyond those bounds is not reported and not settled: it is logged with a warning, and a long
+  poll waits the interval before it asks for it again. A `jti` that is not Unicode goes back
+  escaped, as it came.
+- The description of an error report has U+0000 and surrogates without their pair replaced by
+  U+FFFD, so that a store can keep it, and log messages and error descriptions show the first 64
+  characters of a `jti` that is longer than 255.
 - A poll no longer calls a failing handler up to a hundred times in a row. While the transmitter
   said `moreAvailable`, the poller asked for the next batch although no SET of the last one could
   be acknowledged or reported: these come back with the next request (RFC 8936, section 2.4), so

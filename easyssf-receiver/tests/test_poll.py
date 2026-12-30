@@ -4,6 +4,7 @@ Go port."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ import pytest
 
 from easyssf.core import Claims, EventToken, strings
 from easyssf.core.subjects import iss_sub
+from easyssf.core.unicode import is_well_formed
 from easyssf.receiver import poll as poll_module
 from easyssf.receiver.authorizer import Authorizers, BearerToken
 from easyssf.receiver.config import PollConfig, ReceiverConfig
@@ -43,8 +45,10 @@ from easyssf.testing import (
     CLIENT_ID,
     CLIENT_SECRET,
     ManualClock,
+    ReportedError,
     TestTransmitter,
     claims_of,
+    client_for,
     during,
     eventually,
 )
@@ -863,3 +867,314 @@ async def test_set_a_store_fails_on_does_not_fail_the_poll_and_shows_in_its_last
     assert recorder.count == 1
     assert transmitter.acknowledged_sets == [second]
     assert first in p.last_poll_error
+
+
+# acknowledgements and reports a store cannot keep
+
+
+class StoreWithAColumnForTheJti(InMemoryPollAckStore):
+    """An acknowledgement store as a database is one: it fails on a ``jti`` its column cannot
+    keep, and on a description with what PostgreSQL keeps in no text column."""
+
+    async def record(self, issuer: str, ack: PendingAck) -> None:
+        for text in (ack.jti, ack.description):
+            if "\x00" in text or not is_well_formed(text):
+                raise ValueError("the database does not keep that text")
+        if len(ack.jti) > 255:
+            raise ValueError("value too long for type character varying(255)")
+        await super().record(issuer, ack)
+
+
+def strict_poller(transmitter: TestTransmitter, recorder: Recorder, **options: object) -> Poller:
+    with_store = replace(poller_options(), ack_store=StoreWithAColumnForTheJti(), **options)  # type: ignore[arg-type]
+    return poller_with(transmitter, processor(transmitter, recorder), with_store)
+
+
+def queue_with_jti(transmitter: TestTransmitter, jti: str) -> str:
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    transmitter.queue_set(transmitter.sign_set({**claims, "jti": jti}))
+    return jti
+
+
+def reported(transmitter: TestTransmitter) -> dict[str, ReportedError]:
+    return {error.jti: error for error in transmitter.reported_errors}
+
+
+async def test_set_with_a_jti_the_ack_store_cannot_keep_is_reported_and_not_delivered_again():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    p = strict_poller(transmitter, recorder)
+    oversized = queue_with_jti(transmitter, "j" * 256)
+    # a SET listed under a key that is not its jti is reported under that key, which is as long
+    # as the transmitter likes
+    oversized_key = "k" * 300
+    transmitter.queue_set_with_jti(oversized_key, transmitter.set("CaepSessionRevoked", alice(transmitter)))
+    fine = queue(transmitter)
+
+    assert await p.poll_now() == 3
+    assert recorder.count == 1
+    assert transmitter.acknowledged_sets == [fine]
+    assert set(reported(transmitter)) == {oversized, oversized_key}
+    assert reported(transmitter)[oversized].code == ErrorCode.INVALID_REQUEST
+    assert p.last_poll_error == ""
+    assert await p.pending_ack_count() == 0
+    # nothing is delivered again
+    assert await p.poll_now() == 0
+
+
+async def test_set_with_a_jti_that_is_not_unicode_is_reported_under_that_jti_and_not_delivered_again():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    p = strict_poller(transmitter, recorder)
+    # an escaped surrogate without its pair (RFC 8259, section 8.2): encoded as UTF-8 it would
+    # go back as another jti, and the SET would come again
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    text = json.dumps({**claims, "jti": "PLACEHOLDER"}).replace("PLACEHOLDER", "\\uD800")
+    transmitter.queue_set_with_jti("\ud800", transmitter.sign_set(text))
+    fine = queue(transmitter)
+
+    assert await p.poll_now() == 2
+    assert recorder.count == 1
+    assert transmitter.acknowledged_sets == [fine]
+    assert set(reported(transmitter)) == {"\ud800"}
+    assert reported(transmitter)["\ud800"].code == ErrorCode.INVALID_REQUEST
+    assert p.last_poll_error == ""
+    assert await p.poll_now() == 0
+
+
+async def test_report_of_a_set_listed_under_another_jti_does_not_carry_what_a_store_cannot_keep():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    p = strict_poller(transmitter, recorder)
+    # the key is fine, so the report goes to the store, and its description names the jti of the
+    # SET, which holds U+0000 or is not Unicode
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    transmitter.queue_set_with_jti("listed-1", transmitter.sign_set({**claims, "jti": "order-\x00-1"}))
+    text = json.dumps({**claims, "jti": "PLACEHOLDER"}).replace("PLACEHOLDER", "order-\\uD800-2")
+    transmitter.queue_set_with_jti("listed-2", transmitter.sign_set(text))
+    fine = queue(transmitter)
+
+    assert await p.poll_now() == 3
+    assert recorder.count == 1
+    assert transmitter.acknowledged_sets == [fine]
+    errors = reported(transmitter)
+    assert set(errors) == {"listed-1", "listed-2"}
+    assert errors["listed-1"].code == ErrorCode.INVALID_REQUEST
+    assert "order-\ufffd-1" in errors["listed-1"].description and "listed-1" in errors["listed-1"].description
+    assert "\x00" not in errors["listed-1"].description
+    assert "order-\ufffd-2" in errors["listed-2"].description
+    assert p.last_poll_error == ""
+    assert await p.pending_ack_count() == 0
+    assert await p.poll_now() == 0
+
+
+async def test_set_with_a_jti_that_holds_nul_is_reported_and_not_delivered_again():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    p = strict_poller(transmitter, recorder)
+    # Unicode, and written as \u0000 in JSON, but PostgreSQL keeps it in no text column
+    nul = queue_with_jti(transmitter, "order-\x00-1")
+    fine = queue(transmitter)
+
+    assert await p.poll_now() == 2
+    assert recorder.count == 1
+    assert transmitter.acknowledged_sets == [fine]
+    assert set(reported(transmitter)) == {nul}
+    assert reported(transmitter)[nul].code == ErrorCode.INVALID_REQUEST
+    assert p.last_poll_error == ""
+    assert await p.pending_ack_count() == 0
+    assert await p.poll_now() == 0
+
+
+async def test_report_the_poller_keeps_itself_is_not_sent_to_another_endpoint():
+    transmitter, other = TestTransmitter(), TestTransmitter(host="other.example")
+    endpoint = [transmitter.poll_url]
+    options = replace(poller_options(), ack_store=StoreWithAColumnForTheJti())
+    available = asyncio.Event()
+
+    class GoingAway(Recorder):
+        async def handle(self, context: EventContext) -> None:
+            await super().handle(context)
+            if not available.is_set():
+                transmitter.set_available(False)
+
+    p = Poller(
+        client_for(transmitter, other),
+        FixedToken(ACCESS_TOKEN),
+        lambda: endpoint[0],
+        processor(transmitter, GoingAway()),
+        options,
+    )
+    oversized = queue_with_jti(transmitter, "j" * 256)
+    fine = queue(transmitter)
+    # the SETs are handled, the request that acknowledges them fails
+    with pytest.raises(PollError):
+        await p.poll_now()
+    assert await p.pending_ack_count() == 2
+    available.set()
+
+    # the endpoint changes: what waits for the first transmitter is not for the second one,
+    # neither what is in the store nor what the poller keeps itself
+    endpoint[0] = other.poll_url
+    assert await p.pending_ack_count() == 0
+    assert await p.poll_now() == 0
+    assert other.poll_requests == 1
+    assert "ack" not in other.last_poll_request and "setErrs" not in other.last_poll_request
+    assert other.reported_errors == []
+
+    # and it still waits for the first one
+    transmitter.set_available(True)
+    endpoint[0] = transmitter.poll_url
+    assert await p.pending_ack_count() == 2
+    assert await p.poll_now() == 0
+    assert set(reported(transmitter)) == {oversized}
+    assert transmitter.acknowledged_sets == [fine]
+    assert await p.pending_ack_count() == 0
+
+
+async def test_reports_the_poller_keeps_itself_are_bounded_for_all_endpoints_together_and_the_one_polled_now_goes_first():
+    transmitter, other = TestTransmitter(), TestTransmitter(host="other.example")
+    endpoint = [transmitter.poll_url]
+    options = replace(poller_options(), ack_store=StoreWithAColumnForTheJti(), max_events=200)
+    available = asyncio.Event()
+
+    class GoingAway(Recorder):
+        async def handle(self, context: EventContext) -> None:
+            if not available.is_set():
+                transmitter.set_available(False)
+
+    p = Poller(
+        client_for(transmitter, other),
+        FixedToken(ACCESS_TOKEN),
+        lambda: endpoint[0],
+        processor(transmitter, GoingAway()),
+        options,
+    )
+    oversized = [queue_with_jti(transmitter, "j" * 256 + f"{i:03}") for i in range(100)]
+    queue(transmitter)
+    with pytest.raises(PollError):
+        await p.poll_now()
+    # 100 reports the poller keeps itself and an acknowledgement in the store
+    assert await p.pending_ack_count() == 101
+    available.set()
+
+    # a SET of the other endpoint whose report the store cannot keep either: it is not issued by
+    # the transmitter the poller verifies for, and it takes the place of the oldest report that
+    # waits for the first endpoint
+    endpoint[0] = other.poll_url
+    strange = "s" * 256
+    claims = other.set_claims("CaepSessionRevoked", alice(other))
+    other.queue_set(other.sign_set({**claims, "jti": strange}))
+    assert await p.poll_now() == 1
+    assert set(reported(other)) == {strange}
+
+    # the first endpoint gets the 99 that are left, and delivers the SET whose report made room
+    # again, which is reported then
+    transmitter.set_available(True)
+    endpoint[0] = transmitter.poll_url
+    assert await p.pending_ack_count() == 100
+    assert await p.poll_now() == 1
+    assert set(reported(transmitter)) == set(oversized)
+    assert await p.poll_now() == 0
+
+
+async def test_set_with_a_jti_too_long_to_report_is_not_settled_and_does_not_make_a_long_poll_spin():
+    transmitter = TestTransmitter()
+    transmitter.set_long_poll_hold(timedelta(milliseconds=10))
+    p = strict_poller(transmitter, Recorder(), long_polling_hold=timedelta(seconds=5), interval=timedelta(hours=1))
+    endless = queue_with_jti(transmitter, "j" * 8193)
+    await p.start()
+    try:
+        await eventually(lambda: transmitter.poll_requests >= 1, 5, what="the first poll")
+        # not reported, so the transmitter returns it at once with every request: the poller
+        # waits its interval instead of asking again right away
+        await during(lambda: transmitter.poll_requests == 1, 0.5, what="no tight loop")
+        assert endless not in reported(transmitter)
+        assert await p.pending_ack_count() == 0
+    finally:
+        await p.stop()
+
+
+async def test_reports_the_poller_keeps_itself_are_bounded_and_the_rest_is_reported_later():
+    transmitter = TestTransmitter()
+    p = strict_poller(transmitter, Recorder(), max_events=200, max_ack_batch=200)
+    oversized = [queue_with_jti(transmitter, "j" * 256 + f"{i:03}") for i in range(101)]
+    # one response with all of them: 100 reports are kept and sent, the SET beyond is neither
+    # reported nor settled
+    assert await p.poll_now() == 101
+    assert len(reported(transmitter)) == 100 and set(reported(transmitter)) == set(oversized[:100])
+    assert await p.pending_ack_count() == 0
+    # it comes back with the next poll and is reported then
+    assert await p.poll_now() == 1
+    assert len(reported(transmitter)) == 101
+    assert await p.poll_now() == 0
+
+
+async def test_reports_the_poller_keeps_itself_count_for_the_ack_batch_and_go_first():
+    transmitter = TestTransmitter()
+    p = strict_poller(transmitter, Recorder(), max_ack_batch=2)
+    first = queue_with_jti(transmitter, "a" * 256)
+    second = queue_with_jti(transmitter, "b" * 256)
+    fine = {queue(transmitter), queue(transmitter)}
+
+    assert await p.poll_now() == 4
+    # the one request that acknowledges right away carries a batch: the two reports a restart
+    # would lose
+    assert set(transmitter.last_poll_request["setErrs"]) == {first, second}
+    assert "ack" not in transmitter.last_poll_request
+    assert transmitter.acknowledged_sets == []
+    assert await p.pending_ack_count() == 2
+
+    assert await p.poll_now() == 0
+    assert set(transmitter.acknowledged_sets) == fine
+    assert await p.pending_ack_count() == 0
+
+
+async def test_stop_sends_the_reports_the_poller_keeps_itself():
+    transmitter = TestTransmitter()
+    p = strict_poller(transmitter, Recorder(), max_ack_batch=1, initial_delay=timedelta(hours=1))
+    first = queue_with_jti(transmitter, "a" * 256)
+    second = queue_with_jti(transmitter, "b" * 256)
+    # a poll acknowledges right away with one request, which carries one batch
+    assert await p.poll_now() == 2
+    assert set(reported(transmitter)) == {first}
+    assert await p.pending_ack_count() == 1
+
+    await p.start()
+    await p.stop()
+    assert set(reported(transmitter)) == {first, second}
+    assert await p.pending_ack_count() == 0
+
+
+async def test_stop_does_not_flush_while_the_transmitter_asked_to_wait():
+    transmitter = TestTransmitter()
+    recorder = Recorder()
+    requests = 0
+
+    class LimitingTheSecondRequest(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal requests
+            if request.url.path.endswith("/poll"):
+                requests += 1
+                if requests == 2:
+                    return httpx.Response(429, headers={"Retry-After": "60"}, request=request)
+            return await transmitter.transport.handle_async_request(request)
+
+    p = Poller(
+        httpx.AsyncClient(transport=LimitingTheSecondRequest()),
+        FixedToken(ACCESS_TOKEN),
+        fixed_poll_endpoint(transmitter.poll_url),
+        processor(transmitter, recorder),
+        replace(poller_options(), initial_delay=timedelta(hours=1)),
+    )
+    queue(transmitter)
+    # the SET is handled, and the request that acknowledges it is answered with 429
+    with pytest.raises(PollError, match="429"):
+        await p.poll_now()
+    assert recorder.count == 1 and requests == 2
+    assert await p.pending_ack_count() == 1
+
+    await p.start()
+    await p.stop()
+    assert requests == 2, "acknowledged although the transmitter asked to wait"
+    assert await p.pending_ack_count() == 1

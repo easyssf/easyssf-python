@@ -22,6 +22,7 @@ from typing import Any, Final, Protocol, TypeAlias
 import httpx
 
 from easyssf.core import Claims, DeliveryMethod, object_member, parse_claims, string_member
+from easyssf.core.unicode import is_well_formed, storable
 
 from .authorizer import Authorizer, BearerToken, Endpoint, RetryOptions
 from .config import PollConfig
@@ -39,7 +40,7 @@ from .errors import (
 from .metrics import Metrics, NoopMetrics, SetOutcome
 from .processor import Processor
 from .transmitter import LONG_POLL_MARGIN, HttpResponse, TokenProvider, UriPolicy, exchange
-from .verifier import unverified_payload
+from .verifier import MAX_JTI_LENGTH, unverified_payload
 
 __all__ = [
     "FLUSH_TIME",
@@ -61,6 +62,13 @@ _MAX_REQUESTS_PER_POLL: Final = 100
 _MIN_HOLD: Final = timedelta(seconds=1)
 """A long poll that comes back empty faster than this was not held: the transmitter does not
 support long polling, and the poller waits the interval before the next request."""
+_MAX_UNSTORED_ACKS: Final = 100
+"""How many acknowledgements and error reports the poller keeps itself, for SETs whose ``jti`` a
+store does not keep. A transmitter that sends such identifiers is broken or hostile, so what is
+kept is bounded, for all the transmitters or endpoints the poller has polled together."""
+_MAX_REPORTED_JTI_LENGTH: Final = 8192
+"""The longest ``jti`` that is sent back to the transmitter. A SET with a longer one is not
+reported."""
 FLUSH_TIME: Final = timedelta(seconds=5)
 """How long :meth:`Poller.stop` goes on sending pending acknowledgements, batch after batch, and
 the most one of these requests waits for its response; cancelling ``stop`` ends it earlier."""
@@ -383,6 +391,8 @@ class Poller:
         self._last_successful_poll_at: datetime | None = None
         self._last_poll_error = ""
         self._empty_response_seen = False
+        # what no store keeps, by the key the store would keep it under and the jti, oldest first
+        self._unstored: dict[tuple[str, str], PendingAck] = {}
 
     @property
     def options(self) -> PollerOptions:
@@ -460,10 +470,7 @@ class Poller:
         key = self._ack_key()
         if not key:
             return 0
-        try:
-            return await self._store.size(key)
-        except Exception:  # a store that cannot be read owes nothing it can tell of
-            return 0
+        return await self._pending_size(key)
 
     async def poll_now(self) -> int:
         """Fetches and processes the SETs that are available at the transmitter and acknowledges
@@ -601,10 +608,11 @@ class Poller:
         return result
 
     async def _pending_size(self, key: str) -> int:
+        unstored = sum(1 for waiting, _ in self._unstored if waiting == key)
         try:
-            return await self._store.size(key)
+            return await self._store.size(key) + unstored
         except Exception:  # as Go: a store that cannot be read defers to the next poll
-            return 0
+            return unstored
 
     async def _process(self, key: str, jti: str, encoded_set: str) -> tuple[bool, str]:
         """Processes one polled SET. The first value says whether the SET was acknowledged or
@@ -618,8 +626,8 @@ class Poller:
         # which rejects it the same way
         set_jti = string_member(unverified_payload(encoded_set), "jti")
         if set_jti and set_jti != jti:
-            message = f"The SET has the jti {set_jti!r} but is listed under {jti!r}"
-            self._log.warning("Rejecting polled SET: %s", message, extra={"jti": jti})
+            message = f"The SET has the jti '{_abbreviate(set_jti)}' but is listed under '{_abbreviate(jti)}'"
+            self._log.warning("Rejecting polled SET: %s", message, extra={"jti": _abbreviate(jti)})
             self._metrics.set_received(self._options.transmitter, DeliveryMethod.POLL, SetOutcome.INVALID)
             return await self._record(key, PendingAck.ack_error(jti, ErrorCode.INVALID_REQUEST, message))
         ack: PendingAck | None = None
@@ -629,37 +637,97 @@ class Poller:
             ack = PendingAck.ack(jti)
         except InProgressError:
             # another instance is on it, the transmitter delivers the SET again
-            self._log.debug("Not acknowledging polled SET, another instance is handling it", extra={"jti": jti})
+            self._log.debug(
+                "Not acknowledging polled SET, another instance is handling it", extra={"jti": _abbreviate(jti)}
+            )
         except Exception as error:  # every failure of a SET is the poller's to report
             rejected = RejectedError.of(error)
             if rejected is not None:
                 self._log.warning(
                     "Rejecting polled SET: %s",
                     rejected,
-                    extra={"jti": jti, "code": rejected.code, "description": rejected.description},
+                    extra={"jti": _abbreviate(jti), "code": rejected.code, "description": rejected.description},
                 )
                 ack = PendingAck.ack_error(jti, rejected.code, rejected.description)
             else:
                 # not acknowledged, the transmitter delivers the SET again
-                self._log.warning("Could not process polled SET: %s", error, extra={"jti": jti, "error": error})
+                self._log.warning(
+                    "Could not process polled SET: %s", error, extra={"jti": _abbreviate(jti), "error": error}
+                )
                 if _find(error, HandlingError) is None and TransmitterUnavailableError.of(error) is None:
                     # a handler that failed was logged and is expected to recover; a store that
                     # fails is not
-                    failure = f"Could not process SET {jti}: {error}"
+                    failure = f"Could not process SET {_abbreviate(jti)}: {error}"
         if ack is None:
             return False, failure
         return await self._record(key, ack)
 
     async def _record(self, key: str, ack: PendingAck) -> tuple[bool, str]:
-        try:
-            await self._store.record(key, ack)
-        except Exception as error:  # the SET is delivered again
+        """Keeps an acknowledgement or error report for the next poll request. One whose ``jti``
+        a database may not keep is not given to the store, see :func:`_storable`: a SET that is
+        neither acknowledged nor reported is delivered again for good. The poller keeps it itself
+        until a request carried it, under the key the store would keep it under, so that it
+        reaches the transmitter the SET came from and no other one, should the endpoint change. A
+        restart loses it: the transmitter delivers the SET once more, and it is reported then. As
+        a rule these are error reports, the verifier rejects such a SET; the key of a SET in the
+        response, under which a SET with another ``jti`` is reported, is whatever the transmitter
+        sent.
+
+        The description of an error is text for a person and may quote what the transmitter sent:
+        what a database does not keep is replaced in it, so that the report can be stored.
+
+        The first value says whether it was kept; not if the ``jti`` is longer than
+        :data:`_MAX_REPORTED_JTI_LENGTH` or :data:`_MAX_UNSTORED_ACKS` are waiting already for
+        this key. The SET is not settled then, as the transmitter is not told and delivers it
+        again."""
+        jti = ack.jti
+        if ack.description != storable(ack.description):
+            ack = PendingAck.ack_error(jti, ack.error, storable(ack.description))
+        if _storable(jti):
+            try:
+                await self._store.record(key, ack)
+            except Exception as error:  # the SET is delivered again
+                self._log.warning(
+                    "Could not record the acknowledgement of the polled SET: %s",
+                    error,
+                    extra={"jti": jti, "error": error},
+                )
+                return False, f"Could not record the acknowledgement of SET {jti}: {error}"
+            await self._report_pending(key)
+            return True, ""
+        if len(jti) > _MAX_REPORTED_JTI_LENGTH:
             self._log.warning(
-                "Could not record the acknowledgement of the polled SET: %s",
-                error,
-                extra={"jti": ack.jti, "error": error},
+                "Not reporting polled SET %s to the transmitter, which will deliver it again: its jti has %d "
+                "characters, more than %d",
+                _abbreviate(jti),
+                len(jti),
+                _MAX_REPORTED_JTI_LENGTH,
             )
-            return False, f"Could not record the acknowledgement of SET {ack.jti}: {error}"
+            return False, ""
+        unstored = (key, jti)
+        if unstored not in self._unstored and len(self._unstored) >= _MAX_UNSTORED_ACKS:
+            # the bound holds for all keys together. What waits for another key makes room, the
+            # oldest first: with an endpoint that changes it may wait for a transmitter that is
+            # not polled any more
+            other = next((waiting for waiting in self._unstored if waiting[0] != key), None)
+            if other is None:
+                self._log.warning(
+                    "Not reporting polled SET %s to the transmitter, which will deliver it again: %d SETs with a "
+                    "jti the store does not keep wait to be reported",
+                    _abbreviate(jti),
+                    _MAX_UNSTORED_ACKS,
+                )
+                return False, ""
+            del self._unstored[other]
+            self._log.warning(
+                "Not reporting polled SET %s to %s, which will deliver it again: %d SETs with a jti the store "
+                "does not keep wait to be reported, and %s is the one polled now",
+                _abbreviate(other[1]),
+                other[0],
+                _MAX_UNSTORED_ACKS,
+                key,
+            )
+        self._unstored[unstored] = ack
         await self._report_pending(key)
         return True, ""
 
@@ -668,7 +736,8 @@ class Poller:
             size = await self._store.size(key)
         except Exception:  # nothing to report then
             return
-        self._metrics.pending_acks_changed(self._options.transmitter, size)
+        unstored = sum(1 for waiting, _ in self._unstored if waiting == key)
+        self._metrics.pending_acks_changed(self._options.transmitter, size + unstored)
 
     async def _request(self, endpoint: str, key: str, max_events: int, return_immediately: bool) -> Claims:
         """Sends one poll request with the pending acknowledgements and returns the parsed
@@ -679,13 +748,17 @@ class Poller:
         # the endpoint of a registered stream comes from the transmitter: checked like a configured
         # one, the receiver's token must not go to http
         options.policy.check_endpoint(endpoint, "the poll endpoint of the SSF stream")
-        try:
-            pending = await self._store.pending(key, options.max_ack_batch)
-        except Exception as error:
-            raise PollError("Could not read the pending acknowledgements", error) from error
+        # what the poller keeps itself first, as a restart loses it; both count for the batch
+        unstored = [ack for (waiting, _), ack in self._unstored.items() if waiting == key][: options.max_ack_batch]
+        pending: Sequence[PendingAck] = ()
+        if len(unstored) < options.max_ack_batch:
+            try:
+                pending = await self._store.pending(key, options.max_ack_batch - len(unstored))
+            except Exception as error:
+                raise PollError("Could not read the pending acknowledgements", error) from error
         acks: list[str] = []
         errs: dict[str, Claims] = {}
-        for ack in pending:
+        for ack in (*unstored, *pending):
             if ack.is_error:
                 report: Claims = {"err": ack.error}
                 if ack.description:
@@ -730,6 +803,12 @@ class Poller:
             raise PollError(f"Poll request to {endpoint} failed: {error}") from None
         # only a poll response tells that the transmitter took the acknowledgements: after any
         # other answer they stay pending and are sent again, which does no harm
+        for sent in unstored:
+            # unless it was recorded anew meanwhile
+            if self._unstored.get((key, sent.jti)) is sent:
+                del self._unstored[(key, sent.jti)]
+        if unstored and not pending:
+            await self._report_pending(key)
         if pending:
             try:
                 await self._store.remove(key, [ack.jti for ack in pending])
@@ -778,10 +857,10 @@ class Poller:
     async def _flush_acks(self) -> None:
         """Sends the pending acknowledgements with requests that ask for no SETs, best effort: a
         request carries a batch (:attr:`PollerOptions.max_ack_batch`), so there are as many as it
-        takes, until one fails, one leaves as many pending as there were or :data:`FLUSH_TIME` is
-        over; the time that is left is also the most a request waits for its response. What is
-        left is sent with the next poll, by a store that outlives the process, or delivered again
-        by the transmitter."""
+        takes, until one fails, one leaves as many pending as there were, the transmitter asks to
+        wait (``Retry-After``) or :data:`FLUSH_TIME` is over; the time that is left is also the
+        most a request waits for its response. What is left is sent with the next poll, by a store
+        that outlives the process, or delivered again by the transmitter."""
         endpoint = self._endpoint()
         if not endpoint:
             return
@@ -794,6 +873,15 @@ class Poller:
                     return
                 async with self._polling:
                     while pending > 0:
+                        # also a poller that stops keeps to what the transmitter asked for with
+                        # Retry-After (RFC 9110, section 10.2.3): the acknowledgements stay
+                        # pending
+                        until = self.paused_until
+                        if until is not None:
+                            self._log.debug(
+                                "Not acknowledging, the SSF transmitter asked to wait", extra={"until": until}
+                            )
+                            break
                         await self._request(endpoint, key, 0, True)
                         left = await self._pending_size(key)
                         if left == 0 or left >= pending:
@@ -863,3 +951,19 @@ def _string_of(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value, separators=(",", ":"))
+
+
+def _storable(jti: str) -> bool:
+    """Whether an acknowledgement store can be expected to keep a ``jti``: not one longer than
+    :data:`~easyssf.receiver.verifier.MAX_JTI_LENGTH`, the length of the column of the SQL stores,
+    not one that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2), which a
+    database refuses or replaces, and not one with U+0000, which is Unicode but which PostgreSQL
+    does not take in a text column."""
+    return len(jti) <= MAX_JTI_LENGTH and is_well_formed(jti) and "\x00" not in jti
+
+
+def _abbreviate(jti: str) -> str:
+    """A ``jti`` for a log message or an error description: the transmitter decides how long it
+    is, and what is in it."""
+    text = storable(jti)
+    return text if len(text) <= MAX_JTI_LENGTH else f"{text[:64]}... ({len(text)} characters)"
