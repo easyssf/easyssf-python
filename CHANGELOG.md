@@ -246,6 +246,9 @@ All notable changes to this project are documented in this file. The format foll
   by more than it tolerates refuses the assertion as not yet valid, where it took it before.
 - An event that logs the user out (`logout-user`, `CaepCredentialChange` by default) and names a
   session ends that session by itself, and then the sessions of the user if it names one: until
+- `Signer` of `easyssf.core.signing` refuses a key that says it is for something else than
+  signing: a `use` other than `sig` (RFC 7517, section 4.2) or `key_ops` without `sign`
+  (section 4.3).
   now the session stayed open where the event named no user, or where the terminator did not find
   the user in it. A `SessionTerminator` is called twice for such an event. An event type of both
   lists of a `SessionTerminationHandler` is handled as a user event, once.

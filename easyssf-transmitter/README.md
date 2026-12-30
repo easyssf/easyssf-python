@@ -67,6 +67,14 @@ per tenant, are given as a list: a request goes to the transmitter whose issuer 
 | `/verify` | verification request |
 | `/poll/{stream_id}` | poll delivery |
 
+The metadata and the JWK Set are public documents, and a page of another origin may read them:
+they are answered with `Access-Control-Allow-Origin: *`, and a preflight request for them is
+answered (CORS). OpenID Connect Discovery recommends that, and so does the draft of SSF 1.1
+(section 7.2), so that a client in a browser can find a transmitter and verify a SET.
+`TransmitterEndpoints(..., cors_enabled=False)` turns it off. The other endpoints need a token and
+never permit a request of another origin. A framework that answers preflight requests itself can
+ask `permits_cross_origin(url)`.
+
 ## What a receiver may do
 
 A `ReceiverAuthenticator` says who is calling and with what access (CAEP Interoperability Profile

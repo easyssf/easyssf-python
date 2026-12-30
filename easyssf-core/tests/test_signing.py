@@ -68,3 +68,13 @@ def test_refuses_weak_keys_mismatched_algorithms_and_missing_key_id(rsa_key):
         Signer(RSAKey.import_key(rsa_key.as_dict(private=False)), "", "pub")
     with pytest.raises(ValueError, match="unsupported key type"):
         Signer("not a key", "", "x")  # type: ignore[arg-type]
+
+
+def test_refuses_a_key_that_is_for_encryption_or_whose_operations_exclude_signing():
+    # RFC 7517, section 4.2 and 4.3: a key says what it is for
+    for parameters in ({"use": "enc"}, {"key_ops": ["decrypt"]}, {"key_ops": ["verify"]}, {"key_ops": []}):
+        for key in (ECKey.generate_key("P-256", parameters), RSAKey.generate_key(2048, parameters)):
+            with pytest.raises(ValueError, match="sig"):
+                Signer(key, "", "k")
+    for parameters in ({"use": "sig"}, {"key_ops": ["sign", "verify"]}, {"use": "sig", "key_ops": ["sign"]}):
+        assert Signer(ECKey.generate_key("P-256", parameters), "", "k").algorithm == "ES256"

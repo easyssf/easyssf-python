@@ -47,8 +47,9 @@ class Signer:
 
     Raises:
         ValueError: for an RSA key below 2048 bits, as RFC 7518, section 3.3 demands (the receivers
-            reject its SETs anyway), an algorithm that does not fit the key, an empty key id or a
-            public key.
+            reject its SETs anyway), an algorithm that does not fit the key, an empty key id, a
+            public key, or a key that says it is for something else: a ``use`` other than ``sig``
+            (RFC 7517, section 4.2) or ``key_ops`` without ``sign`` (section 4.3).
     """
 
     def __init__(self, key: SigningKey, algorithm: str = "", key_id: str = "") -> None:
@@ -62,6 +63,15 @@ class Signer:
             raise ValueError("signing: the key id must not be empty")
         if not key.is_private:
             raise ValueError("signing: a private key is needed")
+        parameters = key.as_dict(private=False)
+        # RFC 7517, section 4.2: a key that says it is for encryption does not sign
+        use = parameters.get("use")
+        if use is not None and use != "sig":
+            raise ValueError(f"signing: a key whose use is sig or not said is needed, not {use!r}")
+        # RFC 7517, section 4.3: what key_ops lists is all the key is for, also where it has no use
+        operations = parameters.get("key_ops")
+        if operations is not None and "sign" not in operations:
+            raise ValueError(f"signing: a key whose key_ops have sign or are not said is needed, not {operations!r}")
         if isinstance(key, RSAKey):
             bits = key.raw_value.key_size
             if bits < _MIN_RSA_BITS:

@@ -7,7 +7,7 @@ import pytest
 from transmitter_support import EVENTS, ISSUER, OTHER_TOKEN, PUSH_URL, READ_TOKEN, Fixture, new_fixture
 
 from easyssf.core import POLL_URI, PUSH_URI, EventTypes, StreamConfiguration, TransmitterMetadata
-from easyssf.transmitter import EndpointRequest
+from easyssf.transmitter import EndpointRequest, FixedTokenAuthenticator, TransmitterEndpoints
 
 PUSH = {"method": PUSH_URI, "endpoint_url": PUSH_URL}
 
@@ -268,3 +268,57 @@ async def test_request_goes_to_the_transmitter_whose_issuer_its_url_is_below():
     assert json.loads(metadata.body)["issuer"] == "https://idp.example/t1/eu"
     for transmitter in tenants.values():
         await transmitter.stop()
+
+
+# -- another origin (CORS) ------------------------------------------------------------------------
+
+METADATA_URL = "https://idp.example/.well-known/ssf-configuration/t1"
+PREFLIGHT = {
+    "origin": "https://console.example",
+    "access-control-request-method": "GET",
+    "access-control-request-headers": "x-requested-with",
+}
+
+
+async def test_endpoints_that_need_credentials_permit_no_other_origin(fixture: Fixture):
+    stream_id = (await fixture.create({"delivery": {"method": POLL_URI}}))["stream_id"]
+    for path in ("/streams", "/status", "/verify", "/subjects/add", "/subjects/remove", f"/poll/{stream_id}"):
+        preflight = await fixture.endpoints.handle(EndpointRequest("OPTIONS", ISSUER + path, PREFLIGHT))
+        assert preflight.status in (401, 405), path
+        assert not any(name.lower().startswith("access-control-") for name in preflight.headers), path
+        assert not fixture.endpoints.permits_cross_origin(ISSUER + path)
+    read = await fixture.call("GET", "/streams")
+    assert read.status == 200 and "Access-Control-Allow-Origin" not in read.headers
+    assert not fixture.endpoints.permits_cross_origin("https://idp.example/other/jwks")
+    assert not fixture.endpoints.permits_cross_origin("/t1/jwks")
+
+
+async def test_metadata_and_keys_are_not_read_from_another_origin_when_that_is_turned_off(fixture: Fixture):
+    endpoints = TransmitterEndpoints(fixture.transmitter, FixedTokenAuthenticator("receiver", "t"), cors_enabled=False)
+    for url in (METADATA_URL, ISSUER + "/jwks"):
+        assert not endpoints.permits_cross_origin(url)
+        preflight = await endpoints.handle(EndpointRequest("OPTIONS", url, PREFLIGHT))
+        assert preflight.status == 405 and "Access-Control-Allow-Origin" not in preflight.headers
+        read = await endpoints.handle(EndpointRequest("GET", url, {}))
+        assert read.status == 200 and "Access-Control-Allow-Origin" not in read.headers
+
+
+async def test_metadata_and_keys_are_read_from_any_origin(fixture: Fixture):
+    for url in (METADATA_URL, ISSUER + "/jwks"):
+        assert fixture.endpoints.permits_cross_origin(url)
+        read = await fixture.endpoints.handle(EndpointRequest("GET", url, {}))
+        assert read.status == 200 and read.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Access-Control-Allow-Credentials" not in read.headers
+        preflight = await fixture.endpoints.handle(EndpointRequest("OPTIONS", url, PREFLIGHT))
+        assert preflight.status == 204 and preflight.body == b""
+        assert preflight.headers == {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET",
+            "Access-Control-Allow-Headers": "x-requested-with",
+            "Vary": "Access-Control-Request-Headers",
+            "Access-Control-Max-Age": "86400",
+        }
+        # OPTIONS that is no preflight request is a method the document does not have
+        assert (await fixture.endpoints.handle(EndpointRequest("OPTIONS", url, {}))).status == 405
+        without_method = {"origin": "https://console.example"}
+        assert (await fixture.endpoints.handle(EndpointRequest("OPTIONS", url, without_method))).status == 405

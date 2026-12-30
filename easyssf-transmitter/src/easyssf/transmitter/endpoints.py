@@ -68,9 +68,23 @@ class TransmitterEndpoints:
     Args:
         transmitters: the transmitters to serve.
         authenticator: tells which receiver is calling and what it may do.
+        cors_enabled: whether the metadata and the JWK Set may be read from a page of another
+            origin with Cross-Origin Resource Sharing (Fetch Standard, "CORS protocol"). Both are
+            public documents, and OpenID Connect Discovery 1.0, sections 3 and 4, and the draft
+            of SSF 1.1, section 7.2, recommend it, so that a client in a browser can read them:
+            they are answered with ``Access-Control-Allow-Origin: *``, and a preflight request
+            for them is answered. The endpoints a receiver has to authenticate for never permit
+            it, whatever is set here.
     """
 
-    def __init__(self, transmitters: Transmitter | Sequence[Transmitter], authenticator: ReceiverAuthenticator) -> None:
+    def __init__(
+        self,
+        transmitters: Transmitter | Sequence[Transmitter],
+        authenticator: ReceiverAuthenticator,
+        *,
+        cors_enabled: bool = True,
+    ) -> None:
+        self._cors_enabled = cors_enabled
         served = [transmitters] if isinstance(transmitters, Transmitter) else list(transmitters)
         # the longest path first, so that /t1/sub is not taken for a path below /t1
         self._transmitters = sorted(served, key=lambda t: -len(urlsplit(t.issuer).path))
@@ -101,6 +115,38 @@ class TransmitterEndpoints:
         """Whether a request to the URL is one for a transmitter."""
         return self._resolve(url) is not None
 
+    def permits_cross_origin(self, url: str) -> bool:
+        """Whether a request from a page of another origin to the URL is permitted: it is the
+        metadata or the JWK Set of a transmitter that is known, and ``cors_enabled`` is not off.
+        For whatever serves HTTP and answers preflight requests itself."""
+        if not self._cors_enabled or not urlsplit(url).hostname:
+            return False
+        resolved = self._resolve(url)
+        return resolved is not None and resolved[1] in (_WELL_KNOWN, "/jwks")
+
+    def _public_document(self, request: EndpointRequest, document: Callable[[], EndpointResponse]) -> EndpointResponse:
+        """The metadata or the JWK Set, which anyone may read, also a page of another origin
+        unless ``cors_enabled`` is off: the response permits every origin, as it is the same for
+        all and no credentials are involved, and a preflight request (Fetch Standard,
+        "CORS-preflight request": ``OPTIONS`` with ``Origin`` and
+        ``Access-Control-Request-Method``) is answered for ``GET``, with the headers it asks
+        for."""
+        method = request.method.upper()
+        if not self._cors_enabled:
+            return _get(method, document)
+        if method == "OPTIONS" and request.header("origin") and request.header("access-control-request-method"):
+            headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET"}
+            requested = request.header("access-control-request-headers")
+            if requested:
+                headers["Access-Control-Allow-Headers"] = requested
+                headers["Vary"] = "Access-Control-Request-Headers"
+            headers["Access-Control-Max-Age"] = "86400"
+            return EndpointResponse(204, headers)
+        response = _get(method, document)
+        return EndpointResponse(
+            response.status, {**response.headers, "Access-Control-Allow-Origin": "*"}, response.body
+        )
+
     async def handle(self, request: EndpointRequest) -> EndpointResponse:
         """Answers a request."""
         resolved = self._resolve(request.url)
@@ -111,9 +157,9 @@ class TransmitterEndpoints:
             return EndpointResponse.error(413, ErrorCode.INVALID_REQUEST, "The request is too large")
         method = request.method.upper()
         if path == _WELL_KNOWN:
-            return _get(method, lambda: EndpointResponse.json(200, transmitter.metadata))
+            return self._public_document(request, lambda: EndpointResponse.json(200, transmitter.metadata))
         if path == "/jwks":
-            return _get(method, lambda: EndpointResponse.json(200, transmitter.jwks))
+            return self._public_document(request, lambda: EndpointResponse.json(200, transmitter.jwks))
         try:
             receiver = self._authenticator.authenticate(transmitter.issuer, request)
             if inspect.isawaitable(receiver):
