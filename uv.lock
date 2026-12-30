@@ -537,7 +537,7 @@ requires-dist = [
     { name = "easyssf-receiver", editable = "easyssf-receiver" },
     { name = "easyssf-receiver-fastapi", editable = "easyssf-receiver-fastapi" },
     { name = "easyssf-test", editable = "easyssf-test" },
-    { name = "example-fastapi-resource-server", editable = "examples/fastapi/resource-server" },
+    { name = "example-fastapi-resource-server", editable = "examples-receiver/fastapi/resource-server" },
 ]
 
 [package.metadata.requires-dev]
@@ -625,7 +625,7 @@ requires-dist = [
 [[package]]
 name = "example-fastapi-resource-server"
 version = "0.10.0.dev0"
-source = { editable = "examples/fastapi/resource-server" }
+source = { editable = "examples-receiver/fastapi/resource-server" }
 dependencies = [
     { name = "easyssf-receiver" },
     { name = "easyssf-receiver-fastapi" },
