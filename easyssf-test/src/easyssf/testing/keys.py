@@ -4,21 +4,35 @@ and JWSs signed with whatever a test needs, with no minimum key size and no algo
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import threading
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from joserfc import jws
-from joserfc.jwk import RSAKey
+from joserfc.jwk import ECKey, RSAKey
 
 from easyssf.core import Claims, parse_claims
 from easyssf.core.signing import SECEVENT_JWT_TYPE, Signer
 
 if TYPE_CHECKING:
-    from joserfc.jwk import ECKey, OKPKey
+    from cryptography import x509
+    from joserfc.jwk import OKPKey
 
-__all__ = ["SigningKey", "claims_of", "generate_key", "public_jwk", "shared_key", "sign", "sign_with", "unsigned"]
+__all__ = [
+    "SigningKey",
+    "certificate_jwk",
+    "claims_of",
+    "generate_key",
+    "public_jwk",
+    "shared_key",
+    "sign",
+    "sign_with",
+    "unsigned",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +95,21 @@ def public_jwk(key: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> Claims:
     jwk: Claims = key.as_dict(private=False)
     if key.kid and "kid" not in jwk:
         jwk["kid"] = key.kid
+    return jwk
+
+
+def certificate_jwk(certificate: x509.Certificate) -> Claims:
+    """The public key of a certificate as a JWK that names the certificate by ``x5t#S256``, the
+    SHA-256 thumbprint of its DER encoding (RFC 7517, section 4.9)."""
+    public_key = certificate.public_key()
+    if isinstance(public_key, rsa.RSAPublicKey):
+        jwk: Claims = RSAKey.import_key(public_key).as_dict(private=False)
+    elif isinstance(public_key, ec.EllipticCurvePublicKey):
+        jwk = ECKey.import_key(public_key).as_dict(private=False)
+    else:
+        raise ValueError(f"the certificate has a key that signs no client assertion: {type(public_key).__name__}")
+    digest = hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).digest()
+    jwk["x5t#S256"] = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
     return jwk
 
 

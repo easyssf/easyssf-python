@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 
 __all__ = ["JWT_BEARER", "PEER_CERTIFICATE_EXTENSION", "ClientAuthentication", "peer_certificate"]
 
+_CLOCK_SKEW_SECONDS: Final = 60
+
 JWT_BEARER: Final = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 """The ``client_assertion_type`` of a client that authenticates with a JWT (RFC 7523, section 2.2)."""
 
@@ -146,8 +148,16 @@ class ClientAuthentication:
             return f"The client assertion cannot be read: unexpected signature algorithm {algorithm!r}"
         key_id = header.get("kid")
         payload: bytes | None = None
+        certificate_registered = certificate_named = False
         for jwk in self._keys:
-            if key_id and jwk.get("kid") and key_id != jwk["kid"]:
+            if jwk.get("x5t#S256"):
+                # a certificate is found by its thumbprint alone, as Microsoft Entra ID does with
+                # the x5t#S256 header (RFC 7515, section 4.1.8)
+                certificate_registered = True
+                if jwk["x5t#S256"] != header.get("x5t#S256"):
+                    continue
+                certificate_named = True
+            elif key_id and jwk.get("kid") and key_id != jwk["kid"]:
                 continue
             # an error: a key of another type than the algorithm of the assertion, or not this key
             try:
@@ -158,6 +168,8 @@ class ClientAuthentication:
                 break
             except (JoseError, ValueError, TypeError):
                 continue
+        if payload is None and certificate_registered and not certificate_named:
+            return "The client assertion does not name a certificate of the client in its x5t#S256 header"
         if payload is None:
             return "The client assertion is not signed with a key of " + ("the client" if once else issuer)
         try:
@@ -174,6 +186,9 @@ class ClientAuthentication:
         expires_at = as_int(claims.get("exp"))
         if expires_at is None or expires_at <= int(time.time()):
             return "The client assertion is expired"
+        not_before = as_int(claims.get("nbf"))
+        if not_before is not None and not_before > int(time.time()) + _CLOCK_SKEW_SECONDS:
+            return "The client assertion is not yet valid"
         if once:
             jti = string_member(claims, "jti")
             if not jti or jti in self._used_assertion_ids:

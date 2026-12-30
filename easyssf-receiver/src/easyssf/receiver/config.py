@@ -277,6 +277,11 @@ class PrivateKeyJwtConfig:
     key_id: str = ""
     """The key id (``kid``) of the JWT, by which the authorization server picks the key from the
     JWK Set of the client. None is sent when not set."""
+    certificate: str = ""
+    """The certificate of the private key in PEM format, its location or the PEM content itself,
+    for an authorization server that finds the key of the client by its certificate, Microsoft
+    Entra ID for instance: the JWT names it in its ``x5t#S256`` header. A certificate that is not
+    the one of the private key is refused."""
     algorithm: str = ""
     """The JWS algorithm of the JWT. When not set: ``RS256`` for an RSA key, ``ES256``, ``ES384``
     or ``ES512`` by the curve of an EC key."""

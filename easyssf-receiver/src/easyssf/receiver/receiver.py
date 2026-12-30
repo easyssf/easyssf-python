@@ -41,6 +41,7 @@ from .clientauth import (
     ClientAssertionCallable,
     ClientAssertionProvider,
     FileClientAssertionProvider,
+    load_certificate,
     load_private_key,
 )
 from .config import (
@@ -661,6 +662,15 @@ class Receiver:
                 raise ConfigurationError(
                     [f"{prefix}oauth2.private-key-jwt.private-key: The private key could not be read: {reason}"]
                 ) from None
+            certificate = None
+            if jwt.certificate.strip():
+                try:
+                    certificate = load_certificate(jwt.certificate)
+                except (OSError, ValueError) as error:
+                    reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+                    raise ConfigurationError(
+                        [f"{prefix}oauth2.private-key-jwt.certificate: The certificate could not be read: {reason}"]
+                    ) from None
             options = replace(
                 options,
                 client_assertion_algorithm=jwt.algorithm.strip(),
@@ -668,7 +678,7 @@ class Receiver:
             )
             try:
                 return ClientCredentialsTokenProvider.with_private_key_jwt(
-                    self._client, token_uri, client_id, key, key_id=jwt.key_id, options=options
+                    self._client, token_uri, client_id, key, key_id=jwt.key_id, certificate=certificate, options=options
                 )
             except ValueError as error:
                 raise ConfigurationError([f"{prefix}oauth2.private-key-jwt: {error}"]) from error

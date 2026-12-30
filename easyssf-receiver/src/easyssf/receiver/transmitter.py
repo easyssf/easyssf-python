@@ -45,6 +45,8 @@ from .config import DEFAULT_TRANSMITTER_NAME, TransmitterConfig
 from .errors import Clock, EasyssfError, TransmitterUnavailableError, system_clock
 
 if TYPE_CHECKING:
+    from cryptography import x509
+
     # jwks.py, verifier.py and poll.py are written alongside this module; the names are only
     # needed for the annotations of the Transmitter fields
     from .jwks import JwkSetSource
@@ -881,6 +883,7 @@ class ClientCredentialsTokenProvider:
         private_key: ClientAssertionKey,
         *,
         key_id: str = "",
+        certificate: x509.Certificate | None = None,
         options: ClientCredentialsOptions | None = None,
     ) -> ClientCredentialsTokenProvider:
         """A provider for a client that authenticates with a JWT it signs with its private key,
@@ -900,12 +903,27 @@ class ClientCredentialsTokenProvider:
         the curve P-384. ``key_id`` is the ``kid`` header of the assertion, by which an
         authorization server picks the key from the JWK Set of the client; ``""`` sends none.
 
+        ``certificate`` is the certificate of the private key, for an authorization server that
+        finds the key of the client by its certificate, Microsoft Entra ID for instance: the
+        assertion then names it in its ``x5t#S256`` header, the SHA-256 thumbprint of its DER
+        encoding (RFC 7515, section 4.1.8), next to the ``kid`` if one is set. Entra looks for the
+        thumbprint and not for a ``kid``; with the algorithm ``PS256`` that is what it documents
+        for its certificate credentials.
+
+        The assertion has the ``typ`` header ``JWT`` and the claim ``nbf``, the time it was issued
+        at. Both are optional in RFC 7523 and listed by Microsoft Entra ID; an authorization
+        server that validates ``nbf`` and whose clock is behind the receiver's by more than it
+        tolerates refuses the assertion as not yet valid.
+
         Raises:
-            ValueError: for an empty client id, a key that is not a private RSA or EC key, and an
-                algorithm that does not fit the key.
+            ValueError: for an empty client id, a key that is not a private RSA or EC key, an
+                algorithm that does not fit the key, and a certificate that is not the one of the
+                private key.
         """
         provider = cls(client, token_url, client_id, "", options)
-        signer = ClientAssertionSigner(client_id, private_key, key_id, provider._options.client_assertion_algorithm)
+        signer = ClientAssertionSigner(
+            client_id, private_key, key_id, provider._options.client_assertion_algorithm, certificate
+        )
         provider._authentication = _ClientAuthentication.PRIVATE_KEY_JWT
         provider._assertion_signer = signer
         if signer.algorithm == "ES256":

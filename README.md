@@ -364,6 +364,7 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `oauth2.private-key-jwt.private-key` | | The RSA or EC private key the client assertion is signed with, PEM: its location (`file:/etc/ssf/receiver.key` or a plain path) or the PEM content. Required with `private-key-jwt`. |
 | `oauth2.private-key-jwt.private-key-password` | | The password of the key, if it is encrypted. |
 | `oauth2.private-key-jwt.key-id` | | The `kid` of the client assertion; none is sent when not set. |
+| `oauth2.private-key-jwt.certificate` | | The certificate of the private key in PEM format, its location or the content, for an authorization server that finds the key of the client by its certificate, Microsoft Entra ID for instance: the JWT names it in its `x5t#S256` header (RFC 7515, section 4.1.8), next to the `kid` if one is set. With `algorithm: PS256` that is what Entra documents for its certificate credentials. A certificate that is not the one of the private key fails the start. Not yet tried against an Entra tenant. |
 | `oauth2.private-key-jwt.algorithm` | by the key | `RS256` for an RSA key (or `RS384`, `RS512`, `PS256`, `PS384`, `PS512`), `ES256`, `ES384` or `ES512` by the curve of an EC key. |
 | `oauth2.private-key-jwt.audience` | the token endpoint | The `aud` of the client assertion, for an authorization server that expects its issuer there. |
 | `oauth2.client-assertion.file` | | The file with the JWT of the platform, read for every token request; without it the `client_assertion_provider=` given to `Receiver` provides the JWT. |

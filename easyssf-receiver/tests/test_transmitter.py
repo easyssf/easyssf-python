@@ -727,6 +727,97 @@ def test_private_key_jwt_needs_a_key_and_an_algorithm_that_fits_it():
         ClientCredentialsTokenProvider.with_private_key_jwt(test.client, test.token_url, " ", rsa_key)
 
 
+# private_key_jwt for a server that finds the key by its certificate (Microsoft Entra ID)
+
+
+def test_certificate_of_the_client_assertion_has_to_be_the_one_of_the_key():
+    test = TestTransmitter()
+    receiver, other = new_tls_identity("receiver"), new_tls_identity("other")
+    with pytest.raises(ValueError, match=r"CN=other.*not the one of the private key"):
+        ClientCredentialsTokenProvider.with_private_key_jwt(
+            test.client, test.token_url, CLIENT_ID, receiver.key, certificate=other.certificate
+        )
+    # a certificate for a key of another type
+    with pytest.raises(ValueError, match="not the one of the private key"):
+        ClientCredentialsTokenProvider.with_private_key_jwt(
+            test.client, test.token_url, CLIENT_ID, shared_key().key, certificate=receiver.certificate
+        )
+
+
+async def test_assertion_that_does_not_name_the_certificate_of_the_client_is_refused():
+    test = TestTransmitter()
+    receiver, stranger = new_tls_identity("receiver"), new_tls_identity("stranger")
+    test.require_private_key_jwt(receiver.certificate)
+    # signed with the right key, but only a kid tells which
+    with_key_id = ClientCredentialsTokenProvider.with_private_key_jwt(
+        test.client, test.token_url, CLIENT_ID, receiver.key, key_id="receiver"
+    )
+    with pytest.raises(TransmitterUnavailableError):
+        await with_key_id.access_token()
+    # a certificate the client has not registered, with its key
+    of_a_stranger = ClientCredentialsTokenProvider.with_private_key_jwt(
+        test.client, test.token_url, CLIENT_ID, stranger.key, certificate=stranger.certificate
+    )
+    with pytest.raises(TransmitterUnavailableError):
+        await of_a_stranger.access_token()
+    assert test.client_authentication_failures() == [
+        "The client assertion does not name a certificate of the client in its x5t#S256 header",
+        "The client assertion does not name a certificate of the client in its x5t#S256 header",
+    ]
+
+
+async def test_private_key_jwt_names_the_certificate_of_its_key_by_its_thumbprint():
+    import base64
+    import hashlib
+
+    test = TestTransmitter()
+    receiver, stranger = new_tls_identity("receiver"), new_tls_identity("stranger")
+    test.require_private_key_jwt(stranger, receiver)
+    requests = TokenRequests(test)
+    provider = ClientCredentialsTokenProvider.with_private_key_jwt(
+        requests.client(), test.token_url, CLIENT_ID, receiver.key, key_id="key-1", certificate=receiver.certificate
+    )
+    assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    header, claims = assertion_of(requests.last)
+    # RFC 7515, section 4.1.8: the SHA-256 digest of the DER encoding, base64url
+    thumbprint = base64.urlsafe_b64encode(hashlib.sha256(receiver.certificate_der).digest()).rstrip(b"=").decode()
+    assert header == {"alg": "ES256", "typ": "JWT", "kid": "key-1", "x5t#S256": thumbprint}
+    # RFC 7523, section 3: optional, and listed by Microsoft Entra ID
+    assert claims["nbf"] == claims["iat"]
+    assert test.client_authentication_failures() == []
+
+
+async def test_receiver_reads_the_certificate_of_its_client_assertion_from_the_configuration(tmp_path):
+    test = TestTransmitter()
+    receiver = new_tls_identity("receiver")
+    test.require_private_key_jwt(receiver.certificate)
+    certificate = tmp_path / "receiver.crt"
+    certificate.write_text(receiver.certificate_pem)
+
+    def config(certificate_setting: str) -> ReceiverConfig:
+        c = default_receiver_config()
+        c.transmitter_issuer = test.issuer
+        c.expected_audience = AUDIENCE
+        c.delivery_method = "poll"
+        c.poll.endpoint_url = test.poll_url
+        c.oauth2.token_uri = test.token_url
+        c.oauth2.client_id = CLIENT_ID
+        c.oauth2.client_authentication_method = "private-key-jwt"
+        c.oauth2.private_key_jwt.private_key = receiver.key_pem
+        c.oauth2.private_key_jwt.certificate = certificate_setting
+        return c
+
+    for setting in (f"file:{certificate}", str(certificate), receiver.certificate_pem):
+        built = Receiver(config(setting), http_client=test.client)
+        provider = built.transmitters[0].tokens
+        assert provider is not None
+        assert await provider.access_token() == ACCESS_TOKEN, test.client_authentication_failures()
+    with pytest.raises(ConfigurationError, match=r"oauth2.private-key-jwt.certificate: The certificate could not be"):
+        Receiver(config(str(tmp_path / "missing.crt")), http_client=test.client)
+    with pytest.raises(ConfigurationError, match="not the one of the private key"):
+        Receiver(config(new_tls_identity("other").certificate_pem), http_client=test.client)
+
+
 async def test_private_key_jwt_sends_a_new_signed_assertion_with_every_token_request():
     test = TestTransmitter()
     key = shared_key().with_key_id("receiver-key")
@@ -741,6 +832,7 @@ async def test_private_key_jwt_sends_a_new_signed_assertion_with_every_token_req
     assert claims["iss"] == CLIENT_ID and claims["sub"] == CLIENT_ID
     assert claims["aud"] == test.token_url and claims["jti"]
     assert claims["exp"] - claims["iat"] == 60
+    assert claims["nbf"] == claims["iat"], "not valid before it was issued"
     assert requests.last["client_id"] == CLIENT_ID
     assert "client_secret" not in requests.last and requests.basics[0] == ""
     # the transmitter takes an assertion once: the next token request carries a new one

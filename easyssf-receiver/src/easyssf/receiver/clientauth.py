@@ -12,6 +12,8 @@ the private key; the providers themselves are the ``with_...`` factories of
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import json
 import re
@@ -20,6 +22,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol, TypeAlias, runtime_checkable
 
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from joserfc import jws
@@ -37,6 +40,7 @@ __all__ = [
     "ClientAssertionSigner",
     "FileClientAssertionProvider",
     "as_client_assertion_provider",
+    "load_certificate",
     "load_private_key",
     "parse_private_key_pem",
 ]
@@ -178,15 +182,28 @@ class ClientAssertionSigner:
         algorithm: the JWS algorithm. ``""`` is ``RS256`` for an RSA key and ``ES256``, ``ES384``
             or ``ES512`` by the curve of an EC key; an RSA key also signs with ``RS384``,
             ``RS512``, ``PS256``, ``PS384`` or ``PS512`` when asked to.
+        certificate: the certificate of the private key, for an authorization server that finds
+            the key of the client by its certificate, Microsoft Entra ID for instance: the
+            assertion names it in its ``x5t#S256`` header, the SHA-256 thumbprint of its DER
+            encoding (RFC 7515, section 4.1.8), next to the ``kid`` if one is set. ``None`` names
+            none.
 
     Raises:
         ValueError: for an empty client id, a key that is not a private RSA or EC key of the
-            curves P-256, P-384 and P-521, and an algorithm that does not fit the key.
+            curves P-256, P-384 and P-521, an algorithm that does not fit the key, and a
+            certificate that is not the one of the private key.
     """
 
-    __slots__ = ("_algorithm", "_client_id", "_key", "_key_id")
+    __slots__ = ("_algorithm", "_certificate_thumbprint", "_client_id", "_key", "_key_id")
 
-    def __init__(self, client_id: str, private_key: ClientAssertionKey, key_id: str = "", algorithm: str = "") -> None:
+    def __init__(
+        self,
+        client_id: str,
+        private_key: ClientAssertionKey,
+        key_id: str = "",
+        algorithm: str = "",
+        certificate: x509.Certificate | None = None,
+    ) -> None:
         if not client_id.strip():
             raise ValueError("the client id must not be empty")
         key = _signing_key(private_key)
@@ -202,6 +219,21 @@ class ClientAssertionSigner:
         self._key = key
         self._key_id = key_id.strip()
         self._algorithm = default
+        self._certificate_thumbprint = ""
+        if certificate is not None:
+            if _public_key_der(certificate.public_key()) != _public_key_der(_public_key_of(key)):
+                raise ValueError(
+                    f"The certificate {certificate.subject.rfc4514_string()} is not the one of the private key "
+                    "the client assertions are signed with"
+                )
+            digest = hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).digest()
+            self._certificate_thumbprint = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+    @property
+    def certificate_thumbprint(self) -> str:
+        """The ``x5t#S256`` header of the assertions, the SHA-256 thumbprint of the certificate of
+        the client (RFC 7515, section 4.1.8); ``""`` if none is named."""
+        return self._certificate_thumbprint
 
     @property
     def algorithm(self) -> str:
@@ -218,6 +250,8 @@ class ClientAssertionSigner:
         header = {"alg": self._algorithm, "typ": "JWT"}
         if self._key_id:
             header["kid"] = self._key_id
+        if self._certificate_thumbprint:
+            header["x5t#S256"] = self._certificate_thumbprint
         issued_at = int(now.timestamp())
         claims = {
             "iss": self._client_id,
@@ -225,6 +259,8 @@ class ClientAssertionSigner:
             "aud": audience,
             "jti": new_jti(),
             "iat": issued_at,
+            # optional in RFC 7523, section 3, and listed by Microsoft Entra ID
+            "nbf": issued_at,
             "exp": issued_at + int(CLIENT_ASSERTION_LIFETIME.total_seconds()),
         }
         payload = json.dumps(claims, separators=(",", ":")).encode()
@@ -233,6 +269,33 @@ class ClientAssertionSigner:
     def __repr__(self) -> str:
         # never the key
         return f"ClientAssertionSigner(algorithm={self._algorithm!r}, key_id={self._key_id!r})"
+
+
+def _public_key_of(key: RSAKey | ECKey) -> object:
+    private = key.private_key
+    assert private is not None  # the signing key is a private key
+    return private.public_key()
+
+
+def _public_key_der(public_key: object) -> bytes | None:
+    """The key as SubjectPublicKeyInfo, by which two public keys are compared; ``None`` for a key
+    of a type a client assertion is not signed with."""
+    if not isinstance(public_key, rsa.RSAPublicKey | ec.EllipticCurvePublicKey):
+        return None
+    return public_key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def load_certificate(value: str) -> x509.Certificate:
+    """The certificate of ``easyssf.receiver.oauth2.private-key-jwt.certificate``: the PEM content
+    itself, or its location, a path with or without the ``file:`` prefix.
+
+    Raises:
+        OSError: the file cannot be read.
+        ValueError: it is no certificate in PEM format.
+    """
+    if "-----BEGIN " in value:
+        return x509.load_pem_x509_certificate(value.encode())
+    return x509.load_pem_x509_certificate(Path(value.strip().removeprefix("file:")).read_bytes())
 
 
 def _signing_key(private_key: ClientAssertionKey) -> RSAKey | ECKey:

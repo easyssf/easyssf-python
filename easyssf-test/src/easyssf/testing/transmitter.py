@@ -53,7 +53,7 @@ from easyssf.core import (
 from easyssf.core.signing import JWT_TYPE, SECEVENT_JWT_TYPE, Signer
 
 from .clientauth import ClientAuthentication
-from .keys import SigningKey, claims_of, public_jwk, shared_key, sign
+from .keys import SigningKey, certificate_jwk, claims_of, public_jwk, shared_key, sign
 
 if TYPE_CHECKING:
     from cryptography import x509
@@ -369,13 +369,32 @@ class TestTransmitter:
 
     # -- how the client authenticates --------------------------------------------------------------------
 
-    def require_private_key_jwt(self, *client_keys: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> None:
+    def require_private_key_jwt(
+        self, *client_keys: SigningKey | RSAKey | ECKey | OKPKey | Claims | x509.Certificate | TlsIdentity
+    ) -> None:
         """Makes the token endpoint authenticate the client with ``private_key_jwt`` (RFC 7523;
         OpenID Connect Core 1.0, section 9) instead of its secret: the token request has to carry a
         JWT signed with one of the given keys, with the client id as ``iss`` and ``sub``, the token
         endpoint or the issuer as ``aud``, an ``exp`` in the future and a ``jti`` that was not used
-        before. ``client_keys`` are the public keys of the client, as for :meth:`publish_jwks`."""
-        self._client_auth.require_private_key_jwt([public_jwk(key) for key in client_keys])
+        before. ``client_keys`` are the public keys of the client, as for :meth:`publish_jwks`.
+
+        A certificate, or a test identity with one, makes the token endpoint an authorization
+        server that finds the key of a client by its certificate, as Microsoft Entra ID does: the
+        assertion has to name the certificate in its ``x5t#S256`` header (RFC 7515, section
+        4.1.8) and to be signed with its key. A ``kid`` does not find a certificate."""
+        from cryptography import x509
+
+        from .tls import TlsIdentity
+
+        jwks: list[Claims] = []
+        for key in client_keys:
+            if isinstance(key, TlsIdentity):
+                jwks.append(certificate_jwk(key.certificate))
+            elif isinstance(key, x509.Certificate):
+                jwks.append(certificate_jwk(key))
+            else:
+                jwks.append(public_jwk(key))
+        self._client_auth.require_private_key_jwt(jwks)
 
     def require_client_assertion(
         self, issuer: str, subject: str, *issuer_keys: SigningKey | RSAKey | ECKey | OKPKey | Claims

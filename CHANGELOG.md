@@ -126,6 +126,20 @@ All notable changes to this project are documented in this file. The format foll
   implementer's drafts `1_0-ID1` to `1_0-ID3`, and `TransmitterMetadata.version` reads the
   `spec_version` of a transmitter as one of them: the first draft if it names none (SSF 1.0,
   section 7.1), `None` for a version easyssf does not know.
+- `private_key_jwt` for an authorization server that finds the key of the client by its
+  certificate, Microsoft Entra ID for instance: with
+  `ClientCredentialsTokenProvider.with_private_key_jwt(..., certificate=...)` the client assertion
+  names the certificate in its `x5t#S256` header, the SHA-256 thumbprint of its DER encoding (RFC
+  7515, section 4.1.8), next to the `kid` if one is set. A certificate that is not the one of the
+  private key is refused. In the configuration: `oauth2.private-key-jwt.certificate`, the
+  certificate in PEM format as a location or as content (`load_certificate`); with
+  `algorithm: PS256` that is what Entra documents for its certificate credentials. Entra looks for
+  the thumbprint and not for a `kid`, so `private-key-jwt` could not work there before. Not yet
+  tried against an Entra tenant.
+- `TestTransmitter.require_private_key_jwt` takes certificates and test identities
+  (`new_tls_identity`) next to keys and then authenticates a client like such a server: the
+  assertion has to name one of the certificates in `x5t#S256` and to be signed with its key, a
+  `kid` does not find a certificate. `easyssf.testing.certificate_jwk` makes the JWK of one.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
@@ -133,6 +147,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at, next
+  to the `typ` header `JWT` it already had. Both are optional in RFC 7523 and listed by Microsoft
+  Entra ID. An authorization server that validates `nbf` and whose clock is behind the receiver's
+  by more than it tolerates refuses the assertion as not yet valid, where it took it before.
 - An event that logs the user out (`logout-user`, `CaepCredentialChange` by default) and names a
   session ends that session by itself, and then the sessions of the user if it names one: until
   now the session stayed open where the event named no user, or where the terminator did not find
