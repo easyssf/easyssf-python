@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from easyssf.core import StreamConfiguration
+from easyssf.core import StreamConfiguration, StreamRequest
 from easyssf.receiver.authorizer import (
     Authorizer,
     AuthorizerFunc,
@@ -79,7 +79,7 @@ def token_provider(transmitter: TestTransmitter) -> ClientCredentialsTokenProvid
 
 
 def push_stream(*events: str) -> StreamConfiguration:
-    return StreamConfiguration.push("https://app.example/ssf/push", "Bearer s3cr3t", events, "test stream")
+    return StreamRequest.push("https://app.example/ssf/push", "Bearer s3cr3t", events, "test stream")
 
 
 async def test_retries_management_call_that_fails_with_503():

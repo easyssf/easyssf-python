@@ -10,7 +10,8 @@ import contextlib
 import json
 import logging
 import secrets
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Final
@@ -24,6 +25,7 @@ from easyssf.core import (
     EventTypes,
     Format,
     StreamConfiguration,
+    StreamRequest,
     StreamStatus,
     TransmitterMetadata,
     event_types,
@@ -233,9 +235,11 @@ class StreamClient:
         body = await self._exchange("GET", _with_stream_id_query(endpoint, stream_id), None, Endpoint.CONFIGURATION)
         return self._check_issuer(_parse_stream(body))
 
-    async def create_stream(self, stream: StreamConfiguration) -> StreamConfiguration:
+    async def create_stream(self, stream: StreamRequest | StreamConfiguration) -> StreamConfiguration:
         """Creates a stream (``POST configuration_endpoint``), see
-        :meth:`~easyssf.core.StreamConfiguration.push` and :meth:`~easyssf.core.StreamConfiguration.poll`.
+        :meth:`~easyssf.core.StreamRequest.push` and :meth:`~easyssf.core.StreamRequest.poll`.
+        A :class:`~easyssf.core.StreamConfiguration` is taken as until 0.9.0, with all its members
+        sent as they are; that is deprecated and removed in 0.11.0.
 
         Raises:
             IssuerMismatchError: if the transmitter created the stream with another issuer than
@@ -243,30 +247,37 @@ class StreamClient:
             StreamError: if the call failed.
         """
         endpoint = await self._configuration_endpoint()
-        body = await self._exchange("POST", endpoint, stream.claims, Endpoint.CONFIGURATION)
+        members = _members_of(stream, "create_stream with a StreamConfiguration", "a StreamRequest")
+        body = await self._exchange("POST", endpoint, members, Endpoint.CONFIGURATION)
         return self._check_issuer(_parse_stream(body))
 
-    async def update_stream(self, stream_id: str, changes: Claims) -> StreamConfiguration:
-        """Updates the given members of a stream (``PATCH configuration_endpoint``), the others
-        are left as they are.
+    async def update_stream(self, stream_id: str, changes: StreamRequest | Mapping[str, Any]) -> StreamConfiguration:
+        """Updates the members of a stream the request says (``PATCH configuration_endpoint``),
+        the others are left as they are: ``StreamRequest(description="...")`` changes the
+        description. A mapping of members is taken as until 0.9.0; that is deprecated and removed
+        in 0.11.0.
 
         Raises:
             IssuerMismatchError: if the stream has another issuer than the transmitter.
             StreamError: if the call failed.
         """
         endpoint = await self._configuration_endpoint()
-        body = await self._exchange("PATCH", endpoint, _with_stream_id(changes, stream_id), Endpoint.CONFIGURATION)
+        members = _members_of(changes, "update_stream(stream_id, changes) with a mapping", "a StreamRequest")
+        body = await self._exchange("PATCH", endpoint, _with_stream_id(members, stream_id), Endpoint.CONFIGURATION)
         return self._check_issuer(_parse_stream(body))
 
-    async def replace_stream(self, stream_id: str, stream: StreamConfiguration) -> StreamConfiguration:
-        """Replaces the configuration of a stream (``PUT configuration_endpoint``).
+    async def replace_stream(self, stream_id: str, stream: StreamRequest | StreamConfiguration) -> StreamConfiguration:
+        """Replaces the configuration of a stream (``PUT configuration_endpoint``). A
+        :class:`~easyssf.core.StreamConfiguration` is taken as until 0.9.0, with all its members
+        sent as they are; that is deprecated and removed in 0.11.0.
 
         Raises:
             IssuerMismatchError: if the stream has another issuer than the transmitter.
             StreamError: if the call failed.
         """
         endpoint = await self._configuration_endpoint()
-        body = await self._exchange("PUT", endpoint, _with_stream_id(stream.claims, stream_id), Endpoint.CONFIGURATION)
+        members = _members_of(stream, "replace_stream with a StreamConfiguration", "a StreamRequest")
+        body = await self._exchange("PUT", endpoint, _with_stream_id(members, stream_id), Endpoint.CONFIGURATION)
         return self._check_issuer(_parse_stream(body))
 
     def _check_issuer(self, stream: StreamConfiguration) -> StreamConfiguration:
@@ -415,6 +426,15 @@ def _with_stream_id_query(endpoint: str, stream_id: str) -> str:
     query = [(name, value) for name, value in parse_qsl(parts.query, keep_blank_values=True) if name != "stream_id"]
     query.append(("stream_id", stream_id))
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def _members_of(given: StreamRequest | StreamConfiguration | Mapping[str, Any], what: str, instead: str) -> Claims:
+    """The body of a create, update or replace: the claims of a request, or what the caller gave
+    as until 0.9.0, with a deprecation warning that names the caller of the stream client."""
+    if isinstance(given, StreamRequest):
+        return given.claims
+    warnings.warn(f"{what} is deprecated and removed in 0.11.0, use {instead}", DeprecationWarning, stacklevel=3)
+    return dict(given.claims) if isinstance(given, StreamConfiguration) else dict(given)
 
 
 def _with_stream_id(body: Claims, stream_id: str) -> Claims:
@@ -667,7 +687,7 @@ class StreamRegistrar:
         stream: ReceiverStream,
         *,
         existing_id: str = "",
-        desired: StreamConfiguration | None = None,
+        desired: StreamRequest | StreamConfiguration | None = None,
         delete_on_shutdown: bool = False,
         initial_retry_delay: timedelta | None = None,
         logger: logging.Logger | None = None,
@@ -675,7 +695,12 @@ class StreamRegistrar:
         self._client = client
         self._stream = stream
         self._existing_id = existing_id
-        self._desired = desired
+        # a configuration is what the caller asked for until 0.9.0: its members are sent as
+        # they are, and the request read from it says whether a stream is the one asked for
+        self._created_from = desired if isinstance(desired, StreamConfiguration) else None
+        self._desired = desired.request if isinstance(desired, StreamConfiguration) else desired
+        if self._desired is not None and self._desired.delivery is None:
+            raise ValueError("the stream a receiver manages needs a delivery")
         self.delete_on_shutdown = delete_on_shutdown
         """Deletes a stream this receiver manages at the transmitter when it stops."""
         self.initial_retry_delay = initial_retry_delay
@@ -713,15 +738,32 @@ class StreamRegistrar:
         cls,
         client: StreamClient,
         stream: ReceiverStream,
-        desired: StreamConfiguration,
+        desired: StreamRequest | StreamConfiguration,
         *,
         delete_on_shutdown: bool = False,
         initial_retry_delay: timedelta | None = None,
         logger: logging.Logger | None = None,
     ) -> StreamRegistrar:
         """A registrar that discovers, updates or creates the stream the receiver wants
-        (:meth:`~easyssf.core.StreamConfiguration.push`, :meth:`~easyssf.core.StreamConfiguration.poll`)
-        and makes it known through ``stream``."""
+        (:meth:`~easyssf.core.StreamRequest.push`, :meth:`~easyssf.core.StreamRequest.poll`)
+        and makes it known through ``stream``. A stream of the transmitter with the same
+        delivery is used as it is if it satisfies the request
+        (:meth:`~easyssf.core.StreamConfiguration.satisfies`) and updated otherwise.
+
+        A :class:`~easyssf.core.StreamConfiguration` is taken as until 0.9.0: all its members are
+        sent as they are when the stream is created, and its delivery, events and description
+        when it is updated. That is deprecated and removed in 0.11.0.
+
+        Raises:
+            ValueError: the request names no delivery.
+        """
+        if isinstance(desired, StreamConfiguration):
+            warnings.warn(
+                "for_managed_stream with a StreamConfiguration is deprecated and removed in 0.11.0, use a "
+                "StreamRequest",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         return cls(
             client,
             stream,
@@ -858,16 +900,18 @@ class StreamRegistrar:
             listener(stream)
         return stream
 
-    async def _register_managed(self, desired: StreamConfiguration) -> tuple[StreamConfiguration, str]:
+    async def _register_managed(self, desired: StreamRequest) -> tuple[StreamConfiguration, str]:
         streams = await self._client.streams()
+        delivery = desired.delivery
+        assert delivery is not None  # checked when the registrar was made
         for existing in streams:
-            if not has_desired_delivery(existing, desired):
+            if not delivery.has_same_target_as(existing.delivery):
                 continue
-            if has_desired_events(existing, desired) and has_desired_authorization_header(existing, desired):
+            if existing.satisfies(desired):
                 return existing, "Using existing"
-            return await self._client.update_stream(existing.stream_id, changes_for(desired)), "Updated"
+            return await self._update(existing.stream_id, desired), "Updated"
         try:
-            return await self._client.create_stream(desired), "Created"
+            return await self._create(desired), "Created"
         except IssuerMismatchError as mismatch:
             # the stream was created but must not be used, and trying again would only create
             # another one
@@ -876,8 +920,25 @@ class StreamRegistrar:
         except StreamError as error:
             # the transmitter allows a single stream per receiver and it is configured differently
             if error.status == 409 and len(streams) == 1:
-                return await self._client.update_stream(streams[0].stream_id, changes_for(desired)), "Updated"
+                return await self._update(streams[0].stream_id, desired), "Updated"
             raise
+
+    async def _create(self, desired: StreamRequest) -> StreamConfiguration:
+        if self._created_from is None:
+            return await self._client.create_stream(desired)
+        with warnings.catch_warnings():
+            # the caller was told when it gave the configuration
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return await self._client.create_stream(self._created_from)
+
+    async def _update(self, stream_id: str, desired: StreamRequest) -> StreamConfiguration:
+        if self._created_from is None:
+            return await self._client.update_stream(stream_id, desired)
+        # as until 0.9.0: the delivery with all its members, also ones this library does not
+        # know, the events and the description
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return await self._client.update_stream(stream_id, changes_for(self._created_from))
 
     async def _delete_quietly(self, stream_id: str) -> None:
         if not stream_id:
@@ -892,7 +953,10 @@ class StreamRegistrar:
 
 
 def has_desired_events(stream: StreamConfiguration, desired: StreamConfiguration) -> bool:
-    """Whether the stream requests the events the desired configuration requests, aliases resolved."""
+    """Whether the stream requests the events the desired configuration requests, aliases resolved.
+    Superseded by :meth:`easyssf.core.StreamConfiguration.satisfies`, like the other
+    ``has_desired_...`` functions and :func:`changes_for`, which compare two configurations as
+    until 0.9.0."""
     have = {event_types.resolve(event) for event in stream.events_requested}
     want = {event_types.resolve(event) for event in desired.events_requested}
     return have == want

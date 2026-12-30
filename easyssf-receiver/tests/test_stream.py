@@ -18,6 +18,7 @@ from easyssf.core import (
     EventToken,
     EventTypes,
     StreamConfiguration,
+    StreamRequest,
     StreamStatusValue,
 )
 from easyssf.core.subjects import email, iss_sub, opaque
@@ -57,7 +58,7 @@ def stream_client(transmitter: TestTransmitter) -> StreamClient:
 
 
 def push_stream(*events: str) -> StreamConfiguration:
-    return StreamConfiguration.push("https://app.example/ssf/push", "Bearer s3cr3t", events, "test stream")
+    return StreamRequest.push("https://app.example/ssf/push", "Bearer s3cr3t", events, "test stream")
 
 
 async def test_manages_stream():
@@ -72,7 +73,7 @@ async def test_manages_stream():
     assert "authorization_header" not in created.claims["delivery"], "the transmitter does not echo the header"
     assert len(await client.streams()) == 1
     assert (await client.stream(stream_id)).stream_id == stream_id
-    updated = await client.update_stream(stream_id, {"description": "changed"})
+    updated = await client.update_stream(stream_id, StreamRequest(description="changed"))
     assert updated.description == "changed"
     replaced = await client.replace_stream(stream_id, push_stream("CaepCredentialChange"))
     assert replaced.events_requested[0] == EventTypes.CAEP_CREDENTIAL_CHANGE
@@ -136,26 +137,26 @@ async def test_registrar_deletes_stream_created_with_another_issuer_and_gives_up
 async def test_refuses_existing_streams_with_another_issuer():
     transmitter = TestTransmitter()
     transmitter.set_stream_issuer("https://other.example")
-    stream_id = transmitter.add_stream(StreamConfiguration.poll(["CaepSessionRevoked"]).claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll(["CaepSessionRevoked"]).claims)["stream_id"]
     client = stream_client(transmitter)
     with pytest.raises(IssuerMismatchError):
         await client.stream(stream_id)
     with pytest.raises(IssuerMismatchError):
         await client.streams()
     with pytest.raises(IssuerMismatchError):
-        await client.update_stream(stream_id, {"description": "x"})
+        await client.update_stream(stream_id, StreamRequest(description="x"))
     with pytest.raises(IssuerMismatchError):
-        await client.replace_stream(stream_id, StreamConfiguration.poll(["CaepSessionRevoked"]))
+        await client.replace_stream(stream_id, StreamRequest.poll(["CaepSessionRevoked"]))
 
 
 async def test_registrar_gives_up_on_existing_stream_with_another_issuer_without_deleting_it():
     transmitter = TestTransmitter()
     transmitter.set_stream_issuer("https://other.example")
-    stream_id = transmitter.add_stream(StreamConfiguration.poll(["CaepSessionRevoked"]).claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll(["CaepSessionRevoked"]).claims)["stream_id"]
     for registrar in (
         StreamRegistrar.for_existing_stream(stream_client(transmitter), ReceiverStream(), stream_id),
         StreamRegistrar.for_managed_stream(
-            stream_client(transmitter), ReceiverStream(), StreamConfiguration.poll(["CaepSessionRevoked"])
+            stream_client(transmitter), ReceiverStream(), StreamRequest.poll(["CaepSessionRevoked"])
         ),
     ):
         await registrar.start()
@@ -235,7 +236,7 @@ async def test_registrar_updates_requested_events_of_existing_stream():
 
 async def test_registrar_changes_delivery_of_the_only_stream_the_transmitter_allows():
     transmitter = TestTransmitter()
-    existing = transmitter.add_stream(StreamConfiguration.poll(["CaepSessionRevoked"]).claims)
+    existing = transmitter.add_stream(StreamRequest.poll(["CaepSessionRevoked"]).claims)
     registrar = StreamRegistrar.for_managed_stream(
         stream_client(transmitter), ReceiverStream(), push_stream("CaepSessionRevoked")
     )
@@ -247,7 +248,7 @@ async def test_registrar_changes_delivery_of_the_only_stream_the_transmitter_all
 
 async def test_registrar_looks_up_stream_created_at_the_transmitter():
     transmitter = TestTransmitter()
-    existing = transmitter.add_stream(StreamConfiguration.poll(["CaepSessionRevoked"]).claims)
+    existing = transmitter.add_stream(StreamRequest.poll(["CaepSessionRevoked"]).claims)
     stream_id = existing["stream_id"]
     stream = ReceiverStream()
     registrar = StreamRegistrar.for_existing_stream(stream_client(transmitter), stream, stream_id)
@@ -385,13 +386,18 @@ async def test_registrar_starts_again_after_the_context_of_start_was_cancelled()
     await registrar.stop()
 
 
+def configuration(request: StreamRequest) -> StreamConfiguration:
+    """What a receiver asked for as a configuration, as it was one until 0.9.0."""
+    return StreamConfiguration(request.claims)
+
+
 def test_stream_comparison_helpers():
-    push = push_stream("CaepSessionRevoked")
-    assert has_desired_events(push, push_stream(EventTypes.CAEP_SESSION_REVOKED))
-    assert not has_desired_events(push, push_stream("CaepSessionRevoked", "CaepCredentialChange"))
-    assert has_desired_delivery(push, push_stream("CaepCredentialChange"))
-    assert not has_desired_delivery(push, StreamConfiguration.push("https://other.example/push"))
-    poll = StreamConfiguration.poll(["CaepSessionRevoked"])
+    push = configuration(push_stream("CaepSessionRevoked"))
+    assert has_desired_events(push, configuration(push_stream(EventTypes.CAEP_SESSION_REVOKED)))
+    assert not has_desired_events(push, configuration(push_stream("CaepSessionRevoked", "CaepCredentialChange")))
+    assert has_desired_delivery(push, configuration(push_stream("CaepCredentialChange")))
+    assert not has_desired_delivery(push, configuration(StreamRequest.push("https://other.example/push")))
+    poll = configuration(StreamRequest.poll(["CaepSessionRevoked"]))
     assert has_desired_delivery(
         poll, StreamConfiguration({"delivery": {"method": poll.delivery_method_uri, "endpoint_url": "x"}})
     )
@@ -402,7 +408,7 @@ def test_stream_comparison_helpers():
         "events_requested": [EventTypes.CAEP_SESSION_REVOKED],
         "description": "test stream",
     }
-    assert "description" not in changes_for(StreamConfiguration.poll(["CaepSessionRevoked"]))
+    assert "description" not in changes_for(configuration(StreamRequest.poll(["CaepSessionRevoked"])))
 
 
 def test_receiver_stream_holds_what_is_known():
@@ -654,7 +660,7 @@ async def test_registrar_sends_a_changed_authorization_header_to_the_existing_st
     transmitter = TestTransmitter()
 
     def desired(header: str) -> StreamConfiguration:
-        return StreamConfiguration.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], "test stream")
+        return StreamRequest.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], "test stream")
 
     async def register(header: str) -> str:
         registrar = StreamRegistrar.for_managed_stream(stream_client(transmitter), ReceiverStream(), desired(header))
@@ -675,13 +681,13 @@ async def test_registrar_sends_a_changed_authorization_header_to_the_existing_st
 
 def test_registrar_takes_the_authorization_header_for_sent_only_when_the_transmitter_returns_it():
     def stream(header: str) -> StreamConfiguration:
-        return StreamConfiguration.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], "")
+        return configuration(StreamRequest.push("https://app.example/ssf/push", header, ["CaepSessionRevoked"], ""))
 
     assert has_desired_authorization_header(stream("Bearer a"), stream("Bearer a"))
     assert not has_desired_authorization_header(stream("Bearer a"), stream("Bearer b"))
     assert not has_desired_authorization_header(stream(""), stream("Bearer b")), "kept to itself, or not set"
     assert has_desired_authorization_header(stream("Bearer a"), stream("")), "no header to expect"
-    assert has_desired_authorization_header(StreamConfiguration.poll(["CaepSessionRevoked"]), stream(""))
+    assert has_desired_authorization_header(configuration(StreamRequest.poll(["CaepSessionRevoked"])), stream(""))
 
 
 def test_unanswered_verification_request_is_forgotten_after_its_lifetime():
@@ -735,3 +741,57 @@ def test_verification_set_that_is_delivered_again_is_not_rejected_for_its_used_s
     with pytest.raises(RejectedError) as raised:
         verification.check(verification_event("s-1", state))
     assert code(raised.value) == ErrorCode.INVALID_STATE, "only for the lifetime of a verification request"
+
+
+async def test_registrar_sends_a_changed_additional_property_to_the_existing_stream():
+    transmitter = TestTransmitter()
+    priority = "https://vendor.example/priority"
+    desired = StreamRequest.push("https://app.example/ssf/push", "", ["CaepSessionRevoked"])
+
+    async def register(request: StreamRequest) -> StreamConfiguration:
+        return await StreamRegistrar.for_managed_stream(
+            stream_client(transmitter), ReceiverStream(), request
+        ).register()
+
+    stream_id = (await register(desired.with_property(priority, "low"))).stream_id
+    # the same again is the stream as it is
+    before = transmitter.requests
+    assert (await register(desired.with_property(priority, "low"))).stream_id == stream_id
+    assert transmitter.requests - before == 3, "metadata, token, list"
+
+    stream = await register(desired.with_property(priority, "high"))
+    assert stream.stream_id == stream_id
+    assert len(transmitter.streams) == 1
+    assert transmitter.streams[0][priority] == "high"
+
+
+def test_registrar_needs_a_delivery_to_manage_a_stream():
+    with pytest.raises(ValueError, match="delivery"):
+        StreamRegistrar.for_managed_stream(stream_client(TestTransmitter()), ReceiverStream(), StreamRequest())
+
+
+async def test_stream_configuration_is_still_taken_where_a_request_is_asked_for():
+    # as until 0.9.0, deprecated: all members are sent as they are
+    transmitter = TestTransmitter()
+    client = stream_client(transmitter)
+    asked = StreamConfiguration({**push_stream("CaepSessionRevoked").claims, "x-vendor": 1})
+    with pytest.warns(DeprecationWarning, match="create_stream"):
+        created = await client.create_stream(asked)
+    assert transmitter.streams[0]["x-vendor"] == 1
+    with pytest.warns(DeprecationWarning, match="update_stream"):
+        updated = await client.update_stream(created.stream_id, {"description": "changed"})
+    assert updated.description == "changed"
+    with pytest.warns(DeprecationWarning, match="replace_stream"):
+        await client.replace_stream(created.stream_id, StreamConfiguration(push_stream("CaepCredentialChange").claims))
+
+    other = TestTransmitter()
+    with pytest.warns(DeprecationWarning, match="for_managed_stream"):
+        registrar = StreamRegistrar.for_managed_stream(stream_client(other), ReceiverStream(), asked)
+    stream = await registrar.register()
+    assert other.streams[0]["x-vendor"] == 1
+    # and an update sends its delivery, events and description
+    changed = StreamConfiguration({**push_stream("CaepCredentialChange").claims, "x-vendor": 2})
+    with pytest.warns(DeprecationWarning, match="for_managed_stream"):
+        registrar = StreamRegistrar.for_managed_stream(stream_client(other), ReceiverStream(), changed)
+    assert (await registrar.register()).stream_id == stream.stream_id
+    assert other.streams[0]["events_requested"] == [EventTypes.CAEP_CREDENTIAL_CHANGE]

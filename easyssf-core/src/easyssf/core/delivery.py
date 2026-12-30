@@ -5,12 +5,34 @@ from __future__ import annotations
 from enum import Enum
 from typing import Final
 
-__all__ = ["POLL_URI", "PUSH_URI", "DeliveryMethod", "ErrorCode"]
+__all__ = ["LEGACY_POLL_URI", "LEGACY_PUSH_URI", "POLL_URI", "PUSH_URI", "DeliveryMethod", "ErrorCode", "Profile"]
 
 PUSH_URI: Final = "urn:ietf:rfc:8935"
 """Identifies push delivery in a stream configuration."""
 POLL_URI: Final = "urn:ietf:rfc:8936"
 """Identifies poll delivery in a stream configuration."""
+LEGACY_PUSH_URI: Final = "https://schemas.openid.net/secevent/risc/delivery-method/push"
+"""The name of push delivery in the drafts before SSF 1.0 (the SSE framework), which took it from
+RISC."""
+LEGACY_POLL_URI: Final = "https://schemas.openid.net/secevent/risc/delivery-method/poll"
+"""The name of poll delivery in the drafts before SSF 1.0."""
+
+
+class Profile(Enum):
+    """The version of the protocol a receiver and a transmitter speak with each other: what the
+    transmitter metadata, a stream configuration and a SET look like."""
+
+    SSF_1_0 = "ssf-1.0"
+    """OpenID Shared Signals Framework 1.0."""
+    SSE_CAEP = "sse-caep"
+    """The legacy profile of the drafts that were published as the Shared Signals and Events
+    Framework (SSE), with CAEP events. Receivers that were built against it and never moved on
+    need it: Apple Business Manager and Apple School Manager do.
+
+    What differs from SSF 1.0: the transmitter metadata is at ``/.well-known/sse-configuration``
+    and has neither ``spec_version``, ``status_endpoint``, ``authorization_schemes`` nor
+    ``default_subjects``; the delivery methods are named by :attr:`DeliveryMethod.legacy_uri`; and
+    a SET has no ``sub_id`` and no ``txn``, but a ``subject`` in each of its events."""
 
 
 class ErrorCode:
@@ -51,12 +73,19 @@ class DeliveryMethod(Enum):
         """The identifier of the delivery method in a stream configuration."""
         return PUSH_URI if self is DeliveryMethod.PUSH else POLL_URI
 
+    @property
+    def legacy_uri(self) -> str:
+        """The name of the delivery method in the drafts before SSF 1.0 (the SSE framework,
+        :attr:`Profile.SSE_CAEP`), which took it from RISC."""
+        return LEGACY_PUSH_URI if self is DeliveryMethod.PUSH else LEGACY_POLL_URI
+
     @classmethod
     def from_uri(cls, uri: str) -> DeliveryMethod | None:
-        """The delivery method with the given identifier, ``None`` for any other string."""
-        if uri == PUSH_URI:
+        """The delivery method with the given identifier, of SSF 1.0 or of the drafts before it;
+        ``None`` for any other string."""
+        if uri in (PUSH_URI, LEGACY_PUSH_URI):
             return cls.PUSH
-        if uri == POLL_URI:
+        if uri in (POLL_URI, LEGACY_POLL_URI):
             return cls.POLL
         return None
 

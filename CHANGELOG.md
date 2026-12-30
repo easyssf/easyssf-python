@@ -15,6 +15,40 @@ All notable changes to this project are documented in this file. The format foll
   tell apart; a handler that takes SETs of several transmitters whose issuers it does not choose
   keys by `issuer` and `jti`.
 
+### Breaking changes
+
+- **What a receiver asks of a stream is a type of its own, `StreamRequest`.** Until now
+  `StreamConfiguration` was both the request of a receiver and the answer of a transmitter. For
+  code that manages streams:
+  - `StreamConfiguration.push(...)` and `poll(...)` are now `StreamRequest.push(...)` and
+    `poll(...)`, with the same arguments. `StreamRegistrar.for_managed_stream`,
+    `StreamClient.create_stream` and `replace_stream` take a `StreamRequest`.
+  - `StreamClient.update_stream(stream_id, changes)` takes a `StreamRequest` as well:
+    `StreamRequest(description="...")` in place of `{"description": "..."}`.
+  - The `events_requested` and `description` of a request are `None` when the request does not
+    say them, which is not the same as empty: an update leaves such a member as it is.
+
+  Code written for 0.9.0 keeps working for one release, with a `DeprecationWarning`:
+  `StreamConfiguration.push(...)` and `poll(...)`, `create_stream` and `replace_stream` with a
+  `StreamConfiguration`, `update_stream` with a mapping and `for_managed_stream` with a
+  `StreamConfiguration` are removed in 0.11.0. A `StreamConfiguration` given that way is sent with
+  all its members as they are, as until now, and so does the registrar when it creates the stream;
+  when it updates one, it sends the `delivery` member as it is given, the events and the
+  description. `has_desired_events`, `has_desired_delivery`, `has_desired_authorization_header`
+  and `changes_for` compare two configurations as before; the registrar itself now asks
+  `StreamConfiguration.satisfies`.
+
+  A member a transmitter defines for itself is said with `StreamRequest(properties={...})` or
+  `request.with_property(name, value)`, and an option of the delivery with
+  `StreamDelivery.with_property(name, value)`. They are sent as they are with a create, an update
+  and a replace; `additional_properties` returns them. What a peer sent is read without them.
+  `StreamConfiguration.satisfies` compares them, numbers as JSON numbers, so the registrar
+  updates a stream whose transmitter has another value, or returns none, for one that is asked
+  for. A property whose value is `None` is one that is not there, of a stream and of a delivery
+  alike: SSF gives JSON `null` no meaning, and `with_property(name, None)` takes a member out.
+- `repr(StreamConfiguration(...))` shows the stream, issuer, audience, delivery and delivered
+  events and no longer all claims: the `Authorization` header of a push delivery was among them.
+
 ### Added
 
 - `SetPolicy` (`easyssf.receiver.policy`) is what a receiver demands of a SET beyond what makes it
@@ -72,6 +106,26 @@ All notable changes to this project are documented in this file. The format foll
 - `EventContext.events()` gives the events of a SET that way, `events(caep.Event)` those of one
   class, and `for_events(kind, handler)` makes a handler that is called with each event of a
   class and the context of its SET (`TypedEventHandler`).
+- `StreamRequest`, `StreamDelivery` and `StreamConfiguration.of` in `easyssf.core`, for both sides
+  of the stream management API (SSF 1.0, section 8.1.1): a receiver builds a request, a
+  transmitter reads one strictly with `StreamRequest.parse`, which names the member it refuses
+  (`StreamRequestError.member`), and completes it to a configuration with
+  `StreamConfiguration.of`. `StreamConfiguration` gained `delivery`, `request`,
+  `min_verification_interval`, `inactivity_timeout`, `satisfies(request)` and
+  `mismatch_of_transmitter_supplied(claims)`.
+- `StreamState`, the three values of a stream status in SSF 1.0, section 8.1.2, and on
+  `StreamStatus` the accessors `state`, `is_enabled`, `is_paused` and `is_disabled`, with
+  `from_claims` and `claims`. `status` stays text, so that a status that is none of the three can
+  still be read; `state` is `None` for it.
+- `Profile` in `easyssf.core` names the version of the protocol two sides speak: `SSF_1_0`, and
+  `SSE_CAEP` for the drafts before it, which Apple Business Manager still uses.
+  `DeliveryMethod.legacy_uri` and `from_uri` know the names the drafts had for push and poll, and
+  `StreamDelivery.is_push`, `is_poll` and `delivery_method` recognise them: a stream configuration
+  with a legacy name was neither push nor poll before.
+- `SpecVersion` in `easyssf.core` names the versions of the specification, `SSF_1_0` and the
+  implementer's drafts `1_0-ID1` to `1_0-ID3`, and `TransmitterMetadata.version` reads the
+  `spec_version` of a transmitter as one of them: the first draft if it names none (SSF 1.0,
+  section 7.1), `None` for a version easyssf does not know.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

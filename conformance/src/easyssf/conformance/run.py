@@ -27,6 +27,7 @@ from easyssf.core import (
     EventToken,
     EventTypes,
     StreamConfiguration,
+    StreamRequest,
     StreamStatusValue,
     event_types,
     string_member,
@@ -423,11 +424,11 @@ class Run:
         self._logf(f"Read stream status: {status.status}")
         if self._scenario is Scenario.STREAM_MANAGEMENT:
             updated = await self._streams.update_stream(
-                stream.stream_id, {"description": desired.description + " (updated)"}
+                stream.stream_id, StreamRequest(description=f"{desired.description} (updated)")
             )
             self._logf(f"Updated stream: description '{updated.description}'")
             replaced = await self._streams.replace_stream(
-                stream.stream_id, self._desired_stream(desired.description + " (replaced)")
+                stream.stream_id, self._desired_stream(f"{desired.description} (replaced)")
             )
             self._logf(f"Replaced stream: description '{replaced.description}'")
         await self._verify_stream()
@@ -476,10 +477,10 @@ class Run:
                 self._logf(f"No verification event within {self._settings.verification_timeout}, going on without it")
                 return
 
-    def _desired_stream(self, description: str) -> StreamConfiguration:
+    def _desired_stream(self, description: str) -> StreamRequest:
         if self._delivery is DeliveryMethod.POLL:
-            return StreamConfiguration.poll(self._settings.events_requested, description)
-        return StreamConfiguration.push(
+            return StreamRequest.poll(self._settings.events_requested, description)
+        return StreamRequest.push(
             self._settings.push_url, self._push_header, self._settings.events_requested, description
         )
 

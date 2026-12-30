@@ -15,7 +15,7 @@ from typing import Any, Final
 
 import httpx
 
-from easyssf.core import MEMBERS, DeliveryMethod, EventToken, StreamConfiguration, event_types
+from easyssf.core import MEMBERS, DeliveryMethod, EventToken, StreamRequest, event_types
 
 from .action import (
     LOG,
@@ -974,12 +974,12 @@ class _LateBoundVerifier:
         return repr(self.verifier)
 
 
-def _desired_stream(config: TransmitterConfig) -> StreamConfiguration:
+def _desired_stream(config: TransmitterConfig) -> StreamRequest:
     """The stream the receiver wants at the transmitter, from its configuration."""
     events = config.stream.events_requested
     if config.delivery is DeliveryMethod.POLL:
-        return StreamConfiguration.poll(events, config.stream.description)
-    return StreamConfiguration.push(
+        return StreamRequest.poll(events, config.stream.description)
+    return StreamRequest.push(
         config.push.delivery_endpoint_url,  # validated
         config.push.expected_auth_header.strip(),
         events,

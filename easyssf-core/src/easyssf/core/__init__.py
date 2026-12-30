@@ -13,16 +13,26 @@ from .claims import (
     string_member,
     strings,
 )
-from .delivery import POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode
+from .delivery import LEGACY_POLL_URI, LEGACY_PUSH_URI, POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode, Profile
 from .event import Event, GenericEvent, InitiatingEntity, StreamEvent, events_of
 from .event_types import EventFamily, EventTypes
-from .metadata import SPEC_VERSION_1_0, TransmitterMetadata
-from .stream import StreamConfiguration, StreamStatus, StreamStatusValue
+from .metadata import SPEC_VERSION_1_0, SpecVersion, TransmitterMetadata
+from .stream import (
+    StreamConfiguration,
+    StreamDelivery,
+    StreamRequest,
+    StreamRequestError,
+    StreamState,
+    StreamStatus,
+    StreamStatusValue,
+)
 from .subject import ALL_SESSIONS, MEMBERS, Format, Member, Subject, SubjectIdentifier
 from .token import EventToken, SetBuilder, SubjectCompatibilityMode, new_jti, new_set
 
 __all__ = [
     "ALL_SESSIONS",
+    "LEGACY_POLL_URI",
+    "LEGACY_PUSH_URI",
     "MEMBERS",
     "POLL_URI",
     "PUSH_URI",
@@ -38,9 +48,15 @@ __all__ = [
     "GenericEvent",
     "InitiatingEntity",
     "Member",
+    "Profile",
     "SetBuilder",
+    "SpecVersion",
     "StreamConfiguration",
+    "StreamDelivery",
     "StreamEvent",
+    "StreamRequest",
+    "StreamRequestError",
+    "StreamState",
     "StreamStatus",
     "StreamStatusValue",
     "Subject",

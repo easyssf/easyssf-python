@@ -8,7 +8,7 @@ import pytest
 from joserfc import jws
 from joserfc.jwk import RSAKey
 
-from easyssf.core import POLL_URI, PUSH_URI, EventTypes, StreamConfiguration, new_set
+from easyssf.core import POLL_URI, PUSH_URI, EventTypes, StreamRequest, new_set
 from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.testing import (
     ACCESS_TOKEN,
@@ -190,7 +190,7 @@ async def test_unknown_endpoints_are_not_found(transmitter: TestTransmitter):
 
 async def test_creates_gets_lists_updates_and_deletes_the_stream(transmitter: TestTransmitter):
     streams = transmitter.issuer + "/ssf/streams"
-    request = StreamConfiguration.push(
+    request = StreamRequest.push(
         "https://app.example/ssf/push", "Bearer secret", ["CaepSessionRevoked"], "the app"
     ).claims
     created = await transmitter.client.post(streams, json=request, headers=AUTH)
@@ -235,10 +235,8 @@ async def test_creates_gets_lists_updates_and_deletes_the_stream(transmitter: Te
 
 async def test_allows_one_stream_per_receiver_like_keycloak(transmitter: TestTransmitter):
     streams = transmitter.issuer + "/ssf/streams"
-    assert (
-        await transmitter.client.post(streams, json=StreamConfiguration.poll().claims, headers=AUTH)
-    ).status_code == 201
-    second = await transmitter.client.post(streams, json=StreamConfiguration.poll().claims, headers=AUTH)
+    assert (await transmitter.client.post(streams, json=StreamRequest.poll().claims, headers=AUTH)).status_code == 201
+    second = await transmitter.client.post(streams, json=StreamRequest.poll().claims, headers=AUTH)
     assert second.status_code == 409
     assert second.json() == {"error": "stream_error", "error_description": "Only one stream per receiver is allowed"}
     assert len(transmitter.streams) == 1
@@ -257,7 +255,7 @@ async def test_poll_stream_gets_the_poll_endpoint_and_the_configured_issuer(tran
 
 
 async def test_status_verify_and_subject_endpoints(transmitter: TestTransmitter):
-    stream_id = transmitter.add_stream(StreamConfiguration.poll().claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll().claims)["stream_id"]
     status = await transmitter.client.post(
         transmitter.issuer + "/ssf/status", json={"stream_id": stream_id}, headers=AUTH
     )
@@ -484,7 +482,7 @@ def test_sync_client_serves_the_same_endpoints_including_a_held_poll(transmitter
 
 
 async def test_asgi_application_serves_the_handler(transmitter: TestTransmitter):
-    stream_id = transmitter.add_stream(StreamConfiguration.poll().claims)["stream_id"]
+    stream_id = transmitter.add_stream(StreamRequest.poll().claims)["stream_id"]
     body = json.dumps({"stream_id": stream_id}).encode()
     scope = {
         "type": "http",
@@ -536,7 +534,7 @@ async def test_asgi_application_serves_the_handler(transmitter: TestTransmitter)
 
 
 async def test_reset_forgets_streams_sets_and_reports_but_not_documents(transmitter: TestTransmitter):
-    transmitter.add_stream(StreamConfiguration.poll().claims)
+    transmitter.add_stream(StreamRequest.poll().claims)
     transmitter.queue_set(transmitter.set("CaepSessionRevoked", None))
     transmitter.set_long_poll_hold(timedelta(seconds=10))
     transmitter.set_available(False)

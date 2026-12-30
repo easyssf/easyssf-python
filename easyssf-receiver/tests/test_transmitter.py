@@ -20,7 +20,7 @@ import pytest
 from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, Encoding, NoEncryption, PrivateFormat
 from joserfc.jwk import ECKey, OKPKey, RSAKey
 
-from easyssf.core import PUSH_URI, SPEC_VERSION_1_0, Claims, StreamConfiguration, audiences
+from easyssf.core import PUSH_URI, SPEC_VERSION_1_0, Claims, StreamRequest, audiences
 from easyssf.core.subjects import iss_sub
 from easyssf.receiver.authorizer import default_retry_options
 from easyssf.receiver.clientauth import FileClientAssertionProvider, load_private_key, parse_private_key_pem
@@ -421,14 +421,13 @@ async def test_transmitter_reports_its_health_from_what_it_knows():
 
 
 async def test_transmitter_starts_and_stops_its_registrar():
-    from easyssf.core import StreamConfiguration
     from easyssf.receiver.stream import ReceiverStream, StreamRegistrar
 
     test = TestTransmitter()
     resolver = MetadataResolver(test.issuer, None, test.client)
     stream = ReceiverStream()
     client = StreamClient(resolver, test.client, FixedToken(ACCESS_TOKEN))
-    registrar = StreamRegistrar.for_managed_stream(client, stream, StreamConfiguration.poll(["CaepSessionRevoked"]))
+    registrar = StreamRegistrar.for_managed_stream(client, stream, StreamRequest.poll(["CaepSessionRevoked"]))
     transmitter = Transmitter(name="default", issuer=test.issuer, metadata=resolver, stream=stream, registrar=registrar)
     await transmitter.start()
     from easyssf.testing import eventually
@@ -545,7 +544,7 @@ async def test_poller_fetches_as_soon_as_the_stream_is_registered():
     tokens = FixedToken(ACCESS_TOKEN)
     client = StreamClient(resolver, test.client, tokens)
     stream = ReceiverStream()
-    registrar = StreamRegistrar.for_managed_stream(client, stream, StreamConfiguration.poll(["CaepSessionRevoked"]))
+    registrar = StreamRegistrar.for_managed_stream(client, stream, StreamRequest.poll(["CaepSessionRevoked"]))
     options = replace(default_poller_options(), interval=timedelta(minutes=1), endpoint_retry=timedelta(minutes=1))
     keys = HttpJwkSetSource(test.client, test.jwks_url)
     verifier = JwtVerifier(test.issuer, keys, replace(default_verifier_options(), expected_audiences=[AUDIENCE]))

@@ -4,6 +4,7 @@ from easyssf.core import (
     DeliveryMethod,
     EventTypes,
     StreamConfiguration,
+    StreamRequest,
     StreamStatus,
     StreamStatusValue,
     TransmitterMetadata,
@@ -21,22 +22,21 @@ def test_delivery_methods_have_uris_and_names():
 
 
 def test_push_stream_carries_endpoint_header_and_resolved_events():
-    stream = StreamConfiguration.push(
-        "https://app.example/ssf/push", "Bearer s3cret", ["CaepSessionRevoked"], "the app"
-    )
-    assert stream.delivery_method_uri == PUSH_URI
-    assert stream.delivery_endpoint_url == "https://app.example/ssf/push"
+    stream = StreamRequest.push("https://app.example/ssf/push", "Bearer s3cret", ["CaepSessionRevoked"], "the app")
+    assert stream.delivery is not None and stream.delivery.is_push
+    assert stream.delivery.method == PUSH_URI
+    assert stream.delivery.endpoint_url == "https://app.example/ssf/push"
     assert stream.claims["delivery"]["authorization_header"] == "Bearer s3cret"
-    assert stream.events_requested == [EventTypes.CAEP_SESSION_REVOKED]
+    assert stream.events_requested == (EventTypes.CAEP_SESSION_REVOKED,)
     assert stream.description == "the app"
-    assert stream.stream_id == ""
-    assert stream.audience == []
+    assert "s3cret" not in repr(stream)
 
 
 def test_poll_stream_has_no_endpoint_and_no_header():
-    stream = StreamConfiguration.poll([EventTypes.RISC_ACCOUNT_DISABLED])
-    assert stream.delivery_method_uri == POLL_URI
-    assert stream.delivery_endpoint_url == ""
+    stream = StreamRequest.poll([EventTypes.RISC_ACCOUNT_DISABLED])
+    assert stream.delivery is not None and stream.delivery.is_poll
+    assert stream.delivery.method == POLL_URI
+    assert stream.delivery.endpoint_url == ""
     assert "authorization_header" not in stream.claims["delivery"]
     assert "description" not in stream.claims
 
