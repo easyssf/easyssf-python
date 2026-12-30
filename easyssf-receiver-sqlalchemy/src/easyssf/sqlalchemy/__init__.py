@@ -5,7 +5,7 @@ any of the five can share one database. A port of ``easyssf-receiver-jdbc`` of t
 and of ``receiver/sqlstore`` of the Go port.
 
 The stores are plain SQL, see :mod:`easyssf.core.sql`, on a sync or an async engine. SQLite,
-PostgreSQL, MySQL and MariaDB are tested.
+PostgreSQL, MySQL, MariaDB, Oracle Database and Microsoft SQL Server are tested.
 """
 
 from easyssf.core.sql import Database, DuplicateKeyError, Operations, SqlError
@@ -22,9 +22,12 @@ from .schema import (
     MIGRATION_SCRIPTS,
     MYSQL_SCHEMA_LOCATION,
     MYSQL_SCHEMA_SQL,
+    ORACLE_SCHEMA_SQL,
     SCHEMA_LOCATION,
     SCHEMA_SQL,
+    SQLSERVER_SCHEMA_SQL,
     IdentifierError,
+    Identifiers,
     MigrationScript,
     SchemaUpgrade,
     compares_identifiers_exactly,
@@ -32,6 +35,8 @@ from .schema import (
     create_processed_set_table,
     create_revocation_table,
     exact_identifier_statements,
+    for_database,
+    identifiers,
     migrate,
     migrations,
     mismatch,
@@ -63,8 +68,10 @@ __all__ = [
     "MIGRATION_SCRIPTS",
     "MYSQL_SCHEMA_LOCATION",
     "MYSQL_SCHEMA_SQL",
+    "ORACLE_SCHEMA_SQL",
     "SCHEMA_LOCATION",
     "SCHEMA_SQL",
+    "SQLSERVER_SCHEMA_SQL",
     "STATE_IN_PROGRESS",
     "STATE_PROCESSED",
     "Cleanup",
@@ -72,6 +79,7 @@ __all__ = [
     "DuplicateKeyError",
     "ExpiringStore",
     "IdentifierError",
+    "Identifiers",
     "MigrationScript",
     "Operations",
     "SchemaUpgrade",
@@ -86,6 +94,8 @@ __all__ = [
     "create_processed_set_table",
     "create_revocation_table",
     "exact_identifier_statements",
+    "for_database",
+    "identifiers",
     "migrate",
     "migrations",
     "mismatch",

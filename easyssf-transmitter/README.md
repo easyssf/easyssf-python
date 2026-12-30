@@ -223,8 +223,13 @@ What it does not do: the nodes do not agree on one of them for a stream, so SETs
 may be pushed by two nodes at once and arrive out of order; the Java library orders them with
 its claims. `EASYSSF_LOCK` is created and not used. The rows are written the way the Java library
 writes them, but a Java and a Python transmitter on the same rows were not tried. SQLite,
-PostgreSQL, MySQL and MariaDB are tested; the tables for Oracle Database and Microsoft SQL Server
-are not ported yet.
+PostgreSQL, MySQL and MariaDB are tested by the database tests, Oracle Database (23ai or newer)
+and Microsoft SQL Server on a database somebody started, see the
+[README of the receiver stores](../easyssf-receiver-sqlalchemy/README.md#tests); their tables are
+`schema-oracle.sql` and `schema-sqlserver.sql` (`schema_sql(product_name)`). On SQL Server the
+queries that look through the outbox pass over locked rows (`READCOMMITTEDLOCK`, `READPAST`), so
+that a SET an application queued in a transaction it has not committed does not stop the drainer
+and the polls of all streams.
 
 ## Publishing an event more than once
 
@@ -255,8 +260,8 @@ occurrence one transaction id (RFC 8417, section 2.2).
   the event or one of the members of a complex subject. With `default_subjects` `NONE` a stream
   gets the events of the subjects its receiver added; with `ALL` all but the ones it removed.
 - The `verified` member of an add-subject request is ignored.
-- Not ported from the Java proof of concept: the tables for Oracle Database and Microsoft SQL
-  Server, the lock of the work only one node does, the legacy profile (SSE), access tokens bound to a
+- Not ported from the Java proof of concept: the lock of the work only one node does, the legacy
+  profile (SSE), access tokens bound to a
   certificate or a key (RFC 8705, DPoP), token introspection, subject and event mappers, metrics,
   tracing, signing key rotation, and the administration of the outbox beyond reading it.
 

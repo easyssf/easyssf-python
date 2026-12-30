@@ -12,8 +12,11 @@ from easyssf.sqlalchemy import (
     MARIADB_SCHEMA_SQL,
     MIGRATION_SCRIPTS,
     MYSQL_SCHEMA_SQL,
+    ORACLE_SCHEMA_SQL,
     SCHEMA_SQL,
+    SQLSERVER_SCHEMA_SQL,
     IdentifierError,
+    Identifiers,
     SqlJtiDedupStore,
     Stores,
     compares_identifiers_exactly,
@@ -21,6 +24,7 @@ from easyssf.sqlalchemy import (
     create_processed_set_table,
     create_revocation_table,
     exact_identifier_statements,
+    for_database,
     migrate,
     migrations,
     mismatch,
@@ -140,6 +144,22 @@ def test_schema_file_matches_the_statements_that_create_the_tables():
     assert statements(baseline.sql) == created
 
 
+def test_schema_files_for_oracle_and_sql_server_are_the_statements_with_the_types_of_the_database():
+    created = [
+        " ".join(statement.split())
+        for create in (create_processed_set_table, create_revocation_table, create_poll_ack_table)
+        for statement in create("EASYSSF_")
+    ]
+    for product, script in (("Oracle", ORACLE_SCHEMA_SQL), ("Microsoft SQL Server", SQLSERVER_SCHEMA_SQL)):
+        assert statements(script) == for_database(created, product), product
+        baseline = next(s for s in MIGRATION_SCRIPTS if s.name == f"V1__baseline.{script_variant(product)}.sql")
+        assert statements(baseline.sql) == for_database(created, product), product
+    assert for_database(created, "PostgreSQL") == created
+    # an identifier is written with what makes its trailing spaces count on SQL Server only
+    assert Identifiers(True).stored("a ") == "a |" and Identifiers(True).read("a |") == "a "
+    assert Identifiers().stored("a ") == "a " and Identifiers().read("a|") == "a|"
+
+
 def test_schema_files_for_mysql_and_mariadb_match_the_statements_that_make_them_compare_identifiers_exactly():
     for product, script in (("MySQL", MYSQL_SCHEMA_SQL), ("MariaDB", MARIADB_SCHEMA_SQL)):
         exact = [statement for table in TABLES for statement in exact_identifier_statements(table, product)]
@@ -165,7 +185,7 @@ def test_migrations_are_read_from_the_numbered_scripts():
 def test_scripts_are_the_ones_of_the_java_library_byte_for_byte():
     package = Path(__file__).parents[1] / "src/easyssf/sqlalchemy"
     scripts = sorted(path.relative_to(package) for path in package.rglob("*.sql"))
-    assert len(scripts) == 10
+    assert len(scripts) == 14
     for script in scripts:
         assert (package / script).read_bytes() == (JAVA_RESOURCES / script).read_bytes(), script
 
@@ -234,6 +254,8 @@ async def test_receiver_applies_its_own_migrations_and_leaves_the_ones_of_a_tran
 
 
 async def test_tables_of_an_earlier_release_are_brought_to_the_baseline_first(database: TestDatabase):
+    if database.name in ("oracle", "sqlserver"):
+        pytest.skip("no earlier release had tables for the database")
     operations = database.operations
     # the table of the first release: no state, PROCESSED_AT
     await operations.execute(

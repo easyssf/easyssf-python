@@ -11,7 +11,13 @@ from easyssf.receiver import Clock, JtiClaim, JtiClaimState
 from easyssf.receiver.dedup import DEFAULT_DEDUP_LEASE
 from easyssf.receiver.errors import system_clock
 
-from .schema import create_processed_set_table, prepare_table, processed_set_upgrades, require_storable_issuer
+from .schema import (
+    create_processed_set_table,
+    identifiers,
+    prepare_table,
+    processed_set_upgrades,
+    require_storable_issuer,
+)
 from .statements import STATE_IN_PROGRESS, STATE_PROCESSED, StoreStatements, processed_set_table
 
 __all__ = ["DEFAULT_RETENTION", "SqlJtiDedupStore"]
@@ -106,15 +112,22 @@ class SqlJtiDedupStore:
         :func:`easyssf.sqlalchemy.require_storable_issuer`."""
         await require_storable_issuer(self._operations, issuer, self._table)
 
+    async def _keys(self, token: EventToken) -> tuple[str, str]:
+        """The issuer and the ``jti`` of a SET as the table keeps them."""
+        written = await identifiers(self._operations)
+        return written.stored(token.issuer), written.stored(token.jti)
+
     async def _state(self, token: EventToken) -> tuple[str, int] | None:
         """The state of the row of the SET and since when; ``None`` if there is none."""
-        rows = await self._operations.query(self._statements.processed_set_select, 1, token.issuer, token.jti)
+        keys = await self._keys(token)
+        rows = await self._operations.query(self._statements.processed_set_select, 1, *keys)
         if not rows:
             return None
         return str(rows[0][0]), int(rows[0][1])
 
     async def claim(self, token: EventToken) -> JtiClaim:
         """Claims the SET, see :class:`~easyssf.receiver.JtiDedupStore`."""
+        keys = await self._keys(token)
         # where every SET begins: said here, and not by the database
         await self.require_storable_issuer(token.issuer)
         now = self.clock()
@@ -122,9 +135,7 @@ class SqlJtiDedupStore:
             await self.purge_expired()
         claim_token = millis(now)
         try:
-            await self._operations.update(
-                self._statements.processed_set_insert, token.issuer, token.jti, STATE_IN_PROGRESS, claim_token
-            )
+            await self._operations.update(self._statements.processed_set_insert, *keys, STATE_IN_PROGRESS, claim_token)
             return JtiClaim(JtiClaimState.GRANTED, claim_token)
         except DuplicateKeyError:
             pass
@@ -139,19 +150,16 @@ class SqlJtiDedupStore:
             # abandoned: take it over, unless another instance did just now. The new
             # STATE_CHANGED_AT is the token of the new claim; the old holder's token no longer
             # matches, so it can neither complete nor forget this claim.
-            taken = await self._operations.update(
-                self._statements.processed_set_move_claim, claim_token, token.issuer, token.jti, since
-            )
+            taken = await self._operations.update(self._statements.processed_set_move_claim, claim_token, *keys, since)
             if taken == 1:
                 return JtiClaim(JtiClaimState.GRANTED, claim_token)
         return JtiClaim(JtiClaimState.IN_PROGRESS)
 
     async def processed(self, token: EventToken, claim: JtiClaim) -> bool:
         """Records the success of the handlers; ``False`` if the claim was taken over."""
+        keys = await self._keys(token)
         now = millis(self.clock())
-        updated = await self._operations.update(
-            self._statements.processed_set_mark_processed, now, token.issuer, token.jti, claim.token
-        )
+        updated = await self._operations.update(self._statements.processed_set_mark_processed, now, *keys, claim.token)
         if updated > 0:
             return True
         if await self._state(token) is not None:
@@ -159,9 +167,7 @@ class SqlJtiDedupStore:
             return False
         # the claim was purged in between: record the success anyway
         try:
-            await self._operations.update(
-                self._statements.processed_set_insert, token.issuer, token.jti, STATE_PROCESSED, now
-            )
+            await self._operations.update(self._statements.processed_set_insert, *keys, STATE_PROCESSED, now)
         except DuplicateKeyError:
             # another instance claimed the SET since, which then owns it
             return False
@@ -169,15 +175,17 @@ class SqlJtiDedupStore:
 
     async def forget(self, token: EventToken, claim: JtiClaim) -> None:
         """Forgets the SET if the claim still holds it."""
-        await self._operations.update(self._statements.processed_set_delete, token.issuer, token.jti, claim.token)
+        keys = await self._keys(token)
+        await self._operations.update(self._statements.processed_set_delete, *keys, claim.token)
 
     async def renew(self, token: EventToken, claim: JtiClaim) -> JtiClaim | None:
         """Extends the claim; ``None`` if it was taken over."""
+        keys = await self._keys(token)
         # the new STATE_CHANGED_AT is the token of the renewed claim: later than the old one even
         # within the same millisecond, so that the row is seen as changed
         renewed_token = max(millis(self.clock()), claim.token + 1)
         renewed = await self._operations.update(
-            self._statements.processed_set_move_claim, renewed_token, token.issuer, token.jti, claim.token
+            self._statements.processed_set_move_claim, renewed_token, *keys, claim.token
         )
         return JtiClaim(JtiClaimState.GRANTED, renewed_token) if renewed == 1 else None
 

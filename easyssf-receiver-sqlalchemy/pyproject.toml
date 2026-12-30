@@ -48,6 +48,8 @@ dev = [
     "aiosqlite>=0.20",
     "psycopg[binary]>=3.2",
     "pymysql>=1.1",
+    "oracledb>=2.4",
+    "pymssql>=2.3",
     "cryptography>=43",
     "testcontainers>=4.9",
 ]

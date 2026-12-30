@@ -19,6 +19,7 @@ from easyssf.core.sql import (
     COMPONENT_TRANSMITTER,
     DEFAULT_TABLE_PREFIX,
     SCHEMA_VERSION_TABLE_NAME,
+    Database,
     Migration,
     Migrator,
     Operations,
@@ -30,20 +31,41 @@ from easyssf.core.sql import (
 
 __all__ = [
     "MIGRATION_SCRIPTS",
+    "ORACLE_SCHEMA_SQL",
     "SCHEMA_SQL",
+    "SQLSERVER_SCHEMA_SQL",
     "MigrationScript",
     "Tables",
     "migrate",
     "migrations",
     "mismatch",
     "require_tables",
+    "schema_sql",
 ]
 
 _FILES: Final = resources.files("easyssf.transmitter.sql")
 
 SCHEMA_SQL: Final = (_FILES / "schema.sql").read_text(encoding="utf-8")
 """The statements that create the tables of this release, with the default table prefix, as a
-script: ``schema.sql`` of this package, for PostgreSQL, MySQL, MariaDB and SQLite alike."""
+script: ``schema.sql`` of this package, for PostgreSQL, MySQL, MariaDB and SQLite alike; see
+:func:`schema_sql` for the one of a database."""
+
+
+ORACLE_SCHEMA_SQL: Final = (_FILES / "schema-oracle.sql").read_text(encoding="utf-8")
+"""The schema for Oracle Database, 23ai or newer: ``VARCHAR2`` with lengths in characters,
+``NUMBER`` for the times and counts, ``CLOB`` for the SETs and the JSON."""
+SQLSERVER_SCHEMA_SQL: Final = (_FILES / "schema-sqlserver.sql").read_text(encoding="utf-8")
+"""The schema for Microsoft SQL Server."""
+
+
+def schema_sql(product_name: str) -> str:
+    """The script that creates the tables on a database, by its product name
+    (``Operations.database_product_name``): the one of its own for Oracle Database and Microsoft
+    SQL Server, :data:`SCHEMA_SQL` for any other."""
+    database = Database.of(product_name)
+    if database is Database.ORACLE:
+        return ORACLE_SCHEMA_SQL
+    return SQLSERVER_SCHEMA_SQL if database is Database.SQLSERVER else SCHEMA_SQL
 
 
 @dataclass(frozen=True)

@@ -88,7 +88,16 @@ _BY_DIALECT: Final = {
 _BAD_GRAMMAR_CLASSES: Final = ("07", "21", "2A", "37", "42", "65", "S0")
 """The SQLSTATE classes of a statement the database did not understand, among them a missing
 table: standard class 42, and the classes some databases use instead."""
-_MISSING: Final = ("no such table", "does not exist", "doesn't exist", "no such column", "unknown column")
+_MISSING: Final = (
+    "no such table",
+    "does not exist",
+    "doesn't exist",
+    "no such column",
+    "unknown column",
+    "invalid identifier",  # Oracle Database, a column
+    "invalid object name",  # Microsoft SQL Server, a table
+    "invalid column name",
+)
 _MYSQL_MISSING: Final = (1051, 1054, 1109, 1146)
 _SQLSTATE: Final = re.compile(r"[0-9A-Z]{5}")
 _NAME: Final = re.compile(r"[A-Za-z0-9_.]+")

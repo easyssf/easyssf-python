@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import resources
-from typing import Final
+from typing import ClassVar, Final
 
 from easyssf.core.sql import (
     COMPONENT_RECEIVER,
@@ -55,9 +56,12 @@ __all__ = [
     "MIGRATION_SCRIPTS",
     "MYSQL_SCHEMA_LOCATION",
     "MYSQL_SCHEMA_SQL",
+    "ORACLE_SCHEMA_SQL",
     "SCHEMA_LOCATION",
     "SCHEMA_SQL",
+    "SQLSERVER_SCHEMA_SQL",
     "IdentifierError",
+    "Identifiers",
     "MigrationScript",
     "SchemaUpgrade",
     "compares_identifiers_exactly",
@@ -65,6 +69,8 @@ __all__ = [
     "create_processed_set_table",
     "create_revocation_table",
     "exact_identifier_statements",
+    "for_database",
+    "identifiers",
     "migrate",
     "migrations",
     "mismatch",
@@ -92,6 +98,14 @@ MYSQL_SCHEMA_SQL: Final = _read("schema-mysql.sql")
 MARIADB_SCHEMA_SQL: Final = _read("schema-mariadb.sql")
 """The statements that make MariaDB compare the identifiers exactly, to run after those of
 :data:`SCHEMA_SQL` and on the tables of an installation that exists."""
+
+
+ORACLE_SCHEMA_SQL: Final = _read("schema-oracle.sql")
+"""The schema for Oracle Database, in place of :data:`SCHEMA_SQL`: ``VARCHAR2`` with its length
+in characters and ``NUMBER(19)`` for the times."""
+SQLSERVER_SCHEMA_SQL: Final = _read("schema-sqlserver.sql")
+"""The schema for Microsoft SQL Server, in place of :data:`SCHEMA_SQL`: ``NVARCHAR``, a binary
+collation for the identifiers, which hold a character more, see :class:`Identifiers`."""
 
 
 @dataclass(frozen=True)
@@ -130,7 +144,7 @@ MAX_IDENTIFIER_LENGTH: Final = 255
 """The most characters the columns ISSUER, JTI and ID keep, in UTF-16 code units as the Java
 library counts them."""
 
-_COUNTS_CHARACTERS: Final = (Database.POSTGRESQL, Database.MYSQL, Database.MARIADB)
+_COUNTS_CHARACTERS: Final = (Database.POSTGRESQL, Database.MYSQL, Database.MARIADB, Database.ORACLE)
 """The databases that count the length of a ``VARCHAR`` in characters, and not in the units of
 UTF-16 Java has them in."""
 
@@ -144,6 +158,68 @@ class SchemaUpgrade:
     """The name of the column."""
     statement: str
     """The ``ALTER TABLE`` that adds it, with a default for the rows that exist."""
+
+
+@dataclass(frozen=True)
+class Identifiers:
+    """How the stores write the identifiers they keep (issuer, ``jti``, the id of a session or a
+    subject) into a column: as they are, on every database but Microsoft SQL Server
+    (``JdbcSsfIdentifiers`` in Java).
+
+    SQL Server compares text without its trailing spaces in every collation, a binary one as
+    well, so ``"a"`` and ``"a "`` would be one key: the second of two SETs whose ``jti`` differ
+    in that way would be taken for the first. There an identifier is written with ``|`` behind
+    it. Two identifiers that differ in trailing spaces then differ in front of the last
+    character, which is compared. What is read back has it taken off again. Whoever reads or
+    writes the tables by other means has to do the same."""
+
+    ended: bool = False
+    """Whether an identifier is written with :attr:`END` behind it."""
+
+    END: ClassVar[str] = "|"
+    """What ends an identifier in a column of Microsoft SQL Server."""
+
+    def stored(self, identifier: str) -> str:
+        """What a column keeps for an identifier and what it is looked up by."""
+        return identifier + self.END if self.ended else identifier
+
+    def read(self, stored: str) -> str:
+        """The identifier a column keeps something for."""
+        return stored.removesuffix(self.END) if self.ended else stored
+
+
+async def identifiers(operations: Operations) -> Identifiers:
+    """How identifiers are written on the database of the operations."""
+    return Identifiers(Database.of(await operations.database_product_name()) is Database.SQLSERVER)
+
+
+def for_database(statements: Sequence[str], product_name: str) -> list[str]:
+    """The statements that create a table, with the types of a database that has others than the
+    ones the statements are written with.
+
+    - Oracle Database: ``VARCHAR2`` with its length in characters, as a ``VARCHAR2`` counts bytes
+      otherwise, and ``NUMBER(19)`` for a ``BIGINT``. It compares a ``VARCHAR2`` exactly.
+    - Microsoft SQL Server: ``NVARCHAR``, which keeps all of Unicode. The identifiers have a
+      binary collation, as the default one takes ``A`` for ``a``, and a character more, for what
+      :class:`Identifiers` puts behind each so that trailing spaces count. The primary key is
+      not clustered: a clustered one may be 900 bytes long, which two identifiers exceed.
+    """
+    database = Database.of(product_name)
+    if database is Database.ORACLE:
+        return [
+            re.sub(r"VARCHAR\((\d+)\)", r"VARCHAR2(\1 CHAR)", statement).replace("BIGINT", "NUMBER(19)")
+            for statement in statements
+        ]
+    if database is Database.SQLSERVER:
+        changed = []
+        for statement in statements:
+            exact = re.sub(
+                r"\b(ISSUER|JTI|ID) VARCHAR\(255\)", r"\1 NVARCHAR(256) COLLATE Latin1_General_100_BIN2", statement
+            )
+            unicode = re.sub(r"(?<!N)VARCHAR\((\d+)\)", r"NVARCHAR(\1)", exact)
+            changed.append(unicode.replace("PRIMARY KEY (", "PRIMARY KEY NONCLUSTERED ("))
+        return changed
+    return list(statements)
 
 
 def _store_tables(prefix: str) -> list[str]:
@@ -246,9 +322,10 @@ async def _prepare_table(
                 f"The table {table} of the easyssf receiver does not exist. Create it with the statements in "
                 f"{SCHEMA_LOCATION}{or_else}."
             )
-        for statement in create_statements:
+        product = await operations.database_product_name()
+        for statement in for_database(create_statements, product):
             await operations.execute(statement)
-        for statement in exact_identifier_statements(table, await operations.database_product_name()):
+        for statement in exact_identifier_statements(table, product):
             await operations.execute(statement)
         return
     missing = await missing_upgrades(operations, table, upgrades)
@@ -372,9 +449,11 @@ async def compares_identifiers_exactly(operations: Operations, table: str) -> bo
         raise SqlError(f"Not a table of the easyssf receiver: {table}")
     # with an accent, written as one character, and a character outside of the Basic Multilingual
     # Plane, which utf8mb3 of MySQL and MariaDB does not keep
+    # as the stores write them: on Microsoft SQL Server with what makes trailing spaces count
+    written = await identifiers(operations)
     tail = "-\U0001f511-" + secrets.token_hex(16)
-    probe = "easyssf-prob\u00e9" + tail
-    others = _probe_variants(tail)
+    probe = written.stored("easyssf-prob\u00e9" + tail)
+    others = [written.stored(other) for other in _probe_variants(tail)]
     count = f"SELECT COUNT(*) FROM {table} WHERE "
     try:
         await _insert_probe(operations, table, probe)

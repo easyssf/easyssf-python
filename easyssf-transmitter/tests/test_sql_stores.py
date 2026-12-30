@@ -91,7 +91,7 @@ def test_prefix_that_is_no_name_is_refused():
 def test_scripts_are_the_ones_of_the_java_library_byte_for_byte():
     package = Path(__file__).parents[1] / "src/easyssf/transmitter/sql"
     scripts = sorted(path.relative_to(package) for path in package.rglob("*.sql"))
-    assert len(scripts) == 5 and len(MIGRATION_SCRIPTS) == 4 and SCHEMA_SQL
+    assert len(scripts) == 10 and len(MIGRATION_SCRIPTS) == 7 and SCHEMA_SQL
     for script in scripts:
         assert (package / script).read_bytes() == (JAVA_RESOURCES / script).read_bytes(), script
 

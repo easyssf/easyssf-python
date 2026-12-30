@@ -12,7 +12,7 @@ from easyssf.receiver import Clock
 from easyssf.receiver.errors import system_clock
 
 from .dedup import millis, millis_of
-from .schema import MAX_IDENTIFIER_LENGTH, create_revocation_table, prepare_table
+from .schema import MAX_IDENTIFIER_LENGTH, create_revocation_table, identifiers, prepare_table
 from .statements import StoreStatements, revocation_table
 
 __all__ = ["SqlTokenRevocationStore"]
@@ -103,6 +103,8 @@ class SqlTokenRevocationStore:
         if not issuer.strip() or not identifier.strip():
             raise ValueError("issuer and id must not be empty")
         (issuer, issuer_hashed), (identifier, id_hashed) = _keep(issuer), _keep(identifier)
+        written = await identifiers(self._operations)
+        issuer, identifier = written.stored(issuer), written.stored(identifier)
         kind = _kind_of(kind, issuer_hashed, id_hashed)
         now = self.clock()
         await self.purge_expired()
@@ -139,6 +141,8 @@ class SqlTokenRevocationStore:
     async def is_session_revoked(self, issuer: str, session_id: str) -> bool:
         """Whether the session of the issuer is revoked."""
         (issuer, issuer_hashed), (identifier, id_hashed) = _keep(issuer), _keep(session_id)
+        written = await identifiers(self._operations)
+        issuer, identifier = written.stored(issuer), written.stored(identifier)
         rows = await self._operations.query(
             self._statements.revocation_select_session,
             1,
@@ -152,6 +156,8 @@ class SqlTokenRevocationStore:
     async def subject_revoked_at(self, issuer: str, subject: str) -> datetime | None:
         """Up to when the tokens of the subject are revoked, ``None`` if they are not."""
         (issuer, issuer_hashed), (identifier, id_hashed) = _keep(issuer), _keep(subject)
+        written = await identifiers(self._operations)
+        issuer, identifier = written.stored(issuer), written.stored(identifier)
         rows = await self._operations.query(
             self._statements.revocation_select_revoked_at,
             1,

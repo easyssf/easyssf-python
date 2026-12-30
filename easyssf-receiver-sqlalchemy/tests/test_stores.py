@@ -123,7 +123,7 @@ async def test_issuer_of_as_many_characters_as_the_column_keeps_is_not_refused_f
     operations = await prepared(database)
     store = SqlJtiDedupStore(operations)
     issuer = "i" * 254 + "\U0001f511"  # 255 characters, 256 as Java counts them
-    if database.name in ("postgresql", "postgresql-async", "mysql", "mariadb"):
+    if database.name in ("postgresql", "postgresql-async", "mysql", "mariadb", "oracle"):
         assert (await store.claim(token("one", issuer))).is_granted
         assert (await store.claim(token("one", issuer))).state is JtiClaimState.IN_PROGRESS
     else:

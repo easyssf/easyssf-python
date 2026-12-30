@@ -13,7 +13,7 @@ from easyssf.receiver import Clock, PendingAck
 from easyssf.receiver.errors import system_clock
 
 from .dedup import CLEANUP_INTERVAL, DEFAULT_RETENTION, millis, millis_of
-from .schema import create_poll_ack_table, prepare_table, require_storable_issuer
+from .schema import create_poll_ack_table, identifiers, prepare_table, require_storable_issuer
 from .statements import StoreStatements, poll_ack_table
 
 __all__ = ["DEFAULT_DELETE_BATCH_SIZE", "MAX_DESCRIPTION_LENGTH", "SqlPollAckStore"]
@@ -101,27 +101,37 @@ class SqlPollAckStore:
                 description = cut(storable(ack.description), MAX_DESCRIPTION_LENGTH)
         # a duplicate: the same jti again does nothing
         with contextlib.suppress(DuplicateKeyError):
+            written = await identifiers(self._operations)
             await self._operations.update(
-                self._statements.poll_ack_insert, issuer, ack.jti, code, description, millis(now)
+                self._statements.poll_ack_insert,
+                written.stored(issuer),
+                written.stored(ack.jti),
+                code,
+                description,
+                millis(now),
             )
 
     async def pending(self, issuer: str, limit: int) -> list[PendingAck]:
         """What is owed to the transmitter, oldest first, at most ``limit``; all if negative."""
         await self.require_storable_issuer(issuer)
-        rows = await self._operations.query(self._statements.poll_ack_select, limit, issuer)
-        return [PendingAck(str(row[0]), str(row[1] or ""), str(row[2] or "")) for row in rows]
+        written = await identifiers(self._operations)
+        rows = await self._operations.query(self._statements.poll_ack_select, limit, written.stored(issuer))
+        return [PendingAck(written.read(str(row[0])), str(row[1] or ""), str(row[2] or "")) for row in rows]
 
     async def remove(self, issuer: str, jtis: Sequence[str]) -> None:
         """Removes entries the transmitter has received."""
         await self.require_storable_issuer(issuer)
+        written = await identifiers(self._operations)
         for start in range(0, len(jtis), self._delete_batch_size):
-            chunk = jtis[start : start + self._delete_batch_size]
-            await self._operations.update(self._statements.poll_ack_delete(len(chunk)), issuer, *chunk)
+            chunk = [written.stored(jti) for jti in jtis[start : start + self._delete_batch_size]]
+            await self._operations.update(self._statements.poll_ack_delete(len(chunk)), written.stored(issuer), *chunk)
 
     async def size(self, issuer: str) -> int:
         """The number of entries waiting for the transmitter."""
         await self.require_storable_issuer(issuer)
-        return max(first_int(await self._operations.query(self._statements.poll_ack_count, 1, issuer)) or 0, 0)
+        written = await identifiers(self._operations)
+        rows = await self._operations.query(self._statements.poll_ack_count, 1, written.stored(issuer))
+        return max(first_int(rows) or 0, 0)
 
     async def purge_expired(self) -> int:
         """Removes the entries that are older than the retention; how many."""

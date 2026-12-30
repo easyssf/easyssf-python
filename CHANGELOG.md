@@ -66,8 +66,12 @@ All notable changes to this project are documented in this file. The format foll
   one, as the default collations of MySQL and MariaDB do, is refused with the statements to run;
   the second migration gives the tables a binary collation there. An issuer longer than the
   column is refused when the receiver starts, and the id of a session or subject a column cannot
-  keep is kept as its SHA-256, as Java does. Tested on SQLite, PostgreSQL, MySQL and MariaDB;
-  the tables for Oracle Database and Microsoft SQL Server are not ported yet.
+  keep is kept as its SHA-256, as Java does. Tested on SQLite, PostgreSQL, MySQL and MariaDB by
+  the database tests. Oracle Database and Microsoft SQL Server have tables of their own
+  (`schema-oracle.sql`, `schema-sqlserver.sql`, a variant of the baseline migration each) and are
+  tested on a database somebody started, as running them takes accepting a license. On SQL
+  Server an identifier is kept with `|` behind it, which the stores add and take off: it is what
+  makes two identifiers that differ in trailing spaces two.
 - `easyssf.core.sql`, behind the extra `easyssf-core[sql]`, is the database code a receiver and a
   transmitter share, the port of `org.easyssf.core.jdbc`: `Operations` runs plain SQL on an
   engine of SQLAlchemy, `Migrator` applies numbered migrations by component, `key` makes the key

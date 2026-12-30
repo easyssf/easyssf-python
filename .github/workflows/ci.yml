@@ -81,7 +81,7 @@ jobs:
       - run: uv pip install --python clean --find-links dist --no-build "easyssf-receiver-sqlalchemy==0.10.0.dev0"
       - run: uv pip list --python clean | grep easyssf
       # the scripts of the schema are in the wheel
-      - run: clean/bin/python -c "from easyssf.sqlalchemy import MIGRATION_SCRIPTS, SCHEMA_SQL; assert SCHEMA_SQL and len(MIGRATION_SCRIPTS) == 7"
+      - run: clean/bin/python -c "from easyssf.sqlalchemy import MIGRATION_SCRIPTS, SCHEMA_SQL; assert SCHEMA_SQL and len(MIGRATION_SCRIPTS) == 9"
       - run: |
           clean/bin/python - <<'EOF'
           from fastapi import FastAPI

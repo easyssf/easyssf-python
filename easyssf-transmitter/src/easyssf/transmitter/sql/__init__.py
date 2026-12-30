@@ -8,7 +8,7 @@ Example:
     >>> await migrate(operations)                      # or require_tables(operations)
     >>> transmitter = Transmitter(settings, signer, **stores(operations))
 
-SQLite, PostgreSQL, MySQL and MariaDB are tested.
+SQLite, PostgreSQL, MySQL, MariaDB, Oracle Database and Microsoft SQL Server are tested.
 """
 
 from typing import Any
@@ -18,13 +18,16 @@ from easyssf.core.sql import DEFAULT_TABLE_PREFIX, Operations
 from .outbox import KIND_POLL, KIND_PUSH, SqlOutboxStore
 from .schema import (
     MIGRATION_SCRIPTS,
+    ORACLE_SCHEMA_SQL,
     SCHEMA_SQL,
+    SQLSERVER_SCHEMA_SQL,
     MigrationScript,
     Tables,
     migrate,
     migrations,
     mismatch,
     require_tables,
+    schema_sql,
 )
 from .stores import SqlReceiverRegistrationStore, SqlStreamStore, SqlSubjectStore
 
@@ -32,7 +35,9 @@ __all__ = [
     "KIND_POLL",
     "KIND_PUSH",
     "MIGRATION_SCRIPTS",
+    "ORACLE_SCHEMA_SQL",
     "SCHEMA_SQL",
+    "SQLSERVER_SCHEMA_SQL",
     "MigrationScript",
     "SqlOutboxStore",
     "SqlReceiverRegistrationStore",
@@ -43,6 +48,7 @@ __all__ = [
     "migrations",
     "mismatch",
     "require_tables",
+    "schema_sql",
     "stores",
 ]
 

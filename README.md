@@ -580,7 +580,7 @@ async with stores.cleanup(), receiver:
     ...
 ```
 
-SQLite, PostgreSQL, MySQL and MariaDB are tested; see its
+SQLite, PostgreSQL, MySQL, MariaDB, Oracle Database and Microsoft SQL Server are tested; see its
 [README](easyssf-receiver-sqlalchemy/README.md) for the tables, their migrations and why
 identifiers have to be compared exactly. A store that cannot keep every issuer says so when the
 receiver starts (`StorableIssuerChecker`).
@@ -717,9 +717,8 @@ manual runs against a suite of your own.
   here.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small protocol, implement
   it over your meter.
-- The tables of the Java library for Oracle Database and Microsoft SQL Server, database stores
-  for the transmitter, the Litestar and Flask integrations, and the ports of the OIDC client and
-  SCIM provisioning examples: next.
+- The Litestar and Flask integrations, and the ports of the OIDC client and SCIM provisioning
+  examples: next.
 
 ## Build
 

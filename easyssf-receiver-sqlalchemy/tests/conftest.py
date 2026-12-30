@@ -22,6 +22,8 @@ from easyssf.core.sql import Operations, SqlError
 
 CONTAINERS = os.environ.get("EASYSSF_DATABASE_TESTS", "").strip().lower() == "true"
 
+EXTERNAL = {"oracle": "EASYSSF_TEST_ORACLE_URL", "sqlserver": "EASYSSF_TEST_SQLSERVER_URL"}
+
 TABLES = [
     f"{prefix}{table}"
     for prefix in ("EASYSSF_", "MY_", "X_")
@@ -64,6 +66,10 @@ def _names() -> list[str]:
     names = ["sqlite", "aiosqlite"]
     if CONTAINERS:
         names += ["postgresql", "postgresql-async", "mysql", "mariadb"]
+    # Oracle Database and Microsoft SQL Server are not started here: running them takes accepting
+    # a license, which is for whoever runs them to do. A test is told where one is with the URL
+    # of an engine, oracle+oracledb://... and mssql+pymssql://...
+    names += [name for name in EXTERNAL if os.environ.get(EXTERNAL[name], "").strip()]
     return names
 
 
@@ -76,6 +82,8 @@ async def database(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncItera
         engine = create_engine(f"sqlite:///{tmp_path / 'stores.db'}")
     elif name == "aiosqlite":
         engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stores.db'}")
+    elif name in EXTERNAL:
+        engine = create_engine(os.environ[EXTERNAL[name]])
     elif name == "postgresql-async":
         # psycopg 3 serves both kinds of engine
         engine = create_async_engine(_container_url("postgresql"))

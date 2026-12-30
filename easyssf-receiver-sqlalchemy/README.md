@@ -88,16 +88,40 @@ library does, so that such a revocation is neither lost nor applies to another o
 
 ## Databases
 
-SQLite, PostgreSQL, MySQL and MariaDB are tested. The stores use plain SQL (`VARCHAR`, `BIGINT`,
-timestamps as milliseconds since the epoch, no vendor syntax; a result limit is applied by
-reading no further), so another database SQLAlchemy has a dialect for may work; a database that is
-compatible with one of the four and whose dialect has a name of its own is taken for it with
-`Stores(engine, config, database=Database.POSTGRESQL)`. The tables of the Java library for Oracle
-Database and Microsoft SQL Server are not ported yet.
+SQLite, PostgreSQL, MySQL and MariaDB are tested with every run of the database tests, Oracle
+Database and Microsoft SQL Server by hand, as running those takes accepting a license. The stores
+use plain SQL (timestamps as milliseconds since the epoch, no vendor syntax; a result limit is
+applied by reading no further), so another database SQLAlchemy has a dialect for may work; a
+database that is compatible with one of the six and whose dialect has a name of its own is taken
+for it with `Stores(engine, config, database=Database.POSTGRESQL)`.
+
+**Oracle Database and Microsoft SQL Server** have tables of their own, with their types:
+`schema-oracle.sql` (`ORACLE_SCHEMA_SQL`) and `schema-sqlserver.sql` (`SQLSERVER_SCHEMA_SQL`), and
+the baseline migration has a variant for each. An application that is a receiver and a
+transmitter has the tables of both in one database there. On SQL Server the identifiers
+(`ISSUER`, `JTI`, `ID`) are kept with `|` behind them: it compares text without its trailing
+spaces in every collation, so `a` and `a ` would be one `jti`, and the character makes them two.
+The stores add it and take it off; whoever reads or writes the tables by other means sees it and
+has to do the same.
 
 ## Tests
 
 ```sh
 uv run pytest easyssf-receiver-sqlalchemy                                  # SQLite, sync and async engine
 EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy      # and PostgreSQL, MySQL, MariaDB in containers (needs Docker)
+```
+
+Oracle Database and Microsoft SQL Server are not started by the tests. Start them, which takes
+accepting their licenses, and tell the tests where they are with the URL of an engine:
+
+```sh
+docker run -d --name easyssf-test-oracle -p 15210:1521 -e ORACLE_PASSWORD=secret \
+  -e APP_USER=easyssf -e APP_USER_PASSWORD=easyssf gvenzl/oracle-free:23-slim-faststart
+docker run -d --name easyssf-test-mssql -p 14330:1433 -e ACCEPT_EULA=Y \
+  -e 'MSSQL_SA_PASSWORD=Easyssf-Test-123' mcr.microsoft.com/mssql/server:2022-latest
+uv pip install oracledb pymssql
+EASYSSF_TEST_ORACLE_URL='oracle+oracledb://easyssf:easyssf@localhost:15210/?service_name=FREEPDB1' \
+EASYSSF_TEST_SQLSERVER_URL='mssql+pymssql://sa:Easyssf-Test-123@localhost:14330/master' \
+  uv run pytest easyssf-receiver-sqlalchemy easyssf-transmitter -k 'oracle or sqlserver'
+docker rm -f easyssf-test-oracle easyssf-test-mssql
 ```

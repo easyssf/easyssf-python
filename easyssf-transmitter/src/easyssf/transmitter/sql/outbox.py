@@ -9,7 +9,17 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from easyssf.core.sql import DEFAULT_TABLE_PREFIX, DuplicateKeyError, Operations, Row, cut, first_int, in_clause, key
+from easyssf.core.sql import (
+    DEFAULT_TABLE_PREFIX,
+    Database,
+    DuplicateKeyError,
+    Operations,
+    Row,
+    cut,
+    first_int,
+    in_clause,
+    key,
+)
 from easyssf.core.unicode import REPLACEMENT_CHARACTER, storable
 
 from ..outbox import DeadLetterCause, EntryStatus, OutboxEntry
@@ -137,8 +147,16 @@ class SqlOutboxStore:
         self._clock = clock if clock is not None else lambda: datetime.now(tz=UTC)
 
     async def _query(self, where: str, *arguments: Any, limit: int = -1) -> list[OutboxEntry]:
+        # A SET an application queues in a transaction of its own is a row that is written and
+        # not committed until the transaction ends. With its default isolation SQL Server has a
+        # query wait for such a row, so one open transaction would stop the drainer and the
+        # polls of all streams: the queries that look through the outbox pass over locked rows
+        # there. READCOMMITTEDLOCK, as READPAST alone is refused where the database reads a
+        # snapshot (READ_COMMITTED_SNAPSHOT).
+        product = Database.of(await self._operations.database_product_name())
+        hint = " WITH (READCOMMITTEDLOCK, READPAST)" if product is Database.SQLSERVER else ""
         rows = await self._operations.query(
-            f"SELECT {_COLUMNS} FROM {self._table} WHERE {where} ORDER BY CREATED_AT, ID", limit, *arguments
+            f"SELECT {_COLUMNS} FROM {self._table}{hint} WHERE {where} ORDER BY CREATED_AT, ID", limit, *arguments
         )
         return [_entry(row) for row in rows]
 

@@ -75,7 +75,11 @@ EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy easyssf-tr
 - The tests of `easyssf-receiver-sqlalchemy` run on SQLite, on a sync and on an async engine,
   with every `uv run pytest`; with `EASYSSF_DATABASE_TESTS=true` they run on PostgreSQL (psycopg,
   sync and async), MySQL and MariaDB (PyMySQL) as well, in containers testcontainers starts. Run
-  those when a change touches `easyssf.core.sql` or the stores, and say so. The tests of
+  those when a change touches `easyssf.core.sql` or the stores, and say so. Oracle Database and
+  Microsoft SQL Server are tested on a database somebody started, which takes accepting a
+  license: `EASYSSF_TEST_ORACLE_URL` and `EASYSSF_TEST_SQLSERVER_URL` are the URLs of an engine
+  (`oracle+oracledb://...`, `mssql+pymssql://...`), see the README of
+  `easyssf-receiver-sqlalchemy`; without them those tests are not there. The tests of
   `easyssf-transmitter` run once with the state in memory and once on its database stores, on
   the same databases.
 - `scratch/` is ignored by git: put plans, notes and throwaway scripts there, not into the tree.
@@ -101,7 +105,7 @@ EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy easyssf-tr
 - `schema*.sql` and `migration/*.sql` of `easyssf-receiver-sqlalchemy` are copies of the Java
   files, byte for byte; `test_scripts_are_the_ones_of_the_java_library_byte_for_byte` compares
   them where the checkout of easyssf for Java is next to this one. Change them in the Java
-  repository first. The ones for Oracle Database and Microsoft SQL Server are not ported yet.
+  repository first. The same holds for the scripts of `easyssf.transmitter.sql`.
 
 ## Code conventions
 

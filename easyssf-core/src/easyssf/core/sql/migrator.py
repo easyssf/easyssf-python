@@ -281,12 +281,19 @@ class Migrator:
     async def _create_version_table(self) -> None:
         if await self._operations.table_exists(self._version_table):
             return
-        # the table of the Java library, which names two types otherwise on Oracle and SQL Server
+        # the table of the Java library, with the two types the databases do not share a name for
+        product = (await self._operations.database_product_name()).lower()
+        time_type = "NUMBER(19)" if "oracle" in product else "BIGINT"
+        text_type = "VARCHAR(255)"
+        if "oracle" in product:
+            text_type = "VARCHAR2(255 CHAR)"
+        elif "sql server" in product:
+            text_type = "NVARCHAR(255)"
         try:
             await self._operations.execute(
                 f"CREATE TABLE {self._version_table} (COMPONENT VARCHAR(32) NOT NULL, VERSION INTEGER NOT NULL, "
-                "DESCRIPTION VARCHAR(255) NOT NULL, STARTED_AT BIGINT NOT NULL, FINISHED_AT BIGINT, CONSTRAINT "
-                f"{self._version_table.replace('.', '_')}_PK PRIMARY KEY (COMPONENT, VERSION))"
+                f"DESCRIPTION {text_type} NOT NULL, STARTED_AT {time_type} NOT NULL, FINISHED_AT {time_type}, "
+                f"CONSTRAINT {self._version_table.replace('.', '_')}_PK PRIMARY KEY (COMPONENT, VERSION))"
             )
         except SqlError:
             # another node created it at the same moment

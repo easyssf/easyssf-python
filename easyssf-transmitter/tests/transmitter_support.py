@@ -50,9 +50,15 @@ BACKENDS = ["memory", "sqlite"]
 with ``EASYSSF_DATABASE_TESTS=true``. Every test runs once for each."""
 if os.environ.get("EASYSSF_DATABASE_TESTS", "").strip().lower() == "true":
     BACKENDS += ["postgresql", "mysql", "mariadb"]
+# Oracle Database and Microsoft SQL Server are not started here: running them takes accepting a
+# license. A test is told where one is with the URL of an engine.
+EXTERNAL = {"oracle": "EASYSSF_TEST_ORACLE_URL", "sqlserver": "EASYSSF_TEST_SQLSERVER_URL"}
+BACKENDS += [name for name in EXTERNAL if os.environ.get(EXTERNAL[name], "").strip()]
 backend = "memory"
 """The backend of the test that runs, set by the fixture of ``conftest.py``."""
 _containers: dict[str, Any] = {}
+_external: dict[str, Engine] = {}
+"""One engine for all tests of a database somebody started: a login for every test is too many."""
 _engines: list[Engine] = []
 
 
@@ -89,9 +95,14 @@ def run(coroutine: Coroutine[Any, Any, Any]) -> Any:
 
 def new_database() -> Operations:
     """A database of the backend of the test with the tables of the transmitter, empty."""
-    from easyssf.transmitter.sql import SCHEMA_SQL, Tables
+    from easyssf.transmitter.sql import ORACLE_SCHEMA_SQL, SCHEMA_SQL, SQLSERVER_SCHEMA_SQL, Tables
 
-    if backend == "sqlite":
+    script = {"oracle": ORACLE_SCHEMA_SQL, "sqlserver": SQLSERVER_SCHEMA_SQL}.get(backend, SCHEMA_SQL)
+    if backend in EXTERNAL:
+        if backend not in _external:
+            _external[backend] = create_engine(os.environ[EXTERNAL[backend]])
+        engine = _external[backend]
+    elif backend == "sqlite":
         directory = tempfile.mkdtemp(prefix="easyssf-transmitter-")
         engine = create_engine(f"sqlite:///{directory}/transmitter.db")
     else:
@@ -108,12 +119,13 @@ def new_database() -> Operations:
             container.start()
             _containers[backend] = container
         engine = create_engine(_containers[backend].get_connection_url())
-    _engines.append(engine)
+    if backend not in EXTERNAL:
+        _engines.append(engine)
+    for table in Tables().all:
+        with contextlib.suppress(Exception), engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP TABLE {table}")
     with engine.begin() as connection:
-        for table in Tables().all:
-            with contextlib.suppress(Exception), connection.begin_nested():
-                connection.exec_driver_sql(f"DROP TABLE {table}")
-        for statement in statements(SCHEMA_SQL):
+        for statement in statements(script):
             connection.exec_driver_sql(statement)
     return Operations(engine)
 
