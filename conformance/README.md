@@ -20,6 +20,10 @@ client it needs stays out of the library. It consists of
   plan, runs every module and asserts the result the suite reports.
 - the **scenarios against the test transmitter** (`tests/test_run.py`), which run with
   `uv run pytest` like any other test and need no Docker.
+- the **transmitter under test** (`TransmitterUnderTest`) and the **transmitter plans**
+  (`tests/test_transmitter_plans.py`): the experimental
+  [`easyssf-transmitter`](../easyssf-transmitter), against which the suite plays the receiver. See
+  [Transmitter plans](#transmitter-plans).
 
 ## Automated tests
 
@@ -45,6 +49,33 @@ are collected and reported together at the end. `expectation_for_module` maps a 
 scenario the receiver plays (see [Scenarios](#scenarios)) and the status its run has to end with;
 a failed module fails with the failures and warnings the suite logged, the receiver's log and the
 link to the suite's log page.
+
+### Transmitter plans
+
+The same suite tests a transmitter with `openid-ssf-transmitter-test-plan` and
+`openid-ssf-transmitter-caep-test-plan`, each polled and pushed. `TransmitterUnderTest` serves an
+`easyssf-transmitter` over https on the port of the system under test, under the issuer
+`https://<host as seen from the suite>:<port>`, and makes it anew before every module, so that no
+module sees the streams of another. The suite authenticates with a fixed access token
+(`ssf_auth_mode=static`) and finds the metadata from the issuer (`ssf_server_metadata=discovery`).
+
+```sh
+EASYSSF_CONFORMANCE_TESTS=true uv run pytest conformance/tests/test_transmitter_plans.py -v --timeout 3600
+```
+
+| Test | Plan | Variant |
+|---|---|---|
+| `test_ssf10_poll_transmitter_plan` | `openid-ssf-transmitter-test-plan` | `ssf_delivery_mode=poll`, `ssf_profile=default` |
+| `test_ssf10_push_transmitter_plan` | `openid-ssf-transmitter-test-plan` | `ssf_delivery_mode=push`, `ssf_profile=default` |
+| `test_caep_interop_10_poll_transmitter_plan` | `openid-ssf-transmitter-caep-test-plan` | `ssf_delivery_mode=poll` |
+| `test_caep_interop_10_push_transmitter_plan` | `openid-ssf-transmitter-caep-test-plan` | `ssf_delivery_mode=push` |
+
+Two things the suite needs of the transmitter under test: pushes go to the suite, whose
+certificate is its own, so the transmitter pushes with the client of the suite; and the module
+`openid-ssf-transmitter-stream-caep-interop` asks for a verification and then waits for CAEP
+events nobody triggers, so the verification request publishes them (`on_verification`). The module
+`openid-ssf-transmitter-poll-endpoint-url-unique-per-stream` asks for a second stream and may end
+as skipped: a receiver has one stream.
 
 The suite configurations, the TLS material of the receiver (`tls/`) and the test CA
 (`test-ca.pem`) live inside the package, `src/easyssf/conformance/`, so that they ship with it;

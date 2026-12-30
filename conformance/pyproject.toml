@@ -10,6 +10,7 @@ dependencies = [
     "easyssf-core>=0.10.0.dev0,<0.11",
     "easyssf-receiver>=0.10.0.dev0,<0.11",
     "easyssf-test>=0.10.0.dev0,<0.11",
+    "easyssf-transmitter>=0.10.0.dev0,<0.11",
     "httpx>=0.28,<1",
     "testcontainers>=4.15,<5",
     "uvicorn>=0.34",
@@ -29,3 +30,4 @@ packages = ["src/easyssf"]
 easyssf-core = { workspace = true }
 easyssf-receiver = { workspace = true }
 easyssf-test = { workspace = true }
+easyssf-transmitter = { workspace = true }
