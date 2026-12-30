@@ -233,3 +233,12 @@ def test_a_name_is_the_same_name_for_families_and_aliases_whatever_letters_it_ha
     with pytest.raises(ValueError, match="alias"):
         EventFamily.register("MASSE", "urn:family:masse:")
     assert resolve_name("masse") == "urn:vendor:measured"
+
+
+def test_names_of_the_families_are_ones_they_are_found_by():
+    # lower case is not the same name for every letter: the dotted capital I
+    dotted = EventFamily.register("D\u0130SK", "urn:family:disk:")
+    names = EventFamily.names()
+    assert "caep" in names and "ssf" in names
+    assert all(EventFamily.named(name) is not None for name in names), names
+    assert EventFamily.named("D\u0130SK") is dotted

@@ -119,8 +119,14 @@ class EventFamily:
 
     @classmethod
     def names(cls) -> list[str]:
-        """The names of all families, in lower case."""
-        return [family.name.lower() for family in cls.values()]
+        """The names of the families as a configuration writes them, for a message that says
+        which there are: in lower case where that is a name the family is found by, and as it
+        was registered otherwise, as lower case is not the same name for every letter."""
+        names: list[str] = []
+        for family in cls.values():
+            lower = family.name.lower()
+            names.append(lower if cls.named(lower) is family else family.name)
+        return names
 
     @classmethod
     def of(cls, event_type_uri: str) -> EventFamily | None:
