@@ -55,6 +55,12 @@ def test_parse_refuses_a_push_delivery_without_an_absolute_endpoint(endpoint: ob
     assert refused(with_header) == "delivery.authorization_header"
 
 
+def test_parse_asks_for_the_endpoint_of_a_push_delivery_under_its_legacy_name_as_well():
+    assert refused({"delivery": {"method": LEGACY_PUSH_URI}}) == "delivery.endpoint_url"
+    polled = StreamRequest.parse({"delivery": {"method": LEGACY_POLL_URI}}).delivery
+    assert polled is not None and polled.is_poll and polled.has_legacy_method
+
+
 def test_property_the_specification_defines_is_no_additional_one():
     for name in (
         "stream_id",

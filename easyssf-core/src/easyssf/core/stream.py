@@ -146,7 +146,8 @@ class StreamDelivery:
             if not isinstance(url, str) or not _is_absolute_url(url):
                 raise StreamRequestError("delivery.endpoint_url", "must be an absolute URL")
             endpoint_url = url
-        elif method == DeliveryMethod.PUSH.uri:
+        elif DeliveryMethod.from_uri(method) is DeliveryMethod.PUSH:
+            # also under the name the drafts before SSF 1.0 had for push delivery
             raise StreamRequestError("delivery.endpoint_url", "is required for push delivery")
         header = delivery.get("authorization_header")
         if header is not None and not isinstance(header, str):
