@@ -18,6 +18,7 @@ from easyssf.transmitter import (
     EndpointRequest,
     EndpointResponse,
     FixedTokenAuthenticator,
+    InMemoryReceiverRegistrationStore,
     OutboxSettings,
     PushOutcome,
     PushResult,
@@ -100,11 +101,15 @@ def new_fixture(**settings: Any) -> Fixture:
     pusher = ScriptedPusher()
     key = shared_key()
     deferred: list[Callable[[], None]] = []
+    registrations = InMemoryReceiverRegistrationStore()
+    for registration in settings.pop("registrations", ()):
+        registrations.save(settings.get("issuer", ISSUER), registration)
     transmitter = Transmitter(
         TransmitterSettings(settings.pop("issuer", ISSUER), events_supported=EVENTS, **settings),
         Signer(key.key, key_id=key.key_id),
         pusher=pusher,
         outbox_settings=OutboxSettings(interval=timedelta(hours=1)),
+        registrations=registrations,
         clock=clock,
     )
     authenticator = any_of(

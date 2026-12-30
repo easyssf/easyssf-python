@@ -48,7 +48,8 @@ async def test_event_of_a_type_or_a_subject_the_stream_does_not_get_is_not_queue
     # an event type of the application that the transmitter does not support
     assert fixture.transmitter.publish(GenericEvent("https://events.example/thing"), ALICE).queued == ()
     # a subject the receiver removed (default_subjects ALL)
-    await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE}, status=200)
+    # SSF 1.0, section 8.1.3.3: 204 for a subject that was removed
+    await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE}, status=204)
     assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
     assert fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1"))).queued == ()
     assert len(fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com")).queued) == 1
@@ -63,7 +64,7 @@ async def test_stream_gets_the_events_of_the_subjects_its_receiver_added_where_n
     # a member of a complex subject counts
     assert len(fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1"))).queued) == 1
     assert fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com")).queued == ()
-    await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE})
+    await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE}, status=204)
     assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
 
 
@@ -94,6 +95,8 @@ async def test_paused_stream_holds_its_events_and_delivers_them_when_it_is_enabl
         EventTypes.CAEP_CREDENTIAL_CHANGE,
         EventTypes.SSF_STREAM_VERIFICATION,
     ]
+    # SSF 1.0, section 4.1.9: every SET has a txn, the verification event as well
+    assert all(set_of(encoded).txn for encoded in sets.values())
 
 
 async def test_set_queued_before_a_stream_was_disabled_is_not_delivered_after_it_is_enabled_again(fixture: Fixture):

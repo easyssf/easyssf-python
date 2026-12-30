@@ -40,7 +40,15 @@ from easyssf.core.signing import Signer, jwk_set
 
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings
 from .push import HttpSetPusher, PushOutcome, SetPusher
-from .settings import DEFAULT_SUBJECTS_ALL, PushEndpointPolicy, TransmitterSettings, standard_push_endpoint_policy
+from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration
+from .settings import (
+    DEFAULT_SUBJECTS_ALL,
+    INACTIVITY_DELETE,
+    INACTIVITY_DISABLE,
+    PushEndpointPolicy,
+    TransmitterSettings,
+    standard_push_endpoint_policy,
+)
 from .store import InMemoryStreamStore, InMemorySubjectStore, Stream, subject_key
 
 __all__ = ["Publication", "StreamManagementError", "Transmitter"]
@@ -102,8 +110,12 @@ class Transmitter:
         pusher: pushes one SET, over ``http_client`` by default.
         push_endpoint_policy: where the transmitter pushes, the standard policy with the
             ``insecure_push_endpoint_urls`` of the settings by default.
+        registrations: what the transmitter knows of its receivers; a receiver that is not
+            registered gets what the transmitter offers to everybody.
         after_commit: runs the push of what was published after the commit of the caller's
             transaction, at once by default.
+        on_verification: called with the stream when its receiver asked for a verification and
+            the event was queued.
         clock: tells the time.
     """
 
@@ -119,7 +131,9 @@ class Transmitter:
         outbox_settings: OutboxSettings | None = None,
         pusher: SetPusher | None = None,
         push_endpoint_policy: PushEndpointPolicy | None = None,
+        registrations: InMemoryReceiverRegistrationStore | None = None,
         after_commit: AfterCommit | None = None,
+        on_verification: Callable[[Stream], None] | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._settings = settings
@@ -140,7 +154,9 @@ class Transmitter:
             if push_endpoint_policy is not None
             else standard_push_endpoint_policy(settings.insecure_push_endpoint_urls)
         )
+        self._registrations = registrations if registrations is not None else InMemoryReceiverRegistrationStore()
         self._after_commit: AfterCommit = after_commit if after_commit is not None else _at_once
+        self._on_verification = on_verification
         self._clock: Clock = clock if clock is not None else _now
         self._wake = asyncio.Event()
         # what was queued in a transaction that has not committed yet, by stream and jti: in a
@@ -181,6 +197,43 @@ class Transmitter:
         """The stream store."""
         return self._streams
 
+    @property
+    def registrations(self) -> InMemoryReceiverRegistrationStore:
+        """What the transmitter knows of its receivers."""
+        return self._registrations
+
+    def receiver_registration(self, receiver: str) -> ReceiverRegistration | None:
+        """The registration of a receiver of this transmitter, ``None`` if it is not registered."""
+        return self._registrations.find(self.issuer, receiver)
+
+    # -- what holds for one receiver -----------------------------------------------------------------
+
+    def _events_supported(self, receiver: str) -> tuple[str, ...]:
+        supported = tuple(self._settings.events_supported)
+        registration = self.receiver_registration(receiver)
+        if registration is None or registration.events is None:
+            return supported
+        return tuple(event for event in supported if event in registration.events)
+
+    def _audience(self, receiver: str) -> list[str]:
+        registration = self.receiver_registration(receiver)
+        if registration is not None and registration.audience is not None:
+            return list(registration.audience)
+        return self._settings.audience_of(receiver)
+
+    def _min_verification_interval(self, receiver: str) -> timedelta:
+        registration = self.receiver_registration(receiver)
+        if registration is not None and registration.min_verification_interval is not None:
+            return registration.min_verification_interval
+        return self._settings.min_verification_interval
+
+    def _inactivity_timeout(self, receiver: str) -> timedelta | None:
+        registration = self.receiver_registration(receiver)
+        timeout = self._settings.inactivity_timeout
+        if registration is not None and registration.inactivity_timeout is not None:
+            timeout = registration.inactivity_timeout
+        return timeout if timeout is not None and timeout > timedelta(0) else None
+
     # -- lifecycle -----------------------------------------------------------------------------------
 
     async def start(self) -> None:
@@ -214,6 +267,7 @@ class Transmitter:
         while True:
             self._wake.clear()
             try:
+                self.expire_inactive_streams()
                 await self.drain()
             except Exception as error:  # the next tick tries again
                 _log.warning("Could not deliver the SETs of %s: %s", self.issuer, error, exc_info=error)
@@ -230,16 +284,17 @@ class Transmitter:
         assert delivery is not None
         if delivery.is_poll:
             delivery = delivery.with_endpoint_url(self._settings.poll_url(stream.stream_id))
-        interval = self._settings.min_verification_interval
+        interval = self._min_verification_interval(stream.receiver)
         return StreamConfiguration.of(
             stream.request,
             stream_id=stream.stream_id,
             issuer=self.issuer,
-            audience=self._settings.audience_of(stream.receiver),
-            events_supported=self._settings.events_supported,
+            audience=self._audience(stream.receiver),
+            events_supported=self._events_supported(stream.receiver),
             events_delivered=stream.events_delivered,
             delivery=delivery,
             min_verification_interval=interval if interval > timedelta(0) else None,
+            inactivity_timeout=self._inactivity_timeout(stream.receiver),
         )
 
     def _stream_of(self, receiver: str, stream_id: object) -> Stream:
@@ -249,18 +304,62 @@ class Transmitter:
         # a stream of another receiver is none of this one's: it does not learn that it exists
         if stream is None or stream.receiver != receiver:
             raise StreamManagementError(404, "not_found", "There is no such stream")
-        return stream
+        return self._seen(stream)
+
+    def _seen(self, stream: Stream) -> Stream:
+        """Notes that the receiver of a stream was there, where the transmitter has an inactivity
+        timeout: at most once in a tenth of it, so that a receiver that polls every second does
+        not make the store write every second."""
+        timeout = self._inactivity_timeout(stream.receiver)
+        if timeout is None:
+            return stream
+        now = self._clock()
+        if stream.last_activity_at is not None and now - stream.last_activity_at < timeout / 10:
+            return stream
+        seen = stream.with_changes(last_activity_at=now)
+        self._streams.save(seen)
+        return seen
+
+    def expire_inactive_streams(self) -> list[str]:
+        """Acts on the streams whose receiver stayed away for the inactivity timeout: pauses,
+        disables or deletes them, as :attr:`TransmitterSettings.inactivity_action` says, and
+        tells the receiver of a paused or disabled stream with a stream updated event. A stream
+        that is paused or disabled already is left as it is. Returns their identifiers."""
+        now = self._clock()
+        action = self._settings.inactivity_action
+        expired: list[str] = []
+        for stream in self._streams.all(self.issuer):
+            timeout = self._inactivity_timeout(stream.receiver)
+            last = stream.last_activity_at or stream.created_at
+            if timeout is None or now - last < timeout:
+                continue
+            if action == INACTIVITY_DELETE:
+                self._delete(stream)
+            elif stream.state is StreamState.ENABLED or (
+                action == INACTIVITY_DISABLE and stream.state is StreamState.PAUSED
+            ):
+                state = StreamState.DISABLED if action == INACTIVITY_DISABLE else StreamState.PAUSED
+                self.set_status(stream.stream_id, state, "The receiver was inactive")
+            else:
+                continue
+            expired.append(stream.stream_id)
+            _log.info("The stream %s of %s was inactive: %s", stream.stream_id, stream.receiver, action)
+        return expired
 
     def _checked(self, receiver: str, request: StreamRequest) -> StreamRequest:
         """The request with a delivery this transmitter offers and may deliver to."""
         delivery = request.delivery if request.delivery is not None else StreamDelivery.poll()
         method = delivery.delivery_method
-        if method is None or method not in self._settings.delivery_methods or delivery.has_legacy_method:
+        registration = self.receiver_registration(receiver)
+        offered = self._settings.delivery_methods
+        if registration is not None and registration.delivery_methods is not None:
+            offered = [offer for offer in offered if offer in registration.delivery_methods]
+        if method is None or method not in offered or delivery.has_legacy_method:
             raise StreamManagementError(
                 400, ErrorCode.INVALID_REQUEST, f"delivery.method {delivery.method} is not supported"
             )
         if method is DeliveryMethod.PUSH:
-            refusal = self._policy(delivery.endpoint_url, receiver)
+            refusal = self._push_refusal(delivery.endpoint_url, receiver)
             if refusal:
                 raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, refusal)
         else:
@@ -270,11 +369,20 @@ class Transmitter:
             delivery=delivery, events_requested=request.events_requested, description=request.description
         )
 
+    def _push_refusal(self, endpoint_url: str, receiver: str) -> str:
+        """Why the transmitter does not push to the URL, ``""`` if it does: the policy, and the
+        patterns of the registration of the receiver if it has any."""
+        refusal = self._policy(endpoint_url, receiver)
+        registration = self.receiver_registration(receiver)
+        if not refusal and registration is not None and not registration.may_be_pushed_to(endpoint_url):
+            return "delivery.endpoint_url is not one this receiver may be pushed to"
+        return refusal
+
     def _delivered(self, receiver: str, request: StreamRequest, stream_id: str = "") -> tuple[str, ...]:
         """The event types a stream delivers: the supported ones among those asked for, all
         supported ones if none were asked for, without what another stream of the receiver
         delivers already."""
-        supported = self._settings.events_supported
+        supported = self._events_supported(receiver)
         requested = request.events_requested
         delivered = [event for event in (requested if requested is not None else supported) if event in supported]
         for other in self._streams.of_receiver(self.issuer, receiver):
@@ -302,16 +410,46 @@ class Transmitter:
         """
         request = self._checked(receiver, _parse(body))
         self._check_one_stream(receiver, request)
+        registration = self.receiver_registration(receiver)
+        status = StreamState.ENABLED
+        if registration is not None and registration.default_stream_status is not None:
+            status = registration.default_stream_status
+        now = self._clock()
         stream = Stream(
             issuer=self.issuer,
             stream_id=secrets.token_urlsafe(16),
             receiver=receiver,
             request=request,
             events_delivered=self._delivered(receiver, request),
-            created_at=self._clock(),
+            created_at=now,
+            status=status.value,
+            last_activity_at=now if self._inactivity_timeout(receiver) is not None else None,
         )
         self._streams.save(stream)
+        verify = self._settings.verify_stream_after_creation
+        if registration is not None and registration.verify_stream_after_creation is not None:
+            verify = registration.verify_stream_after_creation
+        if verify and (status is not StreamState.DISABLED or self._verifies_regardless(receiver)):
+            # nobody asked for it, so it has no state and does not count for the interval. A
+            # pushed stream gets it after a moment, so that it does not arrive before the answer
+            # that tells the receiver its stream
+            delay = self._settings.verify_stream_after_creation_delay if stream.is_push else timedelta(0)
+            self._queue_verification(stream, None, not_before=now + delay if delay > timedelta(0) else None)
+            self._after_commit(self._wake_drainer)
         return self._configuration(stream)
+
+    def _verifies_regardless(self, receiver: str) -> bool:
+        registration = self.receiver_registration(receiver)
+        return registration is not None and registration.verification_regardless_of_status
+
+    def _queue_verification(self, stream: Stream, state: str | None, not_before: datetime | None = None) -> None:
+        self._queue(
+            stream,
+            StreamEvent.verification(state),
+            {"format": "opaque", "id": stream.stream_id},
+            regardless=self._verifies_regardless(stream.receiver),
+            not_before=not_before,
+        )
 
     def stream(self, receiver: str, stream_id: str) -> StreamConfiguration:
         """The configuration of a stream (``GET`` with ``stream_id``, section 8.1.1.2)."""
@@ -357,7 +495,9 @@ class Transmitter:
 
     def delete_stream(self, receiver: str, stream_id: str) -> None:
         """Deletes a stream (``DELETE``, section 8.1.1.5) with what waits for it."""
-        stream = self._stream_of(receiver, stream_id)
+        self._delete(self._stream_of(receiver, stream_id))
+
+    def _delete(self, stream: Stream) -> None:
         self._streams.delete(self.issuer, stream.stream_id)
         self._subjects.delete(self.issuer, stream.stream_id)
         self._outbox.delete_stream(self.issuer, stream.stream_id)
@@ -484,10 +624,10 @@ class Transmitter:
         state = body.get("state")
         if state is not None and not isinstance(state, str):
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "state must be a string")
-        if stream.state is StreamState.DISABLED:
+        if stream.state is StreamState.DISABLED and not self._verifies_regardless(receiver):
             return
         now = self._clock()
-        interval = self._settings.min_verification_interval
+        interval = self._min_verification_interval(receiver)
         last = stream.last_verification_at
         if interval > timedelta(0) and last is not None and now - last < interval:
             raise StreamManagementError(
@@ -498,8 +638,10 @@ class Transmitter:
             )
         stream = stream.with_changes(last_verification_at=now)
         self._streams.save(stream)
-        self._queue(stream, StreamEvent.verification(state), {"format": "opaque", "id": stream.stream_id})
+        self._queue_verification(stream, state)
         self._after_commit(self._wake_drainer)
+        if self._on_verification is not None:
+            self._on_verification(stream)
 
     def verify_stream(self, stream_id: str) -> None:
         """Queues a verification event nobody asked for, which has no ``state`` (section 8.1.4)
@@ -511,8 +653,8 @@ class Transmitter:
         stream = self._streams.find(self.issuer, stream_id)
         if stream is None:
             raise LookupError(f"There is no stream {stream_id}")
-        if stream.state is not StreamState.DISABLED:
-            self._queue(stream, StreamEvent.verification(), {"format": "opaque", "id": stream.stream_id})
+        if stream.state is not StreamState.DISABLED or self._verifies_regardless(stream.receiver):
+            self._queue_verification(stream, None)
             self._after_commit(self._wake_drainer)
 
     # -- publishing ----------------------------------------------------------------------------------
@@ -568,18 +710,30 @@ class Transmitter:
             self._after_commit(committed)
         return Publication(txn, tuple(queued), tuple(duplicates))
 
-    def _queue(self, stream: Stream, event: Event, subject: Claims, *, jti: str = "", txn: str = "") -> bool:
-        about_stream = isinstance(event, StreamEvent) and event.is_updated
+    def _queue(
+        self,
+        stream: Stream,
+        event: Event,
+        subject: Claims,
+        *,
+        jti: str = "",
+        txn: str = "",
+        regardless: bool = False,
+        not_before: datetime | None = None,
+    ) -> bool:
+        # the stream updated event goes out whatever the status is, and so does a verification
+        # event where the registration of the receiver says so
+        about_stream = regardless or (isinstance(event, StreamEvent) and event.is_updated)
         builder = (
             new_set(self.issuer)
             .jti(jti or new_jti())
             .issued_at(self._clock())
-            .audience(*self._settings.audience_of(stream.receiver))
+            .audience(*self._audience(stream.receiver))
             .subject(subject)
             .event(event.event_type, dict(event.payload))
         )
-        if txn:
-            builder.txn(txn)
+        # SSF 1.0, section 4.1.9: a transmitter should set txn, also on the events about a stream
+        builder.txn(txn or new_jti())
         claims = builder.claims()
         held = stream.state is StreamState.PAUSED and not about_stream
         return self._outbox.add(
@@ -593,6 +747,7 @@ class Transmitter:
                 generation=stream.generation,
                 about_stream=about_stream,
                 status=EntryStatus.HELD if held else EntryStatus.PENDING,
+                next_attempt_at=not_before,
             )
         )
 
@@ -653,7 +808,7 @@ class Transmitter:
                     self._give_up(entry, DeadLetterCause.ORPHANED, "the stream is no longer pushed to", now)
                     continue
                 # asked again right before every push: a URL that was allowed may not be any more
-                refusal = self._policy(delivery.endpoint_url, stream.receiver)
+                refusal = self._push_refusal(delivery.endpoint_url, stream.receiver)
                 if refusal:
                     self._give_up(entry, DeadLetterCause.HANDLER, f"the push endpoint is not allowed: {refusal}", now)
                     continue

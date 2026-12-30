@@ -22,7 +22,7 @@ import inspect
 import json
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
@@ -122,7 +122,16 @@ class TransmitterEndpoints:
             _log.info("Refused a request to %s: %s", transmitter.issuer, error)
             return EndpointResponse(401, {"WWW-Authenticate": 'Bearer error="invalid_token"'})
         if receiver is None:
-            return EndpointResponse(401, {"WWW-Authenticate": "Bearer"})
+            # RFC 6750, section 3.1: a request that presented credentials is told the error
+            # code, one without credentials is not
+            presented = bool(request.header("authorization").strip())
+            challenge = 'Bearer error="invalid_token"' if presented else "Bearer"
+            return EndpointResponse(401, {"WWW-Authenticate": challenge})
+        registration = transmitter.receiver_registration(receiver.name)
+        most = registration.access if registration is not None else None
+        # the most the receiver may do, whatever its credentials allow
+        if most is not None and receiver.access is not None and not most.allows(receiver.access):
+            receiver = AuthenticatedReceiver(receiver.name, most)
         try:
             return self._dispatch(transmitter, receiver, method, path, request)
         except StreamManagementError as error:
@@ -191,10 +200,12 @@ class TransmitterEndpoints:
                 transmitter.request_verification(name, body)
                 return EndpointResponse(204)
             if path == "/subjects/add":
+                # SSF 1.0, section 8.1.3.2: 200 for a subject that was added
                 transmitter.add_subject(name, body)
-            else:
-                transmitter.remove_subject(name, body)
-            return EndpointResponse(200)
+                return EndpointResponse(200)
+            # section 8.1.3.3: 204 for one that was removed
+            transmitter.remove_subject(name, body)
+            return EndpointResponse(204)
         if path.startswith("/poll/") and "/" not in path[len("/poll/") :]:
             if method != "POST":
                 return _not_allowed("POST")
@@ -227,9 +238,9 @@ def _body(request: EndpointRequest, empty_ok: bool = False) -> dict[str, Any]:
     return body
 
 
-_Scope = dict[str, Any]
-_Receive = Callable[[], Awaitable[dict[str, Any]]]
-_Send = Callable[[dict[str, Any]], Awaitable[None]]
+_Scope = MutableMapping[str, Any]
+_Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
+_Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 
 
 def transmitter_app(endpoints: TransmitterEndpoints) -> Callable[[_Scope, _Receive, _Send], Awaitable[None]]:

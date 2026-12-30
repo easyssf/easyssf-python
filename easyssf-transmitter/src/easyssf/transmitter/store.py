@@ -42,6 +42,8 @@ class Stream:
     stream keeps nothing for later."""
     last_verification_at: datetime | None = None
     """When its receiver last asked for a verification."""
+    last_activity_at: datetime | None = None
+    """When its receiver was last seen, noted where the transmitter has an inactivity timeout."""
     attributes: dict[str, str] = field(default_factory=dict)
     """Attributes of the application."""
 

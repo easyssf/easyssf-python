@@ -15,9 +15,10 @@ PUSH = {"method": PUSH_URI, "endpoint_url": PUSH_URL}
 
 
 async def test_request_without_credentials_or_with_unknown_ones_is_answered_with_401(fixture: Fixture):
-    for token in (None, "made-up"):
+    # RFC 6750, section 3.1: credentials that were presented are told the error code
+    for token, challenge in ((None, "Bearer"), ("made-up", 'Bearer error="invalid_token"')):
         response = await fixture.call("GET", "/streams", token=token)
-        assert response.status == 401 and response.headers["WWW-Authenticate"] == "Bearer"
+        assert response.status == 401 and response.headers["WWW-Authenticate"] == challenge
         assert (await fixture.call("POST", "/streams", {}, token=token)).status == 401
         assert (await fixture.call("POST", "/poll/x", {}, token=token)).status == 401
     assert fixture.transmitter.streams("receiver") == []

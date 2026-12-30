@@ -21,6 +21,9 @@ from easyssf.core.uris import is_loopback
 __all__ = [
     "DEFAULT_SUBJECTS_ALL",
     "DEFAULT_SUBJECTS_NONE",
+    "INACTIVITY_DELETE",
+    "INACTIVITY_DISABLE",
+    "INACTIVITY_PAUSE",
     "PushEndpointPolicy",
     "TransmitterSettings",
     "check_issuer",
@@ -31,6 +34,12 @@ DEFAULT_SUBJECTS_ALL: Final = "ALL"
 """A stream gets the events of all subjects but the ones its receiver removed (SSF 1.0, section 7.1)."""
 DEFAULT_SUBJECTS_NONE: Final = "NONE"
 """A stream gets the events of the subjects its receiver added."""
+INACTIVITY_PAUSE: Final = "pause"
+"""The stream of a receiver that went quiet is paused."""
+INACTIVITY_DISABLE: Final = "disable"
+"""The stream of a receiver that went quiet is disabled."""
+INACTIVITY_DELETE: Final = "delete"
+"""The stream of a receiver that went quiet is deleted."""
 
 PushEndpointPolicy = Callable[[str, str], str]
 """Says whether the transmitter pushes to the URL a receiver names for its stream: called with
@@ -126,6 +135,21 @@ class TransmitterSettings:
     stream_per_delivery_method: bool = False
     """Gives a receiver a stream that is pushed to and one it polls, with different event types,
     in place of one stream."""
+    verify_stream_after_creation: bool = False
+    """Whether a stream gets a verification event when it was created, which nobody asked for
+    and which has no ``state`` (SSF 1.0, section 8.1.4)."""
+    verify_stream_after_creation_delay: timedelta = timedelta(milliseconds=1500)
+    """How long a pushed stream waits for that event, so that it does not arrive before the
+    answer that tells the receiver its stream; a polled stream has it from the start."""
+    inactivity_timeout: timedelta | None = None
+    """How long a receiver may stay away, which a stream tells it as ``inactivity_timeout``
+    (section 8.1.1); the transmitter acts when it does, see :attr:`inactivity_action`. Activity
+    is a request of the receiver for the stream: a poll, or a call to the stream management
+    API. ``None``, the default, for no timeout."""
+    inactivity_action: str = INACTIVITY_PAUSE
+    """What becomes of the stream of a receiver that went quiet: ``pause``, the default,
+    ``disable`` or ``delete``. A receiver whose stream was paused or disabled is told with a
+    stream updated event."""
 
     def __post_init__(self) -> None:
         check_issuer(self.issuer)
@@ -133,6 +157,8 @@ class TransmitterSettings:
             raise ValueError("a transmitter offers at least one delivery method")
         if self.default_subjects not in (DEFAULT_SUBJECTS_ALL, DEFAULT_SUBJECTS_NONE):
             raise ValueError("default_subjects must be ALL or NONE")
+        if self.inactivity_action not in (INACTIVITY_PAUSE, INACTIVITY_DISABLE, INACTIVITY_DELETE):
+            raise ValueError("inactivity_action must be pause, disable or delete")
         object.__setattr__(self, "issuer", self.issuer.rstrip("/"))
         resolved = tuple(dict.fromkeys(event_types.resolve(event) for event in self.events_supported))
         object.__setattr__(self, "events_supported", resolved)

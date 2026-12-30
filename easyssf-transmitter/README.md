@@ -83,6 +83,59 @@ answered with 403 and `insufficient_scope` (RFC 6750, section 3.1), credentials 
   (RFC 8414).
 - `any_of(...)` asks several.
 
+## Receiver registrations
+
+A receiver need not be registered: one that is not gets what the transmitter offers to everybody.
+A `ReceiverRegistration` limits and describes one receiver of one transmitter:
+
+| | |
+|---|---|
+| `client_id` | The OAuth 2.0 client the receiver is; `find_by_client_id` finds the registration from the client of an access token. |
+| `events` | The event types it may get, out of the ones the transmitter supports: the `events_supported` of its streams. |
+| `delivery_methods` | The delivery methods it may ask for. |
+| `push_endpoint_patterns` | Where the transmitter may push its SETs: exact URLs, or URLs with `*`. Asked when a stream is created or changed and again before every push. |
+| `audience` | The `aud` of its SETs. |
+| `access` | The most it may do, whatever its credentials allow. |
+| `min_verification_interval`, `inactivity_timeout` | Its own, where they differ from the transmitter's; zero for no limit. |
+| `default_stream_status` | `PAUSED` where a new stream is looked at before it is delivered to and what is published meanwhile is kept, `DISABLED` where it is not. The application enables such a stream with `Transmitter.set_status`. |
+| `verify_stream_after_creation`, `verification_regardless_of_status` | See below. |
+| `attributes` | What the application keeps with it. |
+
+```python
+receivers = InMemoryReceiverRegistrationStore()
+receivers.save(
+    issuer,
+    ReceiverRegistration(
+        "acme",
+        client_id="acme-client",
+        events=["CaepSessionRevoked"],
+        push_endpoint_patterns=["https://acme.example/ssf/*"],
+    ),
+)
+transmitter = Transmitter(settings, signer, registrations=receivers)
+```
+
+**Verification.** A receiver may ask for a verification of a stream once in
+`min_verification_interval`, a minute by default, which the stream configuration tells it; a
+request that comes sooner is answered with 429 and `Retry-After`. With
+`verify_stream_after_creation` in the settings, or in the registration of one receiver, a stream
+gets a verification event when it was created: nobody asked for it, so it has no `state` and does
+not count for the interval. Some receivers wait for that event before they take a stream as
+working, Apple Business Manager among them. A pushed stream gets it after
+`verify_stream_after_creation_delay`, a second and a half, so that it does not arrive before the
+answer that tells the receiver its stream. A verification event follows the status of the stream
+like any other event (SSF 1.0, section 8.1.2), which the conformance suite tests; with
+`verification_regardless_of_status` in the registration of a receiver it is sent to its paused and
+its disabled stream too, as Keycloak does, going by section 8.1.4.
+
+**Receivers that went quiet.** With `inactivity_timeout` in the settings a stream tells its
+receiver how long it may stay away (`inactivity_timeout`, section 8.1.1), and the transmitter acts
+when it does: it pauses the stream, which is the default, disables or deletes it
+(`inactivity_action`). Activity is a request of the receiver for the stream: a poll, or a call to
+the stream management API. A receiver whose stream was paused or disabled is told with a stream
+updated event. When a receiver was last seen is noted at most once in a tenth of the timeout. The
+drainer looks for quiet streams with every tick; `expire_inactive_streams()` does it on demand.
+
 ## Delivery
 
 A signed SET is written into the outbox as an entry owned by its stream, in one of four states:
@@ -157,8 +210,17 @@ occurrence one transaction id (RFC 8417, section 2.2).
   the event or one of the members of a complex subject. With `default_subjects` `NONE` a stream
   gets the events of the subjects its receiver added; with `ALL` all but the ones it removed.
 - The `verified` member of an add-subject request is ignored.
-- Not ported from the Java proof of concept: receiver registrations, the legacy profile (SSE),
-  access tokens bound to a certificate or a key (RFC 8705, DPoP), token introspection, subject and
-  event mappers, the inactivity timeout, metrics, tracing, signing key rotation, and the
-  administration of the outbox beyond reading it.
-- **The transmitter plans of the OpenID conformance suite have not been run against it.**
+- Not ported from the Java proof of concept: the legacy profile (SSE), access tokens bound to a
+  certificate or a key (RFC 8705, DPoP), token introspection, subject and event mappers, metrics,
+  tracing, signing key rotation, and the administration of the outbox beyond reading it.
+
+## Tests
+
+`uv run pytest easyssf-transmitter` runs in-process and needs neither network nor Docker; the
+end-to-end tests run the receiver of easyssf against the transmitter, polled and pushed. The
+transmitter plans of the OpenID conformance suite, in which the suite plays the receiver, are in
+[`conformance/tests/test_transmitter_plans.py`](../conformance/tests/test_transmitter_plans.py):
+
+```sh
+cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transmitter_plans.py -v   # needs Docker
+```
