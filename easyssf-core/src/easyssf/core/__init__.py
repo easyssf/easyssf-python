@@ -14,7 +14,7 @@ from .claims import (
     strings,
 )
 from .delivery import POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode
-from .event_types import EventTypes
+from .event_types import EventFamily, EventTypes
 from .metadata import SPEC_VERSION_1_0, TransmitterMetadata
 from .stream import StreamConfiguration, StreamStatus, StreamStatusValue
 from .subject import ALL_SESSIONS, MEMBERS, Format, Member, Subject, SubjectIdentifier
@@ -29,6 +29,7 @@ __all__ = [
     "Claims",
     "DeliveryMethod",
     "ErrorCode",
+    "EventFamily",
     "EventToken",
     "EventTypes",
     "Format",

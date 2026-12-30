@@ -10,7 +10,9 @@ with :func:`register_alias`.
 
 from __future__ import annotations
 
+import re
 import threading
+from enum import Enum
 from typing import Final
 
 __all__ = [
@@ -18,23 +20,70 @@ __all__ = [
     "RISC_NAMESPACE",
     "SCIM_NAMESPACE",
     "SSF_NAMESPACE",
+    "WISE_NAMESPACE",
+    "EventFamily",
     "EventTypes",
     "alias_of",
     "aliases",
     "check_alias",
+    "deliverable",
+    "family_of",
     "is_alias",
     "is_caep_event",
     "is_risc_event",
     "is_scim_event",
     "is_ssf_event",
+    "of_family",
     "register_alias",
     "resolve",
+    "resolve_name",
 ]
 
 SSF_NAMESPACE: Final = "https://schemas.openid.net/secevent/ssf/event-type/"
 CAEP_NAMESPACE: Final = "https://schemas.openid.net/secevent/caep/event-type/"
 RISC_NAMESPACE: Final = "https://schemas.openid.net/secevent/risc/event-type/"
 SCIM_NAMESPACE: Final = "urn:ietf:params:scim:event:"
+WISE_NAMESPACE: Final = "https://schemas.openid.net/secevent/wise/event-type/"
+
+
+class EventFamily(Enum):
+    """The specifications event types come from. A family is known by the namespace of its event
+    types, so a later event type of a specification is of its family before easyssf has a constant
+    for it."""
+
+    SSF = SSF_NAMESPACE
+    """The events about a stream itself (SSF 1.0, section 8.1.4 and 8.1.5): verification and stream
+    updated. A receiver does not ask for them and a transmitter does not list them as supported."""
+    CAEP = CAEP_NAMESPACE
+    """The events of the Continuous Access Evaluation Profile (CAEP 1.0)."""
+    RISC = RISC_NAMESPACE
+    """The events of the Risk Incident Sharing and Coordination Profile (RISC 1.0)."""
+    SCIM = SCIM_NAMESPACE
+    """SCIM Events (RFC 9967)."""
+    WISE = WISE_NAMESPACE
+    """The events of the Workload Identity Shared Events profile (OpenID WISE 1.0, section "Event
+    Types"), which is a draft: workload credentials, workloads, trust anchors and federations,
+    policies and posture. easyssf has no constants and no aliases for them yet, as their names may
+    change; an application registers the ones it uses with :func:`register_alias`."""
+
+    @property
+    def namespace(self) -> str:
+        """What the event type URIs of the family begin with."""
+        return self.value
+
+    @classmethod
+    def of(cls, event_type_uri: str) -> EventFamily | None:
+        """The family whose namespace the URI is in, ``None`` if it is in none."""
+        for family in cls:
+            if event_type_uri.startswith(family.value):
+                return family
+        return None
+
+    @classmethod
+    def of_name(cls, name: str) -> EventFamily | None:
+        """The family by its name as a configuration has it, in upper or lower case: ``caep``,
+        ``risc``, ``scim``, ``wise``, ``ssf``. ``None`` for any other name."""
+        return cls.__members__.get(name.upper())
 
 
 class EventTypes:
@@ -191,6 +240,50 @@ def alias_of(event_type_uri: str) -> str:
     """The alias of the given event type URI, or the URI itself if it has none."""
     with _lock:
         return _alias_by_uri.get(event_type_uri, event_type_uri)
+
+
+_ABSOLUTE_URI: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:[^\s]*")
+
+
+def resolve_name(name: str) -> str | None:
+    """The event type a configuration names: its URI, its alias, or its alias in another case than
+    it is written in, if only one alias is written that way. A configuration does not always keep
+    the case of a name: the environment variable ``..._CAEPSESSIONREVOKED`` is the key
+    ``caepsessionrevoked``. Unlike :func:`resolve` this tells when a name is no event type, so that
+    a setting for nothing is noticed: ``None`` for a name that is neither an absolute URI (RFC
+    8417, section 2.2 has event types as URIs) nor an alias."""
+    with _lock:
+        resolved = _uri_by_alias.get(name, name)
+        if _ABSOLUTE_URI.fullmatch(resolved):
+            return resolved
+        found: str | None = None
+        lowered = name.lower()
+        for alias, uri in _uri_by_alias.items():
+            if alias.lower() == lowered:
+                if found is not None and found != uri:
+                    return None
+                found = uri
+        return found
+
+
+def family_of(alias_or_uri: str) -> EventFamily | None:
+    """The family of the event type, ``None`` if its URI is in the namespace of none."""
+    return EventFamily.of(resolve(alias_or_uri))
+
+
+def of_family(family: EventFamily) -> list[str]:
+    """The event types of a specification that easyssf has a constant for, as URIs in the order of
+    the specification."""
+    return [uri for _, uri in _BUILT_IN if uri.startswith(family.value)]
+
+
+def deliverable() -> list[str]:
+    """The event types a stream can deliver: those of CAEP, RISC and SCIM Events that easyssf has a
+    constant for, family by family in the order of their specifications. The events about a stream
+    itself (:attr:`EventFamily.SSF`) are not among them, as nobody asks for them, and neither is
+    what :func:`register_alias` added: an application that offers event types of its own names
+    them."""
+    return [uri for _, uri in _BUILT_IN if not uri.startswith(SSF_NAMESPACE)]
 
 
 def is_caep_event(alias_or_uri: str) -> bool:

@@ -10,7 +10,8 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final
+from datetime import timedelta
+from typing import Any, Final
 
 import httpx
 
@@ -56,6 +57,7 @@ from .errors import (
 from .event import EventContext, Handler, HandlerCallable
 from .jwks import JWK_SET_ACCEPT, HttpJwkSetSource
 from .metrics import Metrics, NoopMetrics
+from .policy import MaxAgePolicy, SetPolicy
 from .poll import InMemoryPollAckStore, PollAckStore, PollEndpoint, Poller, PollerOptions, fixed_poll_endpoint
 from .processor import Processor, ProcessorOptions
 from .push import PushEndpoint, PushHandler
@@ -86,10 +88,7 @@ from .transmitter import (
     default_client_credentials_options,
     get_json,
 )
-from .verifier import IssuerRoutingVerifier, JwtVerifier, Verifier, default_verifier_options
-
-if TYPE_CHECKING:
-    from datetime import timedelta
+from .verifier import IssuerRoutingVerifier, JwtVerifier, Verifier, apply_policies, default_verifier_options
 
 __all__ = [
     "Receiver",
@@ -177,6 +176,10 @@ class Receiver:
             callable.
         transmitter_customizers: replace parts of any transmitter before the receiver is
             assembled, see :data:`TransmitterCustomizer`.
+        policies: what the application demands of a verified SET, of every transmitter, asked
+            after the policy of the configuration (``set-validation.max-age`` and
+            ``event-max-age``). They are given to the verifier each transmitter has in the end,
+            also one a customizer put in (:func:`~easyssf.receiver.verifier.apply_policies`).
         logger: where the receiver logs; ``easyssf.receiver`` by default.
 
     Raises:
@@ -199,6 +202,7 @@ class Receiver:
         session_terminator: SessionTerminator | SessionTerminatorCallable | None = None,
         client_assertion_provider: ClientAssertionProvider | ClientAssertionCallable | None = None,
         transmitter_customizers: Sequence[TransmitterCustomizer] = (),
+        policies: Sequence[SetPolicy] = (),
         logger: logging.Logger | None = None,
     ) -> None:
         if not config.enabled:
@@ -304,6 +308,11 @@ class Receiver:
                 raise ConfigurationError(
                     [f"{CONFIGURATION_SECTION}.transmitters: the transmitter {transmitter.name} has no verifier"]
                 )
+            # what the configuration and the application demand holds for the verifier the
+            # transmitter has in the end, whoever made it
+            transmitter.verifier = apply_policies(
+                transmitter.verifier, [*self._max_age_policies(all_transmitters[name]), *policies]
+            )
             self._transmitters.append(transmitter)
             self._by_issuer[transmitter.issuer] = transmitter
             verifiers[transmitter.issuer] = transmitter.verifier
@@ -319,6 +328,18 @@ class Receiver:
         if name == DEFAULT_TRANSMITTER_NAME:
             return issuer
         return f"'{name}' ({issuer})"
+
+    def _max_age_policies(self, config: TransmitterConfig) -> list[SetPolicy]:
+        """The policy for the age of a SET the configuration of a transmitter asks for, none if
+        it limits nothing. Made anew it is equal to the one made before, which is how a verifier
+        is not given it twice."""
+        validation = config.set_validation
+        policy = MaxAgePolicy.of_names(
+            validation.max_age if validation.max_age > timedelta(0) else None,
+            validation.event_max_age,
+            clock=self._clock,
+        )
+        return [] if policy.is_empty else [policy]
 
     def _build_transmitter(self, name: str, config: TransmitterConfig) -> Transmitter:
         """Builds every part of the transmitter from its configuration, as ``SsfTransmitterFactory``
@@ -473,6 +494,7 @@ class Receiver:
                 prefix,
                 extra={"transmitter": described},
             )
+        verifier_options = replace(verifier_options, policies=tuple(self._max_age_policies(config)))
         transmitter.verifier = JwtVerifier(issuer, transmitter.keys, verifier_options)
 
         # the stream

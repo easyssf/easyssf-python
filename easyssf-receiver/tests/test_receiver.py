@@ -5,13 +5,15 @@ the configuration alone are in test_config.py."""
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 
-from easyssf.core import POLL_URI, Claims, Subject, audiences, event_types, object_member, string_member
+from easyssf.core import POLL_URI, Claims, EventToken, Subject, audiences, event_types, object_member, string_member
 from easyssf.core.subjects import complex_subject, iss_sub, opaque
 from easyssf.receiver.asgi import push_endpoints_app
 from easyssf.receiver.config import (
@@ -30,6 +32,7 @@ from easyssf.receiver.receiver import Receiver, ReceiverDisabledError, ReceiverH
 from easyssf.receiver.revocation import TokenClaims, is_revoked
 from easyssf.receiver.stream import StreamRegistrarState
 from easyssf.receiver.transmitter import ClientCredentialsTokenProvider, HealthStatus, Transmitter
+from easyssf.receiver.verifier import JwtVerifier, Verifier, default_verifier_options
 from easyssf.testing import (
     ACCESS_TOKEN,
     AUDIENCE,
@@ -184,6 +187,79 @@ async def test_customizer_replaces_parts_before_the_transmitter_is_built():
     assert seen == ["default"]
     encoded_set = transmitter.set("CaepSessionRevoked", alice(transmitter))
     assert (await receiver.push_handler.handle("Bearer custom", encoded_set)).status == 202, "custom header"
+
+
+async def test_set_older_than_the_configuration_allows_is_refused_whoever_made_the_verifier():
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    hour_old = transmitter.sign_set({**claims, "iat": int(time.time()) - 3600, "jti": "old"})
+    fresh = transmitter.sign_set(claims)
+
+    # any age by default
+    receiver = Receiver(push_config(transmitter), http_client=transmitter.client)
+    assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 202
+
+    config = push_config(transmitter)
+    config.set_validation.event_max_age = {"caep": timedelta(minutes=30)}
+    receiver = Receiver(config, http_client=transmitter.client)
+    assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 400
+    assert (await receiver.push_handler.handle(SECRET, fresh)).status == 202
+    verifier = receiver.transmitters[0].verifier
+    assert isinstance(verifier, JwtVerifier) and len(verifier.policies) == 1, "the policy was added a second time"
+
+    # a verifier a customizer made of other options has no age limit: it is given the one of the
+    # configuration, and the policy of the application
+    asked: list[str] = []
+
+    class Application:
+        def check(self, token: EventToken) -> None:
+            asked.append(token.jti)
+
+    def replace_verifier(built: Transmitter) -> None:
+        assert built.keys is not None
+        built.verifier = JwtVerifier(built.issuer, built.keys, replace(default_verifier_options(), policies=()))
+
+    receiver = Receiver(
+        config, http_client=transmitter.client, transmitter_customizers=[replace_verifier], policies=[Application()]
+    )
+    assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 400
+    assert asked == [], "asked about a SET the configuration refuses"
+    assert (await receiver.push_handler.handle(SECRET, fresh)).status == 202
+    assert asked == [claims["jti"]]
+
+    # a verifier of another kind gets the policies around it
+    class Wrapping:
+        def __init__(self, inner: Verifier) -> None:
+            self.inner = inner
+
+        async def verify(self, encoded_set: str) -> EventToken:
+            return await self.inner.verify(encoded_set)
+
+    def wrap(built: Transmitter) -> None:
+        assert built.verifier is not None
+        built.verifier = Wrapping(JwtVerifier(built.issuer, built.keys))  # type: ignore[arg-type]
+
+    receiver = Receiver(config, http_client=transmitter.client, transmitter_customizers=[wrap])
+    assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 400
+
+
+def test_limit_for_a_name_that_is_no_event_type_fails_the_start():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_aliases = {"AcmeLogin": "https://events.acme.example/login"}
+    config.set_validation.event_max_age = {
+        "CaepSesionRevoked": timedelta(minutes=5),
+        "acmelogin": timedelta(minutes=5),
+        "https://events.acme.example/": timedelta(hours=1),
+        "risc": timedelta(0),
+    }
+    with pytest.raises(ConfigurationError) as refused:
+        Receiver(config, http_client=transmitter.client)
+    failures = "\n".join(refused.value.failures)
+    assert "set-validation.event-max-age.CaepSesionRevoked: is no event type" in failures
+    assert "set-validation.event-max-age.risc: must be positive" in failures
+    assert "acmelogin" not in failures, "an alias of the configuration is an event type"
+    assert len(refused.value.failures) == 2
 
 
 async def test_session_terminator_is_called_for_session_events():

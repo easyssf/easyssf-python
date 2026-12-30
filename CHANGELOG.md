@@ -17,6 +17,37 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- `SetPolicy` (`easyssf.receiver.policy`) is what a receiver demands of a SET beyond what makes it
+  a valid SET of its transmitter, by event type, event family or transmitter. A `JwtVerifier`
+  asks its policies (`VerifierOptions.policies`, `add_policy`, `remove_policy`, `policies`) about
+  every SET once its signature and claims are verified, in order, sync or async, and a SET one of
+  them refuses is answered like one that is not valid, with the error code of the policy.
+  `with_policies` puts policies around a verifier of another kind (`PolicyVerifier`).
+- `MaxAgePolicy` is the policy for the age of a SET (`iat`): for all events, by family, by what
+  the URIs of the event types of an application start with, and by event type, in that order of
+  precedence from the last to the first; of several events in a SET the shortest age holds and no
+  clock skew is added. `MaxAgePolicy.of_names` reads the names a configuration has, an alias
+  whatever its case is, and refuses a name that is no event type, family or start of URIs, so
+  that a limit is never one for nothing. The receiver makes it of
+  `set-validation.max-age` and `set-validation.event-max-age.<event, namespace or family>`, also
+  per transmitter. Nothing is refused by default: RFC 8417 does not limit the age of a SET, and a
+  transmitter delivers one again with the `iat` it had.
+- `Receiver(policies=...)` takes the policies of the application. They and the policy of the
+  configuration are given to the verifier each transmitter has in the end, also one a
+  `transmitter_customizer` put in (`apply_policies`): a `JwtVerifier` is given each policy it does
+  not have yet, any other verifier is wrapped, and no verifier loses a policy by it. Two
+  `MaxAgePolicy` with the same limits and clock are equal, which is how the policy of a
+  configuration is not added a second time.
+- `EventFamily` (`SSF`, `CAEP`, `RISC`, `SCIM` and `WISE`) in `easyssf.core`, and in
+  `easyssf.core.event_types` `family_of(alias_or_uri)`, `of_family(family)` and `deliverable()`,
+  the event types a stream can deliver, in the order of their specifications. `WISE` is the
+  family of the Workload Identity Shared Events profile
+  (`https://schemas.openid.net/secevent/wise/event-type/`), which is a draft: there are no
+  constants and no aliases for its event types yet, an application registers the ones it uses
+  with `register_alias`.
+- `event_types.resolve_name` finds the event type a configuration names: a URI, an alias, or an
+  alias in another case if exactly one alias is written that way, as an environment variable has
+  it, and `None` for a name that is no event type.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

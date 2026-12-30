@@ -18,7 +18,7 @@ from datetime import timedelta
 from typing import Any, Final, NewType, TypeVar
 from urllib.parse import urlsplit
 
-from easyssf.core import DeliveryMethod, SubjectCompatibilityMode, event_types
+from easyssf.core import DeliveryMethod, EventFamily, SubjectCompatibilityMode, event_types
 
 from .errors import ConfigurationError
 
@@ -418,6 +418,17 @@ class SetValidationConfig:
     """How far in the future a SET may be issued."""
     allow_any_audience: bool = False
     """Accepts SETs the transmitter issued for other receivers as well."""
+    max_age: timedelta = timedelta(0)
+    """How long ago a SET may have been issued (``iat``) whose events :attr:`event_max_age` says
+    nothing of; 0, the default, for any age. RFC 8417 does not limit the age of a SET, and a
+    transmitter delivers one again with the ``iat`` it had: a limit has to be longer than the
+    transmitter keeps trying. No clock skew is added."""
+    event_max_age: dict[str, timedelta] = field(default_factory=dict)
+    """How old a SET with an event may be, by event type (alias or URI), by what the URIs of some
+    event types start with (a name that ends with ``/`` or ``:``) or by event family (``caep``,
+    ``risc``, ``scim``, ``wise``, ``ssf``). An event type comes before a namespace, the longest
+    first, that before its family, and that before :attr:`max_age`; of several events in a SET
+    the shortest age holds. A name that is none of these fails the start."""
 
 
 @dataclass
@@ -517,9 +528,12 @@ class TransmitterConfig:
         :data:`~easyssf.receiver.verifier.DEFAULT_ACCEPTED_ALGORITHMS` while none are configured."""
         return list(self.set_validation.accepted_algorithms) or list(_DEFAULT_ACCEPTED_ALGORITHMS)
 
-    def validate(self, name: str = DEFAULT_TRANSMITTER_NAME) -> list[str]:
+    def validate(
+        self, name: str = DEFAULT_TRANSMITTER_NAME, event_aliases: Mapping[str, str] | None = None
+    ) -> list[str]:
         """Checks the settings of the transmitter named ``name``. Returns what is wrong, empty if
-        the settings are usable."""
+        the settings are usable. ``event_aliases`` are the aliases the receiver is configured
+        with, which are not registered yet when the configuration is validated."""
         prefix = _prefix(name)
         failures: list[str] = []
         if not self.transmitter_issuer.strip():
@@ -548,6 +562,18 @@ class TransmitterConfig:
             failures.append(prefix + "delivery-method: must be push or poll")
         if self.subject_compatibility is None:
             failures.append(prefix + "set-validation.subject-compatibility: must be strict or legacy")
+        if self.set_validation.max_age < timedelta(0):
+            failures.append(prefix + "set-validation.max-age: must not be negative, 0 for any age")
+        for max_age_name, max_age in self.set_validation.event_max_age.items():
+            key = f"{prefix}set-validation.event-max-age.{max_age_name}: "
+            if max_age <= timedelta(0):
+                failures.append(key + "must be positive")
+            if not _names_events(max_age_name, event_aliases or {}):
+                # a limit for nothing, without anybody noticing
+                failures.append(
+                    key + "is no event type: not the URI of one, no alias, no family (caep, risc, scim, wise, ssf) "
+                    "and not what URIs start with, which ends in / or :"
+                )
         if (
             not self.expected_audience.strip()
             and not self.registers_stream
@@ -833,13 +859,17 @@ class ReceiverConfig(TransmitterConfig):
             names.insert(0, DEFAULT_TRANSMITTER_NAME)
         return names
 
-    def validate(self, name: str = DEFAULT_TRANSMITTER_NAME) -> list[str]:
+    def validate(
+        self, name: str = DEFAULT_TRANSMITTER_NAME, event_aliases: Mapping[str, str] | None = None
+    ) -> list[str]:
         """Checks the configuration the way the receiver does when it builds its parts and raises
         everything that is wrong at once. Pure: registers no alias, changes nothing.
 
         Args:
             name: unused, the signature of :meth:`TransmitterConfig.validate`; the default
                 transmitter is checked under its own name.
+            event_aliases: unused as well, the aliases are the ``event_aliases`` of this
+                configuration.
 
         Raises:
             ConfigurationError: with every failure, each prefixed with the key of the setting.
@@ -870,7 +900,7 @@ class ReceiverConfig(TransmitterConfig):
                     f"{CONFIGURATION_SECTION}.transmitters: A transmitter under {CONFIGURATION_SECTION}.transmitters "
                     "needs a name"
                 )
-            failures.extend(transmitter.validate(transmitter_name))
+            failures.extend(transmitter.validate(transmitter_name, self.event_aliases))
             issuer = transmitter.transmitter_issuer.strip()
             if issuer:
                 if issuer in by_issuer:
@@ -973,6 +1003,17 @@ def _check_endpoint(value: str, description: str, allow_insecure_http: bool) -> 
     return ""
 
 
+def _names_events(name: str, event_aliases: Mapping[str, str]) -> bool:
+    """Whether a key of ``event-max-age`` names something: a family, what URIs start with, or an
+    event type by URI or by alias in any case, an alias of the configuration included, which is
+    not registered yet when the configuration is validated."""
+    if EventFamily.of_name(name) is not None or name.endswith(("/", ":")):
+        return True
+    if event_types.resolve_name(name) is not None:
+        return True
+    return sum(1 for alias in event_aliases if alias.lower() == name.lower()) == 1
+
+
 # -- binding ------------------------------------------------------------------------------------------
 
 _T = TypeVar("_T")
@@ -1050,6 +1091,17 @@ def _bind_value(hint: Any, value: Any, key: str, failures: list[str], strict: bo
             if all(isinstance(element, str) for element in value.values()):
                 return {str(name): element for name, element in value.items()}
             failures.append(f"{key}: must be a mapping of strings (value: {value!r})")
+        elif value_type is timedelta:
+            durations: dict[str, timedelta] = {}
+            for name, element in value.items():
+                try:
+                    durations[str(name)] = parse_duration(element)
+                except (ValueError, TypeError):
+                    failures.append(
+                        f'{key}.{name}: must be a duration such as "30s", "24h" or a number of seconds '
+                        f"(value: {element!r})"
+                    )
+            return durations
         else:
             bound: dict[str, Any] = {}
             for name, element in value.items():

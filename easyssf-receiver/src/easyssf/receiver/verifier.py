@@ -34,6 +34,7 @@ from easyssf.core.unicode import is_unicode
 
 from .errors import Clock, ErrorCode, RejectedError, system_clock
 from .jwks import JwkSetSource
+from .policy import SetPolicy
 
 __all__ = [
     "DEFAULT_ACCEPTED_ALGORITHMS",
@@ -45,13 +46,17 @@ __all__ = [
     "IssuerRoutingVerifier",
     "JwtVerifier",
     "KnowsIssuer",
+    "PolicyVerifier",
     "Verifier",
     "VerifierOptions",
+    "apply_policies",
+    "check_policies",
     "default_verifier_options",
     "rsa_key_bits",
     "supported_algorithm",
     "unverified_issuer",
     "unverified_payload",
+    "with_policies",
 ]
 
 MAX_SET_SIZE: Final = 256 * 1024
@@ -188,6 +193,9 @@ class VerifierOptions:
     logger: logging.Logger | None = None
     """Where the verifier warns about accepted algorithms that are being deprecated;
     ``easyssf.receiver`` by default."""
+    policies: Sequence[SetPolicy] = ()
+    """What the receiver demands of a SET beyond its validity, asked in this order once the
+    signature and the claims are verified; :meth:`JwtVerifier.add_policy` adds one later."""
 
 
 def default_verifier_options() -> VerifierOptions:
@@ -221,6 +229,7 @@ class JwtVerifier:
         self._issuer = issuer
         self._keys = keys
         self._options = options
+        self._policies: list[SetPolicy] = list(options.policies)
         deprecated = [a for a in _ALGORITHMS_ON_256_BIT_CURVES if a in options.accepted_algorithms]
         if deprecated:
             (options.logger if options.logger is not None else _logger).warning(
@@ -247,6 +256,25 @@ class JwtVerifier:
     def keys(self) -> JwkSetSource:
         """Where the transmitter's keys come from."""
         return self._keys
+
+    @property
+    def policies(self) -> tuple[SetPolicy, ...]:
+        """What the receiver demands of a SET beyond its validity, in the order they are asked."""
+        return tuple(self._policies)
+
+    def add_policy(self, policy: SetPolicy) -> JwtVerifier:
+        """Adds a policy: it is asked about every SET that is verified, after the ones that are
+        there, and a SET it refuses is answered like one that is not valid."""
+        self._policies.append(policy)
+        return self
+
+    def remove_policy(self, policy: SetPolicy) -> bool:
+        """Takes a policy out, the first that is equal to the given one; whether there was one."""
+        try:
+            self._policies.remove(policy)
+        except ValueError:
+            return False
+        return True
 
     async def verify(self, encoded_set: str) -> EventToken:
         """Verifies the signature against the JWK Set and validates the claims.
@@ -303,7 +331,9 @@ class JwtVerifier:
                 ErrorCode.INVALID_REQUEST,
                 "The SET holds text that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2)",
             )
-        return await self._validate_claims(claims)
+        token = await self._validate_claims(claims)
+        await check_policies(token, tuple(self._policies))
+        return token
 
     async def _expected_audiences(self) -> Sequence[str]:
         provider = self._options.expected_audiences_provider
@@ -455,6 +485,82 @@ def unverified_issuer(encoded_set: str) -> str:
     """The ``iss`` claim of a SET before it is verified, to decide how to verify it. Nothing read
     this way is trusted. ``""`` if the SET cannot be parsed or has no issuer."""
     return _string_member(unverified_payload(encoded_set), "iss")
+
+
+async def check_policies(token: EventToken, policies: Sequence[SetPolicy]) -> None:
+    """Asks the policies about a verified SET, in order; the first that refuses it raises its
+    :class:`~easyssf.receiver.errors.RejectedError`."""
+    for policy in policies:
+        outcome = policy.check(token)
+        if inspect.isawaitable(outcome):
+            await outcome
+
+
+class PolicyVerifier:
+    """A :class:`Verifier` around another that asks policies about every SET the other verified;
+    what :func:`with_policies` returns. It passes :class:`KnowsIssuer` on.
+
+    Args:
+        verifier: the verifier that verifies the SETs.
+        policies: what is demanded of a verified SET, in the order they are asked.
+    """
+
+    __slots__ = ("_policies", "_verifier")
+
+    def __init__(self, verifier: Verifier, policies: Sequence[SetPolicy]) -> None:
+        self._verifier = verifier
+        self._policies = tuple(policies)
+
+    @property
+    def verifier(self) -> Verifier:
+        """The verifier that verifies the SETs."""
+        return self._verifier
+
+    @property
+    def policies(self) -> tuple[SetPolicy, ...]:
+        """What is demanded of a verified SET, in the order they are asked."""
+        return self._policies
+
+    def knows_issuer(self, issuer: str) -> bool:
+        """Implements :class:`KnowsIssuer` as the verifier inside does, ``False`` if it does not."""
+        return isinstance(self._verifier, KnowsIssuer) and self._verifier.knows_issuer(issuer)
+
+    async def verify(self, encoded_set: str) -> EventToken:
+        """Verifies the SET with the verifier inside and asks the policies about it."""
+        token = await self._verifier.verify(encoded_set)
+        await check_policies(token, self._policies)
+        return token
+
+    def __repr__(self) -> str:
+        return f"PolicyVerifier({self._verifier!r}, policies={len(self._policies)})"
+
+
+def with_policies(verifier: Verifier, policies: Sequence[SetPolicy]) -> Verifier:
+    """The verifier with policies around it: a :class:`PolicyVerifier`, or the verifier itself
+    when there are no policies."""
+    return PolicyVerifier(verifier, policies) if policies else verifier
+
+
+def apply_policies(verifier: Verifier, policies: Sequence[SetPolicy]) -> Verifier:
+    """The verifier a transmitter is to have, with the policies of the receiver: what its
+    configuration demands, the maximum age for instance, and the policies of the application.
+
+    A :class:`JwtVerifier` takes the policies itself and is returned. It is given each policy it
+    does not have yet, by ``==``: the verifier made of a configuration has the policy of that
+    configuration already, and is not given it a second time if the policy is equal to the one it
+    was made with, as two :class:`~easyssf.receiver.policy.MaxAgePolicy` with the same limits are.
+
+    Any other verifier, one of the application that wraps the verifier of the receiver for
+    instance, is given the policies around it (:func:`with_policies`). No verifier loses a policy
+    by this: one that is wrapped keeps what it demands, as it may be used on its own as well, so a
+    SET that passes through both is asked about twice, with the same answer.
+    """
+    if isinstance(verifier, JwtVerifier):
+        for policy in policies:
+            if policy not in verifier.policies:
+                verifier.add_policy(policy)
+        return verifier
+    return with_policies(verifier, policies)
 
 
 class IssuerRoutingVerifier:

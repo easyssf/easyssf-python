@@ -10,10 +10,21 @@ import pytest
 from joserfc import jws
 from joserfc.jwk import ECKey, OKPKey
 
-from easyssf.core import Claims, EventTypes, SubjectCompatibilityMode, caep, new_set
+from easyssf.core import (
+    Claims,
+    EventFamily,
+    EventToken,
+    EventTypes,
+    SubjectCompatibilityMode,
+    caep,
+    event_types,
+    new_jti,
+    new_set,
+)
 from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.receiver.errors import ErrorCode, RejectedError, TransmitterUnavailableError
 from easyssf.receiver.jwks import HttpJwkSetSource, StaticJwkSet
+from easyssf.receiver.policy import MaxAgePolicy, SetPolicy
 from easyssf.receiver.verifier import (
     DEFAULT_ACCEPTED_ALGORITHMS,
     MAX_JTI_LENGTH,
@@ -21,12 +32,15 @@ from easyssf.receiver.verifier import (
     IssuerRoutingVerifier,
     JwtVerifier,
     KnowsIssuer,
+    PolicyVerifier,
     VerifierOptions,
+    apply_policies,
     default_verifier_options,
     rsa_key_bits,
     supported_algorithm,
     unverified_issuer,
     unverified_payload,
+    with_policies,
 )
 from easyssf.testing import (
     AUDIENCE,
@@ -547,3 +561,227 @@ def test_knows_its_issuer_only():
     assert routing.knows_issuer(transmitter.issuer)
     assert not routing.knows_issuer("https://other.example")
     assert not routing.knows_issuer("")
+
+
+# SsfSetPolicy, SsfSetMaxAgePolicy and SsfSetPolicies
+
+
+NOON = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+
+def token_at(issued_at: datetime, *events: str) -> EventToken:
+    token = EventToken.from_claims(
+        {
+            "iss": "https://transmitter.example",
+            "jti": new_jti(),
+            "iat": int(issued_at.timestamp()),
+            "events": {event_types.resolve(event): {} for event in events},
+        }
+    )
+    assert token is not None
+    return token
+
+
+def refused(policy: SetPolicy, token: EventToken) -> RejectedError:
+    with pytest.raises(RejectedError) as rejected:
+        policy.check(token)
+    assert rejected.value.code == INVALID_REQUEST
+    return rejected.value
+
+
+async def test_rejects_set_that_is_older_than_it_may_be():
+    transmitter = TestTransmitter()
+    v = verifier(transmitter)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    hour_old = transmitter.sign_set({**claims, "iat": int(time.time()) - 3600})
+    # any age unless a policy says otherwise
+    await v.verify(hour_old)
+    v.add_policy(MaxAgePolicy(timedelta(minutes=30)))
+    assert await code(v, hour_old) == INVALID_REQUEST
+    await v.verify(transmitter.sign_set(claims))
+
+
+def test_set_is_held_to_the_age_of_its_event_type_then_of_its_family_then_of_all():
+    clock = ManualClock(NOON)
+    policy = MaxAgePolicy(
+        timedelta(hours=6),
+        by_family={EventFamily.CAEP: timedelta(hours=1)},
+        by_event_type={"CaepSessionRevoked": timedelta(minutes=5)},
+        clock=clock,
+    )
+    assert policy.max_age_of(EventTypes.CAEP_SESSION_REVOKED) == timedelta(minutes=5)
+    assert policy.max_age_of("CaepCredentialChange") == timedelta(hours=1)
+    assert policy.max_age_of("RiscAccountDisabled") == timedelta(hours=6)
+    assert policy.max_age_of("https://events.example/custom") == timedelta(hours=6)
+
+    policy.check(token_at(NOON - timedelta(seconds=299), "CaepSessionRevoked"))
+    assert (
+        "CaepSessionRevoked"
+        in refused(policy, token_at(NOON - timedelta(seconds=301), "CaepSessionRevoked")).description
+    )
+    policy.check(token_at(NOON - timedelta(seconds=3599), "CaepCredentialChange"))
+    refused(policy, token_at(NOON - timedelta(seconds=3601), "CaepCredentialChange"))
+    policy.check(token_at(NOON - timedelta(seconds=3601), "RiscAccountDisabled"))
+    refused(policy, token_at(NOON - timedelta(hours=7), "RiscAccountDisabled"))
+    # a SET with several events is held to the shortest of their ages
+    several = token_at(NOON - timedelta(seconds=301), "RiscAccountDisabled", "CaepSessionRevoked")
+    assert "CaepSessionRevoked" in refused(policy, several).description
+
+    # nothing said of an event: any age
+    caep_only = MaxAgePolicy(by_family={EventFamily.CAEP: timedelta(hours=1)}, clock=clock)
+    assert caep_only.max_age_of("RiscAccountDisabled") is None
+    caep_only.check(token_at(NOON - timedelta(days=30), "RiscAccountDisabled"))
+    assert not caep_only.is_empty
+
+    # the event types of a profile the library has no family for, by what their URIs start with:
+    # the longest start counts, and an event type comes before it
+    wise = "https://schemas.openid.net/secevent/wise/event-type/"
+    by_namespace = MaxAgePolicy(
+        timedelta(hours=6),
+        by_namespace={"https://schemas.openid.net/secevent/": timedelta(hours=2), wise: timedelta(minutes=10)},
+        by_event_type={wise + "credential-compromised": timedelta(minutes=1)},
+        clock=clock,
+    )
+    assert by_namespace.max_age_of(wise + "workload-disabled") == timedelta(minutes=10)
+    assert by_namespace.max_age_of(wise + "credential-compromised") == timedelta(minutes=1)
+    assert by_namespace.max_age_of("CaepSessionRevoked") == timedelta(hours=2)
+    assert by_namespace.max_age_of("https://events.example/custom") == timedelta(hours=6)
+    assert (
+        "workload-disabled"
+        in refused(by_namespace, token_at(NOON - timedelta(seconds=601), wise + "workload-disabled")).description
+    )
+
+
+def test_max_age_policy_reads_the_names_a_configuration_has():
+    wise = "https://schemas.openid.net/secevent/wise/event-type/"
+    by_name = MaxAgePolicy.of_names(
+        None,
+        {
+            "caep": timedelta(hours=1),
+            "WISE": timedelta(minutes=30),
+            "https://events.example/billing/": timedelta(minutes=20),
+            "urn:example:events:": timedelta(minutes=15),
+            "CaepSessionRevoked": timedelta(minutes=5),
+        },
+    )
+    assert by_name.max_age_of("CaepCredentialChange") == timedelta(hours=1)
+    assert by_name.max_age_of(wise + "workload-disabled") == timedelta(minutes=30)
+    assert by_name.max_age_of("https://events.example/billing/invoice-paid") == timedelta(minutes=20)
+    assert by_name.max_age_of("urn:example:events:thing") == timedelta(minutes=15)
+    assert by_name.max_age_of("CaepSessionRevoked") == timedelta(minutes=5)
+    assert by_name.max_age_of("RiscAccountDisabled") is None
+    # a configuration does not always keep the case of an alias
+    lower = MaxAgePolicy.of_names(None, {"caepsessionrevoked": timedelta(minutes=5)})
+    assert lower.max_age_of(EventTypes.CAEP_SESSION_REVOKED) == timedelta(minutes=5)
+    # and a name that is no event type would be a limit for nothing
+    with pytest.raises(ValueError, match="CaepSesionRevoked"):
+        MaxAgePolicy.of_names(None, {"CaepSesionRevoked": timedelta(minutes=5)})
+    with pytest.raises(ValueError, match="NoSuchAlias"):
+        MaxAgePolicy(by_event_type={"NoSuchAlias": timedelta(minutes=5)})
+    assert MaxAgePolicy().is_empty
+    with pytest.raises(ValueError, match="positive"):
+        MaxAgePolicy(timedelta(0))
+
+
+def test_two_max_age_policies_with_the_same_limits_are_equal():
+    clock = ManualClock(NOON)
+    one = MaxAgePolicy(timedelta(hours=1), by_event_type={"CaepSessionRevoked": timedelta(minutes=5)}, clock=clock)
+    same = MaxAgePolicy.of_names(timedelta(hours=1), {"caepsessionrevoked": timedelta(minutes=5)}, clock=clock)
+    assert one == same and hash(one) == hash(same)
+    assert one != MaxAgePolicy(timedelta(hours=2), clock=clock)
+    assert one != MaxAgePolicy(timedelta(hours=1), by_event_type={"CaepSessionRevoked": timedelta(minutes=5)})
+
+
+class NoCredentialChanges:
+    """A policy of an application."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def check(self, token: EventToken) -> None:
+        self.asked.append(token.jti)
+        if EventTypes.CAEP_CREDENTIAL_CHANGE in token.events:
+            raise RejectedError(ErrorCode.ACCESS_DENIED, "No credential changes from this transmitter")
+
+
+async def test_policy_of_the_application_is_asked_about_a_verified_set():
+    transmitter = TestTransmitter()
+    v = verifier(transmitter)
+    policy = NoCredentialChanges()
+    v.add_policy(policy)
+    await v.verify(transmitter.set("CaepSessionRevoked", alice(transmitter)))
+    assert await code(v, transmitter.set("CaepCredentialChange", alice(transmitter))) == ErrorCode.ACCESS_DENIED
+    assert len(policy.asked) == 2
+    # not about one that is no SET of the transmitter
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    assert await code(v, transmitter.sign_set({**claims, "iss": "https://other.example"})) == ErrorCode.INVALID_ISSUER
+    assert len(policy.asked) == 2
+    assert v.remove_policy(policy) and not v.remove_policy(policy)
+    await v.verify(transmitter.set("CaepCredentialChange", alice(transmitter)))
+
+
+class OtherVerifier:
+    """A verifier of an application, which has no way of its own to take policies."""
+
+    def knows_issuer(self, issuer: str) -> bool:
+        return issuer == "https://transmitter.example"
+
+    async def verify(self, encoded_set: str) -> EventToken:
+        return token_at(datetime.now(tz=UTC), encoded_set)
+
+
+async def test_policies_are_asked_about_what_another_verifier_has_verified():
+    first, second = NoCredentialChanges(), NoCredentialChanges()
+    v = with_policies(OtherVerifier(), [first, second])
+    assert isinstance(v, PolicyVerifier) and isinstance(v, KnowsIssuer)
+    assert v.knows_issuer("https://transmitter.example") and not v.knows_issuer("https://made-up.example")
+    await v.verify("CaepSessionRevoked")
+    assert len(first.asked) == 1 and len(second.asked) == 1, "in order, each once"
+    with pytest.raises(RejectedError):
+        await v.verify("CaepCredentialChange")
+    assert len(first.asked) == 2 and len(second.asked) == 1, "the first refusal ends it"
+
+
+async def test_policy_that_refuses_is_asked_around_a_verifier_of_another_kind():
+    other = OtherVerifier()
+    applied = apply_policies(other, [MaxAgePolicy(timedelta(minutes=5), clock=ManualClock(NOON + timedelta(days=900)))])
+    assert applied is not other
+    with pytest.raises(RejectedError):
+        await applied.verify("CaepSessionRevoked")
+
+
+async def test_verifier_that_another_one_is_put_around_keeps_its_policies():
+    transmitter = TestTransmitter()
+    inner = verifier(transmitter)
+    own = NoCredentialChanges()
+    inner.add_policy(own)
+    outer = with_policies(inner, [NoCredentialChanges()])
+    assert inner.policies == (own,), "the verifier inside lost what it demands"
+    assert await code(inner, transmitter.set("CaepCredentialChange", alice(transmitter))) == ErrorCode.ACCESS_DENIED
+    with pytest.raises(RejectedError):
+        await outer.verify(transmitter.set("CaepCredentialChange", alice(transmitter)))
+
+
+def test_verifier_of_the_library_is_not_given_an_age_limit_it_has_a_second_time():
+    transmitter = TestTransmitter()
+    clock = ManualClock(NOON)
+    v = verifier(transmitter)
+    v.add_policy(MaxAgePolicy(timedelta(hours=1), clock=clock))
+    assert apply_policies(v, [MaxAgePolicy(timedelta(hours=1), clock=clock)]) is v
+    assert len(v.policies) == 1
+
+
+def test_verifier_of_the_library_that_has_another_age_limit_is_given_the_one_of_the_configuration_as_well():
+    transmitter = TestTransmitter()
+    clock = ManualClock(NOON)
+    v = verifier(transmitter)
+    v.add_policy(MaxAgePolicy(timedelta(hours=1), clock=clock))
+    assert apply_policies(v, [MaxAgePolicy(timedelta(minutes=5), clock=clock)]) is v
+    assert len(v.policies) == 2, "the limit of the configuration was dropped for another one"
+
+
+def test_verifier_is_left_as_it_is_when_nothing_is_demanded():
+    other = OtherVerifier()
+    assert apply_policies(other, []) is other
+    v = verifier(TestTransmitter())
+    assert apply_policies(v, []) is v and v.policies == ()

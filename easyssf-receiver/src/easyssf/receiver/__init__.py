@@ -137,6 +137,7 @@ from .metrics import (
     NoopMetrics,
     SetOutcome,
 )
+from .policy import MaxAgePolicy, SetPolicy
 from .poll import (
     FLUSH_TIME,
     InMemoryPollAckStore,
@@ -265,13 +266,17 @@ from .verifier import (
     IssuerRoutingVerifier,
     JwtVerifier,
     KnowsIssuer,
+    PolicyVerifier,
     Verifier,
     VerifierOptions,
+    apply_policies,
+    check_policies,
     default_verifier_options,
     rsa_key_bits,
     supported_algorithm,
     unverified_issuer,
     unverified_payload,
+    with_policies,
 )
 
 __all__ = [
@@ -373,6 +378,7 @@ __all__ = [
     "JwkSetUrlResolver",
     "JwtVerifier",
     "KnowsIssuer",
+    "MaxAgePolicy",
     "MetadataResolver",
     "Metrics",
     "NoAuthorization",
@@ -380,6 +386,7 @@ __all__ = [
     "NoopMetrics",
     "OAuth2Config",
     "PendingAck",
+    "PolicyVerifier",
     "PollAckStore",
     "PollConfig",
     "PollEndpoint",
@@ -417,6 +424,7 @@ __all__ = [
     "SessionTerminatorCallable",
     "SessionTerminatorFunc",
     "SetOutcome",
+    "SetPolicy",
     "SetValidationConfig",
     "StaticHeaders",
     "StaticJwkSet",
@@ -445,11 +453,13 @@ __all__ = [
     "UriPolicyError",
     "Verifier",
     "VerifierOptions",
+    "apply_policies",
     "as_client_assertion_provider",
     "as_handler",
     "as_session_terminator",
     "caep_handler",
     "changes_for",
+    "check_policies",
     "default_client_credentials_options",
     "default_poller_options",
     "default_receiver_config",
@@ -498,4 +508,5 @@ __all__ = [
     "unverified_payload",
     "valid_table_prefix",
     "with_endpoint",
+    "with_policies",
 ]
