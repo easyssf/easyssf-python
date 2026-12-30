@@ -37,6 +37,7 @@ Distributions, in dependency order:
 | `easyssf-transmitter` (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory, a proof of concept as in Java: `TransmitterSettings`, `Transmitter` (stream management, `publish`, the outbox with its drainer, poll), `TransmitterEndpoints` and `transmitter_app` (ASGI), receiver authentication (`FixedTokenAuthenticator`, `JwtAccessTokenAuthenticator`); see its README for what it leaves out | Java `easyssf-transmitter` | core[signing], joserfc, cryptography, httpx |
 | `conformance/` (`easyssf-conformance`, not published) | `easyssf.conformance` | The OpenID conformance suite started with testcontainers-python, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and the `cts` script for manual runs | Go `conformance` | receiver, test, testcontainers, uvicorn |
 | `examples-receiver/*` (`example-fastapi-resource-server`, not published) | `resource_server` | `examples-receiver/fastapi/resource-server`: the OAuth2 resource server on FastAPI that rejects access tokens once their Keycloak session was revoked (`config.py` the receiver configuration, `auth.py` the access token validation, `main.py` the app and the `resource-server` script); `examples-receiver/keycloak` the compose setup with the `ssf-demo` realm shared with the other repositories; the OIDC client and SCIM provisioning examples are not ported yet | Go `examples/resource-server` | receiver, fastapi, uvicorn |
+| `examples-transmitter/*` (`example-fastapi-transmitter`, not published) | `example_transmitter` | `examples-transmitter/fastapi/transmitter`: an application on FastAPI that is a transmitter and nothing else, with the endpoints of `easyssf-transmitter` mounted and one endpoint of its own that publishes a session revoked event | Java `example-transmitter` | transmitter, fastapi, uvicorn |
 
 New protocol behaviour goes into `easyssf-receiver`, new vocabulary into `easyssf-core`, framework
 code only into the framework distributions, database code into `easyssf-receiver-sqlalchemy`.
@@ -48,8 +49,9 @@ uv sync --all-packages                        # the workspace with every member 
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run pytest easyssf-receiver/tests/test_verifier.py -k rejects   # one file, the negative tests
 uv run ruff check . && uv run ruff format --check .   # CI fails on either
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.py -v   # the suite in Docker, minutes per plan
+cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transmitter_plans.py -v   # the transmitter plans
 ```
 
 - The tests need no network and no Docker: `TestTransmitter` answers in-process through the
@@ -66,7 +68,8 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.
 - The conformance package is a workspace member; `uv run pytest` from the root runs its
   Docker-free tests (the scenarios against the test transmitter), the plan tests skip themselves
   unless `EASYSSF_CONFORMANCE_TESTS=true`. Run the plans only when a change touches stream
-  management, polling, verification or the harness, and say so; the suite images are pinned by
+  management, polling, verification or the harness, and say so; the transmitter plans
+  (`tests/test_transmitter_plans.py`) when it touches `easyssf-transmitter`; the suite images are pinned by
   digest in `conformance/src/easyssf/conformance/settings.py`, the same as in the other repositories.
 - `scratch/` is ignored by git: put plans, notes and throwaway scripts there, not into the tree.
 - Do not commit, push, tag or publish unless asked.
@@ -224,7 +227,7 @@ Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not su
 
 Releases go to [PyPI](https://pypi.org): the four libraries `easyssf-core`, `easyssf-receiver`,
 `easyssf-test` and `easyssf-receiver-fastapi`, always together and at one version.
-`easyssf-conformance`, `easyssf-transmitter` and `example-fastapi-resource-server` carry the classifier
+`easyssf-conformance`, `easyssf-transmitter` and the examples carry the classifier
 `Private :: Do Not Upload`, so PyPI refuses them even if uploaded by mistake. `release.yml` runs on
 a pushed tag `v<version>`. It checks that the tag matches the version of every member of the
 workspace and takes the release notes from the `CHANGELOG.md` section of that version. It then

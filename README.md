@@ -675,6 +675,10 @@ validates access tokens with the transmitter's keys and rejects them once their 
 revoked, with a `curl` walk-through. The OIDC client and SCIM provisioning examples are not
 ported yet.
 
+[`examples-transmitter/`](examples-transmitter/README.md) holds an application on FastAPI that is
+a transmitter, with the experimental `easyssf-transmitter`: it publishes a CAEP session revoked
+event when a session ends, and a receiver manages its stream and is pushed to or polls.
+
 ## Conformance
 
 The receiver is tested against the OpenID conformance suite's SSF and CAEP receiver test plans,
@@ -707,7 +711,7 @@ manual runs against a suite of your own.
 uv sync --all-packages                        # the workspace, every member, the dev tools
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run ruff check . && uv run ruff format --check .
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout, the porting rules and the conventions of the code.

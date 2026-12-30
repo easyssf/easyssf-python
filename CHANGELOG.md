@@ -177,7 +177,14 @@ All notable changes to this project are documented in this file. The format foll
   It exists to use the types of `easyssf-core` from the producing side before 1.0 and to test
   the receiver against something real. It is built and tested with the project and not released
   to PyPI (`Private :: Do Not Upload`, in no release job); nothing published depends on it or
-  changes. The transmitter plans of the OpenID conformance suite were not run against it.
+  changes. A `ReceiverRegistration` limits and describes one receiver: its events, delivery
+  methods, push endpoints, audience, access, the status a new stream has and its verification
+  interval. A stream can get a verification event when it was created
+  (`verify_stream_after_creation`), and one whose receiver stays away for `inactivity_timeout` is
+  paused, disabled or deleted. It passes the transmitter plans of the OpenID conformance suite,
+  in which the suite plays the receiver (`conformance/tests/test_transmitter_plans.py`).
+  [`examples-transmitter/fastapi/transmitter`](examples-transmitter/fastapi/transmitter) is an
+  application on FastAPI that is a transmitter and nothing else.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
