@@ -27,6 +27,7 @@ __all__ = [
     "CLIENT_SECRET_BASIC",
     "CLIENT_SECRET_POST",
     "CONFIGURATION_SECTION",
+    "DEFAULT_EVENT_ACTIONS",
     "DEFAULT_SCIM_ATTRIBUTE_CLAIMS",
     "DEFAULT_TRANSMITTER_NAME",
     "PRIVATE_KEY_JWT",
@@ -123,6 +124,12 @@ _DEFAULT_MAX_RESPONSE_SIZE: Final = DataSize(4 << 20)  # transmitter.MAX_RESPONS
 _DATA_SIZE_UNITS: Final = (("TB", 40), ("GB", 30), ("MB", 20), ("KB", 10), ("B", 0))
 _MAX_DATA_SIZE: Final = (1 << 63) - 1
 _DEFAULT_DEDUP_LEASE: Final = timedelta(seconds=60)
+DEFAULT_EVENT_ACTIONS: Final[dict[str, str]] = {
+    "CaepSessionRevoked": "terminate-session",
+    "CaepCredentialChange": "logout-user",
+}
+"""What the events do that ``event-actions`` says nothing of."""
+
 _SUPPORTED_ALGORITHMS: Final = (
     "RS256",
     "RS384",
@@ -725,11 +732,14 @@ class SessionTerminationConfig:
     """Whether local sessions are terminated when a matching event is received and a session
     terminator is given."""
     session_event_types: list[str] = field(default_factory=list)
-    """The event types (alias or URI) that terminate the sessions identified by the event's subject
-    (session id and / or user); ``CaepSessionRevoked`` when empty."""
+    """Deprecated, removed in 0.11.0: use ``event-actions``. The event types (alias or URI) that
+    terminate the sessions identified by the event's subject (session id and / or user); if set,
+    it replaces the events mapped to ``terminate-session``. An event that logs the user out, by
+    ``user-event-types`` or by its default, keeps doing that."""
     user_event_types: list[str] = field(default_factory=list)
-    """The event types (alias or URI) that terminate all sessions of the user identified by the
-    event's subject; ``CaepCredentialChange`` when empty."""
+    """Deprecated, removed in 0.11.0: use ``event-actions``. The event types (alias or URI) that
+    terminate all sessions of the user identified by the event's subject; if set, it replaces the
+    events mapped to ``logout-user``."""
     scim_attribute_claims: dict[str, str] = field(default_factory=dict)
     """The attributes of the ``scim`` subject of a SCIM Event (RFC 9967) and the claim of the
     logged-in user each is compared with, e.g. ``externalId: sub``;
@@ -791,6 +801,15 @@ class ReceiverConfig(TransmitterConfig):
     event_aliases: dict[str, str] = field(default_factory=dict)
     """Aliases for event type URIs, e.g. ``AcmeLogin = https://events.acme.example/login``, usable
     wherever an event type is named. They add to the built-in aliases and cannot redefine one."""
+    event_actions: dict[str, str] = field(default_factory=dict)
+    """What an event does, by event type (alias or URI; an alias is found whatever its case is):
+    to the local sessions of an application that gave the receiver a ``SessionTerminator``,
+    ``terminate-session`` (the session it names, or all sessions of the user if it names none),
+    ``logout-user`` (the session it names, if any, and all sessions of the user) or
+    ``require-authentication`` (the login is taken out of the session, which stays); in any
+    application ``log``, ``ignore``, or the name of an
+    :class:`~easyssf.receiver.action.EventAction` given to the receiver. Entries add to the
+    defaults, :data:`DEFAULT_EVENT_ACTIONS`. A key that is no event type fails the start."""
     understood_subject_members: list[str] = field(default_factory=list)
     """The members of a complex subject the application interprets. A SET with a member a
     transmitter declared critical (``critical_subject_members``) that is not listed here is
@@ -811,6 +830,36 @@ class ReceiverConfig(TransmitterConfig):
     binding_failures: list[str] = field(default_factory=list, repr=False, compare=False, metadata={"internal": True})
     """What :meth:`from_mapping` could not bind, a value of the wrong type or a key it does not
     know, reported by :meth:`validate`; empty for a configuration built in code."""
+
+    def resolved_event_actions(self) -> dict[str, str]:
+        """What each event type does: the name of the action by event type URI, the
+        :data:`DEFAULT_EVENT_ACTIONS` with what ``event-actions`` says for itself, and with the
+        deprecated lists of ``session-termination``, each of which replaces the events mapped to
+        its action when it is set. No entry for ``ignore``. Reads the aliases as they are
+        registered, so the receiver calls it once the ``event-aliases`` are.
+
+        Raises:
+            UnknownEventTypeError: a key of ``event-actions`` is no event type.
+        """
+        from .action import IGNORE, LOGOUT_USER, TERMINATE_SESSION, resolve_action_names
+
+        resolved = resolve_action_names({**DEFAULT_EVENT_ACTIONS, **self.event_actions})
+        user_event_types = self.session_termination.user_event_types
+        if user_event_types:
+            resolved = {uri: action for uri, action in resolved.items() if action != LOGOUT_USER}
+            for event_type in user_event_types:
+                resolved[event_types.resolve(event_type)] = LOGOUT_USER
+        session_event_types = self.session_termination.session_event_types
+        if session_event_types:
+            resolved = {uri: action for uri, action in resolved.items() if action != TERMINATE_SESSION}
+            # an event type of both lists did both until 0.9.0, which ended all sessions of the
+            # user: the list of sessions does not take that away from an event that logs the
+            # user out, by a list or by its default
+            for event_type in session_event_types:
+                uri = event_types.resolve(event_type)
+                if resolved.get(uri) != LOGOUT_USER:
+                    resolved[uri] = TERMINATE_SESSION
+        return {uri: action for uri, action in resolved.items() if action != IGNORE}
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any], *, strict: bool = True) -> ReceiverConfig:
@@ -925,6 +974,13 @@ class ReceiverConfig(TransmitterConfig):
                 event_types.check_alias(alias, uri)
             except ValueError as error:
                 failures.append(f"{CONFIGURATION_SECTION}.event-aliases.{alias}: {error}")
+        for event_type in self.event_actions:
+            if not _names_event_type(event_type, self.event_aliases):
+                # a mapping for nothing, without anybody noticing
+                failures.append(
+                    f"{CONFIGURATION_SECTION}.event-actions.{event_type}: is no event type: neither the URI of one "
+                    "nor an alias"
+                )
         if self.http.timeout <= timedelta(0):
             failures.append(f"{CONFIGURATION_SECTION}.http.timeout: must be positive")
         if self.http.max_response_size <= 0:
@@ -1009,6 +1065,12 @@ def _names_events(name: str, event_aliases: Mapping[str, str]) -> bool:
     not registered yet when the configuration is validated."""
     if EventFamily.of_name(name) is not None or name.endswith(("/", ":")):
         return True
+    return _names_event_type(name, event_aliases)
+
+
+def _names_event_type(name: str, event_aliases: Mapping[str, str]) -> bool:
+    """Whether a name is an event type by URI or by alias in any case, an alias of the
+    configuration included."""
     if event_types.resolve_name(name) is not None:
         return True
     return sum(1 for alias in event_aliases if alias.lower() == name.lower()) == 1

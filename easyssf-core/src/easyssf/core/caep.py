@@ -13,6 +13,7 @@ from typing import Any, Final
 
 from . import event_types
 from .claims import Claims, event_timestamp, object_member, string_member, strings
+from .event import EventMembers
 from .event_types import EventTypes
 from .token import EventToken
 
@@ -82,7 +83,7 @@ KNOWN: Final[tuple[tuple[Kind, str], ...]] = (
 """The known kinds and their event type URIs, in the order of the specification."""
 
 
-class Event:
+class Event(EventMembers):
     """A CAEP 1.0 event of a SET, with typed access to the claims every CAEP event may carry
     (section 2) and to the event-specific claims of section 3. An accessor returns ``""`` (or an
     empty collection, or ``None``) when the claim is absent, whether because the transmitter left

@@ -14,6 +14,7 @@ from .claims import (
     strings,
 )
 from .delivery import POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode
+from .event import Event, GenericEvent, InitiatingEntity, StreamEvent, events_of
 from .event_types import EventFamily, EventTypes
 from .metadata import SPEC_VERSION_1_0, TransmitterMetadata
 from .stream import StreamConfiguration, StreamStatus, StreamStatusValue
@@ -29,13 +30,17 @@ __all__ = [
     "Claims",
     "DeliveryMethod",
     "ErrorCode",
+    "Event",
     "EventFamily",
     "EventToken",
     "EventTypes",
     "Format",
+    "GenericEvent",
+    "InitiatingEntity",
     "Member",
     "SetBuilder",
     "StreamConfiguration",
+    "StreamEvent",
     "StreamStatus",
     "StreamStatusValue",
     "Subject",
@@ -47,6 +52,7 @@ __all__ = [
     "caep",
     "event_timestamp",
     "event_types",
+    "events_of",
     "new_jti",
     "new_set",
     "object_member",

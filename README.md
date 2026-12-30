@@ -190,6 +190,13 @@ fails to start, the ones started before it are stopped again and `start()` can b
 handlers may be `async def` or plain functions (which run in a worker thread), or objects with an
 `async handle(context)` method; `for_event` filters by event type, alias or URI.
 
+`context.events()` gives the events of a SET as the types of their families (`caep.Event`,
+`risc.Event`, `scim.Event`, `StreamEvent` for the events about the stream itself, `GenericEvent`
+for a type the library has no model of); each knows its `event_type`, `alias`, `payload` and
+`initiator`. `context.events(caep.Event)` gives those of one class, and
+`for_events(caep.Event, on_caep)` is a handler that calls `on_caep(event, context)` for each
+event of that class.
+
 To poll instead of being pushed to, and to let the receiver register its own stream:
 
 ```yaml
@@ -391,6 +398,7 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `push.delivery-endpoint-url` | | How the transmitter reaches the push endpoint, for a stream managed by the receiver. |
 | `understood-subject-members` | `user, session, device, application, tenant, org_unit, group` | The members of a complex subject the application interprets; a SET with a member the transmitter declared critical that is not listed is rejected. |
 | `event-aliases.<alias>` | | Aliases for event type URIs, e.g. `AcmeLogin: https://events.acme.example/login`, usable wherever an event type is named. Registered only after the whole configuration passed validation. |
+| `event-actions.<event>` | `CaepSessionRevoked: terminate-session`, `CaepCredentialChange: logout-user` | What an event does. To the local sessions of an application that gave the receiver a `session_terminator=`: `terminate-session` (the session it names, or all sessions of the user if it names none), `logout-user` (the session it names, if any, and all sessions of the user), `require-authentication` (the login is taken out of the session, which stays, where the terminator has `require_authentication`; the session is ended otherwise). In any application: `log` (logged with its subject), `ignore`, or the name of an `EventAction` given as `Receiver(event_actions=...)`. An action for sessions that the configuration maps an event to is not applied where there is no session terminator, and a warning says so at the start. An action says what the mapping does and nothing of the other handlers: tokens are revoked on `CaepSessionRevoked` whatever the event is mapped to. Entries add to the defaults. The event is named by its alias or URI; an alias is found whatever its case is, so a key read from an environment variable (`caepsessionrevoked: ignore`) works, and such an entry goes before one that writes the alias as it is. A key that is no event type and an action nobody has fail the start. |
 | `http.timeout` | `5s` | Timeout per call to the transmitter; a long poll waits its hold time plus a margin regardless. |
 | `http.user-agent` | | `User-Agent` header for calls to the transmitter. |
 | `http.max-response-size` | `4MB` | Largest response body accepted from the transmitter (metadata, JWK Set, token, stream configurations, poll responses); a larger one fails the call as if the transmitter were unavailable. |
@@ -406,8 +414,8 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `revocation.user-event-types` | | Events that revoke all tokens of the user they name issued up to the event, also when the subject names a session as well (a subject that only names a session revokes that); `CaepCredentialChange` or `RiscAccountDisabled` for instance. |
 | `revocation.ttl` | `24h` | How long a revocation is remembered; at least the longest access token or cookie lifetime, or a revoked token is accepted again once the revocation is forgotten. |
 | `session-termination.enabled` | `true` | End server-side sessions through the `session_terminator=` given to `Receiver`. |
-| `session-termination.session-event-types` | `CaepSessionRevoked` | Events that terminate the session (or user sessions) of their subject. |
-| `session-termination.user-event-types` | `CaepCredentialChange` | Events that terminate all sessions of their subject's user. |
+| `session-termination.session-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. Events that terminate the session (or user sessions) of their subject; if set, it replaces the events mapped to `terminate-session`. An event that logs the user out, by `user-event-types` or by its default (`CaepCredentialChange`), keeps doing that. |
+| `session-termination.user-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. Events that terminate all sessions of their subject's user; if set, it replaces the events mapped to `logout-user`. |
 | `session-termination.scim-attribute-claims.<attribute>` | `externalId: sub`, `id: sub`, `userName: preferred_username` | Attributes of the `scim` subject of a SCIM Event and the claim of the logged-in user each is compared with. |
 | `data.enabled` | `true` | Keep the state in the database once the database stores are in use (`easyssf-receiver-sqlalchemy`, planned). |
 | `data.initialize-schema` | `embedded` | When to create missing tables: `embedded` (SQLite), `always` or `never`. |
@@ -525,9 +533,29 @@ issuer is not ended. Pass them on: with `subject_matches`, which matches whateve
 transmitter ends the sessions of the users of another identity provider. A terminator that takes
 the subject only, as before 0.9.0, is refused with a `TypeError` when the receiver is built.
 
-`easyssf.receiver.session-termination` says which events end which sessions (`CaepSessionRevoked`
-ends the session named, `CaepCredentialChange` all sessions of the user) and how a `scim` subject
-is matched (`externalId` and `id` with `sub`, `userName` with `preferred_username` by default).
+`easyssf.receiver.event-actions` says which events do what to the sessions: by default
+`CaepSessionRevoked` ends the session named (`terminate-session`) and `CaepCredentialChange` the
+session named, if any, and all sessions of the user (`logout-user`), for which the terminator is
+called twice. `require-authentication` takes the login out of a session and keeps the session: a
+terminator that also has `async require_authentication(subject, issuers)`
+(`SessionReauthenticator`) is asked to, one that has not ends the session, so that nobody stays
+logged in who should not. `easyssf.receiver.session-termination` says how a `scim` subject is
+matched (`externalId` and `id` with `sub`, `userName` with `preferred_username` by default).
+
+An action of your own is an object with a `name` and `apply(event, context)`, sync or async,
+given as `Receiver(event_actions=[...])` and mapped by its name; one with the name of an action
+of the receiver replaces it:
+
+```python
+class LockAccount:
+    name = "lock-account"
+
+    async def apply(self, event, context):
+        await accounts.lock(context.subject_for(event.event_type))
+
+
+receiver = Receiver(config, event_actions=[LockAccount()])  # event-actions: {RiscAccountDisabled: lock-account}
+```
 
 ### Sharing state between instances
 

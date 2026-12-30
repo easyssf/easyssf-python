@@ -17,6 +17,17 @@ import httpx
 
 from easyssf.core import MEMBERS, DeliveryMethod, EventToken, StreamConfiguration, event_types
 
+from .action import (
+    LOG,
+    LOGOUT_USER,
+    REQUIRE_AUTHENTICATION,
+    SESSION_ACTIONS,
+    TERMINATE_SESSION,
+    EventAction,
+    EventActionHandler,
+    LoggingEventAction,
+    UnknownEventTypeError,
+)
 from .authorizer import (
     Authorizer,
     Authorizers,
@@ -35,6 +46,7 @@ from .clientauth import (
 from .config import (
     CLIENT_ASSERTION,
     CONFIGURATION_SECTION,
+    DEFAULT_EVENT_ACTIONS,
     DEFAULT_TRANSMITTER_NAME,
     PRIVATE_KEY_JWT,
     PUSH_ENDPOINTS_PER_TRANSMITTER,
@@ -68,7 +80,6 @@ from .revocation import (
     TokenRevocationStore,
 )
 from .session import (
-    DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES,
     SessionTerminationHandler,
     SessionTerminator,
     SessionTerminatorCallable,
@@ -176,6 +187,10 @@ class Receiver:
             callable.
         transmitter_customizers: replace parts of any transmitter before the receiver is
             assembled, see :data:`TransmitterCustomizer`.
+        event_actions: the actions of the application that ``event-actions`` maps event types
+            to by their name. One with the name of an action of the receiver
+            (``terminate-session``, ``logout-user``, ``require-authentication``, ``log``)
+            replaces it.
         policies: what the application demands of a verified SET, of every transmitter, asked
             after the policy of the configuration (``set-validation.max-age`` and
             ``event-max-age``). They are given to the verifier each transmitter has in the end,
@@ -203,6 +218,7 @@ class Receiver:
         client_assertion_provider: ClientAssertionProvider | ClientAssertionCallable | None = None,
         transmitter_customizers: Sequence[TransmitterCustomizer] = (),
         policies: Sequence[SetPolicy] = (),
+        event_actions: Sequence[EventAction] = (),
         logger: logging.Logger | None = None,
     ) -> None:
         if not config.enabled:
@@ -281,17 +297,7 @@ class Receiver:
                     self._log,
                 )
             )
-        if config.session_termination.enabled and session_terminator is not None:
-            self._processor.add_handler(
-                SessionTerminationHandler(
-                    session_terminator,
-                    _non_empty(config.session_termination.session_event_types, DEFAULT_SESSION_EVENT_TYPES),
-                    _non_empty(
-                        config.session_termination.user_event_types, DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES
-                    ),
-                    self._log,
-                )
-            )
+        self._add_event_action_handlers(config, session_terminator, event_actions)
         self._processor.add_handler(*handlers)
 
         all_transmitters = config.all_transmitters()
@@ -328,6 +334,72 @@ class Receiver:
         if name == DEFAULT_TRANSMITTER_NAME:
             return issuer
         return f"'{name}' ({issuer})"
+
+    def _add_event_action_handlers(
+        self,
+        config: ReceiverConfig,
+        session_terminator: SessionTerminator | SessionTerminatorCallable | None,
+        event_actions: Sequence[EventAction],
+    ) -> None:
+        """Adds the handlers that do what ``event-actions`` maps the event types to: the one for
+        the sessions, where the application gave a terminator, and the one for the actions of
+        the application and ``log``."""
+        try:
+            by_event_type = config.resolved_event_actions()
+        except UnknownEventTypeError as error:
+            raise ConfigurationError([f"{CONFIGURATION_SECTION}.event-actions.{error.event_type}: {error}"]) from error
+        by_name: dict[str, EventAction] = {}
+        for action in event_actions:
+            by_name.setdefault(action.name, action)
+        known = sorted({*by_name, *SESSION_ACTIONS, LOG})
+        by_name.setdefault(LOG, LoggingEventAction(self._log))
+
+        def event_types_of(name: str) -> list[str]:
+            # an action of the application under the name of one for sessions replaces it
+            if name in by_name:
+                return []
+            return [event_type for event_type, action in by_event_type.items() if action == name]
+
+        ends_sessions = config.session_termination.enabled and session_terminator is not None
+        if ends_sessions:
+            assert session_terminator is not None
+            self._processor.add_handler(
+                SessionTerminationHandler(
+                    session_terminator,
+                    event_types_of(TERMINATE_SESSION),
+                    event_types_of(LOGOUT_USER),
+                    self._log,
+                    reauthentication_event_types=event_types_of(REQUIRE_AUTHENTICATION),
+                )
+            )
+        mapped: dict[str, EventAction] = {}
+        defaults = {event_types.resolve(event_type): name for event_type, name in DEFAULT_EVENT_ACTIONS.items()}
+        for event_type, name in by_event_type.items():
+            named = by_name.get(name)
+            if named is not None:
+                mapped[event_type] = named
+            elif name not in known:
+                raise ConfigurationError(
+                    [
+                        f"{CONFIGURATION_SECTION}.event-actions.{event_types.alias_of(event_type)}: There is no "
+                        f"action '{name}'. Known are {', '.join(known)}; an application adds one with "
+                        "Receiver(event_actions=...)"
+                    ]
+                )
+            elif not ends_sessions and defaults.get(event_type) != name:
+                # not for the defaults, which every application has: for what the configuration
+                # says itself
+                self._log.warning(
+                    "%s.event-actions maps %s to '%s', which is an action for the sessions of an application that "
+                    "gave the receiver a session terminator: there is none here, so the action is not applied. "
+                    "What other handlers do with the event is not changed by this. Map it to 'log', to an action "
+                    "of the application, or to 'ignore'",
+                    CONFIGURATION_SECTION,
+                    event_types.alias_of(event_type),
+                    name,
+                )
+        if mapped:
+            self._processor.add_handler(EventActionHandler(mapped))
 
     def _max_age_policies(self, config: TransmitterConfig) -> list[SetPolicy]:
         """The policy for the age of a SET the configuration of a transmitter asks for, none if

@@ -7,7 +7,18 @@ from typing import Any
 
 import pytest
 
-from easyssf.core import Claims, DeliveryMethod, EventToken, EventTypes
+from easyssf.core import (
+    Claims,
+    DeliveryMethod,
+    Event,
+    EventToken,
+    EventTypes,
+    GenericEvent,
+    InitiatingEntity,
+    StreamEvent,
+    caep,
+    risc,
+)
 from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.receiver import (
     ConfigurationError,
@@ -23,6 +34,7 @@ from easyssf.receiver import (
     TransmitterUnavailableError,
     as_handler,
     for_event,
+    for_events,
     handler_name,
     system_clock,
 )
@@ -315,3 +327,89 @@ def test_transmitter_is_responsible_for_its_own_issuer_and_those_it_was_given():
     assert given.is_subject_issuer(idp)
     assert not own.is_subject_issuer(idp)
     assert not own.is_subject_issuer("")
+
+
+VENDOR = "https://schemas.example.org/event-type/widget-replaced"
+
+
+def test_events_are_of_the_type_of_their_family():
+    c = context(
+        set_with(
+            {
+                EventTypes.CAEP_SESSION_REVOKED: {"initiating_entity": "admin"},
+                EventTypes.RISC_ACCOUNT_DISABLED: {"reason": "hijacking"},
+                EventTypes.SSF_STREAM_VERIFICATION: {"state": "abc"},
+                VENDOR: {"widget": "w-1", "initiating_entity": "robot"},
+            }
+        )
+    )
+    events = c.events()
+    assert [event.event_type for event in events] == [
+        EventTypes.CAEP_SESSION_REVOKED,
+        EventTypes.RISC_ACCOUNT_DISABLED,
+        EventTypes.SSF_STREAM_VERIFICATION,
+        VENDOR,
+    ]
+    assert isinstance(events[0], caep.Event) and isinstance(events[1], risc.Event)
+    assert isinstance(events[2], StreamEvent)
+    # an event type without a model is still an event
+    assert isinstance(events[3], GenericEvent) and events[3].payload["widget"] == "w-1"
+    assert all(isinstance(event, Event) for event in events)
+    # what all have in common
+    assert [event.alias for event in events] == [
+        "CaepSessionRevoked",
+        "RiscAccountDisabled",
+        "SsfStreamVerification",
+        "",
+    ]
+    assert events[0].initiator is InitiatingEntity.ADMIN
+    assert events[1].initiator is None
+    assert events[3].initiator is None, "a transmitter may send what CAEP does not define"
+
+    (session_revoked,) = c.events(caep.Event)
+    assert session_revoked.initiating_entity == "admin"
+    (verification,) = c.events(StreamEvent)
+    assert verification.is_verification and verification.state == "abc"
+    assert len(c.events(GenericEvent)) == 1
+    assert len(c.events(Event)) == 4  # type: ignore[type-abstract]
+    assert context(set_with({VENDOR: {}})).events(caep.Event) == []
+
+
+def test_stream_events_are_made_and_read():
+    assert StreamEvent.verification("s").payload == {"state": "s"}
+    assert StreamEvent.verification().payload == {}
+    updated = StreamEvent.updated("paused", "maintenance")
+    assert updated.is_updated and updated.status == "paused" and updated.reason == "maintenance"
+    assert StreamEvent.updated("enabled").payload == {"status": "enabled"}
+    with pytest.raises(ValueError, match="verification or the stream updated"):
+        StreamEvent(EventTypes.CAEP_SESSION_REVOKED)
+    assert GenericEvent.of("CaepSessionRevoked").event_type == EventTypes.CAEP_SESSION_REVOKED
+    with pytest.raises(ValueError, match="empty"):
+        GenericEvent(" ")
+
+
+async def test_typed_handler_is_called_for_every_event_of_its_type_and_for_no_other():
+    handled: list[str] = []
+
+    async def on_caep(event: caep.Event, c: EventContext) -> None:
+        handled.append(f"{event.alias} of {c.idempotency_key}")
+
+    handler = for_events(caep.Event, on_caep)
+    events = {
+        EventTypes.CAEP_SESSION_REVOKED: {},
+        EventTypes.CAEP_CREDENTIAL_CHANGE: {},
+        EventTypes.RISC_ACCOUNT_DISABLED: {},
+    }
+    await handler.handle(context(set_with(events)))
+    assert handled == ["CaepSessionRevoked of https://t.example::1", "CaepCredentialChange of https://t.example::1"]
+    handled.clear()
+    await handler.handle(context(set_with({EventTypes.RISC_ACCOUNT_DISABLED: {}})))
+    assert handled == []
+    assert "caep.Event" in handler_name(handler) and "on_caep" in handler_name(handler)
+
+    # a sync function runs in a worker thread
+    threads: list[str] = []
+    await for_events(risc.Event, lambda event, c: threads.append(threading.current_thread().name)).handle(
+        context(set_with(events))
+    )
+    assert len(threads) == 1 and threads[0] != threading.main_thread().name

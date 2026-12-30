@@ -12,6 +12,7 @@ from typing import Final
 
 from . import event_types
 from .claims import Claims, event_timestamp, object_member, string_member
+from .event import EventMembers
 from .event_types import EventTypes
 from .token import EventToken
 
@@ -107,7 +108,7 @@ KNOWN: Final[tuple[tuple[Kind, str], ...]] = (
 """The known kinds and their event type URIs, in the order of the specification."""
 
 
-class Event:
+class Event(EventMembers):
     """A RISC 1.0 event of a SET, with typed access to the few attributes RISC defines. Most RISC
     events have no attributes; :attr:`payload` is the event as received for anything else.
 

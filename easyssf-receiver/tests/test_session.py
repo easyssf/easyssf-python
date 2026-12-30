@@ -7,7 +7,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from easyssf.core import Claims, DeliveryMethod, EventToken, Subject
+from easyssf.core import Claims, DeliveryMethod, EventToken, EventTypes, Subject
 from easyssf.core.subjects import aliases, complex_members, complex_subject, did, email, iss_sub, opaque, phone_number
 from easyssf.core.subjects import scim as scim_subject
 from easyssf.receiver.event import EventContext, Handler
@@ -89,11 +89,99 @@ async def test_session_event_terminates_the_session_named():
 async def test_user_event_terminates_all_sessions_of_the_user():
     transmitter = TestTransmitter()
     sessions = Sessions()
+    assert await login_and_handle(transmitter, sessions, "CaepCredentialChange", iss_sub(IDP, "alice")) == 2
+    assert len(sessions.terminated) == 1
+    assert sessions.terminated[0].session_id == "" and sessions.terminated[0].sub == "alice"
+
+
+async def test_user_event_that_names_a_session_terminates_that_session_and_all_sessions_of_the_user():
+    # the session by itself: a receiver that does not find the user of the event in it would
+    # otherwise leave open the one session the transmitter names
+    transmitter = TestTransmitter()
+    sessions = Sessions()
     terminated = await login_and_handle(
         transmitter, sessions, "CaepCredentialChange", complex_subject(iss_sub(IDP, "alice"), opaque("s1"))
     )
-    assert terminated == 2, "the session of the event is ignored, the user is widened"
-    assert sessions.terminated[0].session_id == ""
+    assert terminated == 2
+    assert len(sessions.terminated) == 2
+    assert sessions.terminated[0].session_id == "s1"
+    assert sessions.terminated[1].session_id == "" and sessions.terminated[1].sub == "alice"
+
+
+async def test_user_event_that_names_a_session_and_no_user_terminates_that_session():
+    # nothing says whose session it is: ending no session would leave open the one the
+    # transmitter revoked
+    transmitter = TestTransmitter()
+    sessions = Sessions()
+    await login_and_handle(transmitter, sessions, "CaepCredentialChange", complex_subject(session=opaque("s1")))
+    assert len(sessions.terminated) == 1
+    assert sessions.terminated[0].session_id == "s1" and not sessions.terminated[0].has_user
+
+
+async def test_event_type_of_both_lists_terminates_the_session_and_the_sessions_of_the_user_once_each():
+    transmitter = TestTransmitter()
+    sessions = Sessions()
+    both = SessionTerminationHandler(sessions, ["CaepSessionRevoked"], ["CaepSessionRevoked"])
+    # the session, where nothing says whose it is
+    await both.handle(context(transmitter.set_claims("CaepSessionRevoked", complex_subject(session=opaque("s1")))))
+    assert [s.session_id for s in sessions.terminated] == ["s1"]
+    # the session and all sessions of the user, as until 0.9.0
+    sessions.terminated = []
+    await both.handle(
+        context(transmitter.set_claims("CaepSessionRevoked", complex_subject(iss_sub(IDP, "alice"), opaque("s1"))))
+    )
+    assert [s.session_id for s in sessions.terminated] == ["s1", ""]
+    assert sessions.terminated[1].sub == "alice"
+
+
+async def test_event_that_is_only_logged_ends_no_session(caplog: pytest.LogCaptureFixture):
+    transmitter = TestTransmitter()
+    sessions = Sessions()
+    handler = SessionTerminationHandler(sessions, [], [], logged_event_types=["CaepSessionRevoked"])
+    with caplog.at_level("INFO", logger="easyssf.receiver.session"):
+        await handler.handle(context(transmitter.set_claims("CaepSessionRevoked", iss_sub(IDP, "alice"))))
+    assert sessions.terminated == []
+    assert "logged" in caplog.text
+
+
+class Reauthenticating(Sessions):
+    """A terminator that can take the login out of a session."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked: list[Subject] = []
+
+    async def require_authentication(self, subject: Subject, issuers: Sequence[str]) -> int:
+        self.asked.append(subject)
+        return 1
+
+
+async def test_event_that_asks_for_a_new_login_is_not_acted_on_for_a_subject_of_another_issuer():
+    transmitter = TestTransmitter()
+    sessions = Reauthenticating()
+    handler = SessionTerminationHandler(sessions, [], [], reauthentication_event_types=["CaepCredentialChange"])
+    await handler.handle(
+        context(transmitter.set_claims("CaepCredentialChange", iss_sub("https://other.example", "alice")))
+    )
+    assert sessions.asked == [] and sessions.terminated == []
+
+
+async def test_event_that_asks_for_a_new_login_ends_no_session():
+    transmitter = TestTransmitter()
+    sessions = Reauthenticating()
+    handler = SessionTerminationHandler(sessions, [], [], reauthentication_event_types=["CaepCredentialChange"])
+    assert handler.reauthentication_event_types == (EventTypes.CAEP_CREDENTIAL_CHANGE,)
+    await handler.handle(context(transmitter.set_claims("CaepCredentialChange", iss_sub(IDP, "alice"))))
+    assert len(sessions.asked) == 1 and sessions.terminated == []
+
+
+async def test_terminator_that_cannot_take_the_login_out_of_a_session_ends_it():
+    transmitter = TestTransmitter()
+    sessions = Sessions()
+    handler = SessionTerminationHandler(sessions, [], [], reauthentication_event_types=["CaepCredentialChange"])
+    await handler.handle(context(transmitter.set_claims("CaepCredentialChange", iss_sub(IDP, "alice"))))
+    # nobody stays logged in who should not
+    assert len(sessions.terminated) == 1
 
 
 async def test_scim_deactivate_and_delete_terminate_the_sessions_of_the_resource():

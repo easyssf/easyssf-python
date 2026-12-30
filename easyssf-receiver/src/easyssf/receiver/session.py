@@ -22,6 +22,7 @@ from .revocation import DEFAULT_SESSION_EVENT_TYPES, resolve_event_types
 __all__ = [
     "DEFAULT_SCIM_ATTRIBUTE_CLAIMS",
     "DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES",
+    "SessionReauthenticator",
     "SessionTerminationHandler",
     "SessionTerminator",
     "SessionTerminatorCallable",
@@ -57,6 +58,22 @@ class SessionTerminator(Protocol):
         an email address or a session identifier for instance, otherwise ends the sessions of a
         user of another issuer as well. :func:`subject_matches_within` matches within issuers.
         """
+        ...
+
+
+@runtime_checkable
+class SessionReauthenticator(Protocol):
+    """Implemented by a :class:`SessionTerminator` that can take the login out of a session
+    without ending it, for the action ``require-authentication``. A terminator that does not
+    implement it ends the sessions instead, which is the safe answer of one that cannot: nobody
+    stays logged in who should not."""
+
+    async def require_authentication(self, subject: Subject, issuers: Sequence[str]) -> int:
+        """Makes the user of the sessions that belong to the subject log in again, without ending
+        their sessions: the session with the subject's session identifier if it has one, otherwise
+        all sessions of its user, among those of users of the given issuers. What a session holds
+        besides the login stays, a cart or a form that was begun; the next request finds nobody
+        logged in. Returns the number of sessions whose user has to log in again."""
         ...
 
 
@@ -141,7 +158,13 @@ class SessionTerminationHandler:
 
     Session events (by default CAEP session-revoked) terminate the session named by the event, or
     all sessions of its user if it names no session. User events (by default CAEP
-    credential-change) always terminate all sessions of the user.
+    credential-change) terminate the session the event names, if any, by itself, and then all
+    sessions of the user: the session is ended whether or not the terminator finds the user of
+    the event in it, and it is all there is to end for an event that names no user. The
+    terminator is called twice for such an event. An event type of both lists is a user event.
+    Reauthentication events make the user of the session log in again without ending it, where
+    the terminator is a :class:`SessionReauthenticator`, and end it otherwise. Logged events are
+    logged with their subject and change nothing.
 
     Only sessions of users of the issuers the transmitter is responsible for are terminated
     (:attr:`EventContext.subject_issuers <easyssf.receiver.event.EventContext.subject_issuers>`):
@@ -157,6 +180,11 @@ class SessionTerminationHandler:
         user_event_types: the event types (alias or URI) that terminate all sessions of the user;
             :data:`DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES` if ``None``, none if empty.
         logger: the logger, ``easyssf.receiver.session`` by default.
+        reauthentication_event_types: the event types (alias or URI) that make the user of the
+            session their subject names log in again, or of all sessions of its user if it names
+            none, without ending the sessions; none by default.
+        logged_event_types: the event types (alias or URI) that are logged with their subject and
+            change nothing, to see what a transmitter sends before acting on it; none by default.
     """
 
     def __init__(
@@ -165,6 +193,9 @@ class SessionTerminationHandler:
         session_event_types: Sequence[str] | None = None,
         user_event_types: Sequence[str] | None = None,
         logger: logging.Logger | None = None,
+        *,
+        reauthentication_event_types: Sequence[str] = (),
+        logged_event_types: Sequence[str] = (),
     ) -> None:
         self._terminator = as_session_terminator(terminator)
         self._session_event_types = resolve_event_types(
@@ -173,7 +204,19 @@ class SessionTerminationHandler:
         self._user_event_types = resolve_event_types(
             DEFAULT_SESSION_TERMINATION_USER_EVENT_TYPES if user_event_types is None else user_event_types
         )
+        self._reauthentication_event_types = resolve_event_types(reauthentication_event_types)
+        self._logged_event_types = resolve_event_types(logged_event_types)
         self._log = logger if logger is not None else _logger
+
+    @property
+    def reauthentication_event_types(self) -> tuple[str, ...]:
+        """The event type URIs that make the user of a session log in again."""
+        return self._reauthentication_event_types
+
+    @property
+    def logged_event_types(self) -> tuple[str, ...]:
+        """The event type URIs that are only logged."""
+        return self._logged_event_types
 
     @property
     def session_event_types(self) -> tuple[str, ...]:
@@ -188,13 +231,35 @@ class SessionTerminationHandler:
     async def handle(self, context: EventContext) -> None:
         """Terminates the sessions of the subjects of the session and user events of the SET."""
         for event_type in self._session_event_types:
-            if context.has_event(event_type):
-                await self._terminate(context, event_type, context.subject_for(event_type))
+            # an event type of both lists ends the session it names and the sessions of the
+            # user, both below
+            if event_type not in self._user_event_types and context.has_event(event_type):
+                await self._apply(context, event_type, context.subject_for(event_type), False)
         for event_type in self._user_event_types:
             if context.has_event(event_type):
-                await self._terminate(context, event_type, context.subject_for(event_type).without_session())
+                subject = context.subject_for(event_type)
+                # the session the event names first, by itself: it is ended whether or not the
+                # receiver finds the user of the event in it, and it is all there is to end for
+                # an event that names no user
+                if subject.session is not None:
+                    await self._apply(context, event_type, subject, False)
+                if subject.has_user or subject.session is None:
+                    await self._apply(context, event_type, subject.without_session(), False)
+        for event_type in self._reauthentication_event_types:
+            if context.has_event(event_type):
+                await self._apply(context, event_type, context.subject_for(event_type), True)
+        for event_type in self._logged_event_types:
+            if context.has_event(event_type):
+                self._log.info(
+                    "event logged, no session was ended",
+                    extra={
+                        "event": event_types.alias_of(event_type),
+                        "jti": context.event_token.jti,
+                        "subject": describe_subject(context.subject_for(event_type)),
+                    },
+                )
 
-    async def _terminate(self, context: EventContext, event_type: str, subject: Subject) -> None:
+    async def _apply(self, context: EventContext, event_type: str, subject: Subject, reauthenticate: bool) -> None:
         alias = event_types.alias_of(event_type)
         if subject.is_empty:
             self._log.warning(
@@ -215,6 +280,13 @@ class SessionTerminationHandler:
                     "issuer": issuer,
                     "transmitter": context.event_token.issuer,
                 },
+            )
+            return
+        if reauthenticate and isinstance(self._terminator, SessionReauthenticator):
+            sessions = await self._terminator.require_authentication(subject, context.subject_issuers)
+            self._log.info(
+                "session(s) have to log in again",
+                extra={"event": alias, "sessions": sessions, "subject": describe_subject(subject)},
             )
             return
         terminated = await self._terminator.terminate_sessions(subject, context.subject_issuers)

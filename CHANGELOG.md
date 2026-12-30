@@ -48,6 +48,30 @@ All notable changes to this project are documented in this file. The format foll
 - `event_types.resolve_name` finds the event type a configuration names: a URI, an alias, or an
   alias in another case if exactly one alias is written that way, as an environment variable has
   it, and `None` for a name that is no event type.
+- `easyssf.receiver.event-actions` maps an event type to what it does. To the local sessions of
+  an application that gave the receiver a session terminator: `terminate-session`, `logout-user`
+  or `require-authentication`. In any application, one that is a resource server only as well:
+  `log` (`LoggingEventAction`), `ignore`, or the name of an action of the application, an
+  `EventAction` given as `Receiver(event_actions=...)`. An action for sessions is not applied
+  where there is no terminator; the receiver warns of such an entry at the start, unless it is
+  one of the two defaults. Other handlers see the event whatever it is mapped to. The keys are
+  read with `event_types.resolve_name`, so a key in another case, as an environment variable has
+  it, takes a default away, and a key that is no event type fails the start, as an action nobody
+  has does. `require-authentication` takes the login out of a session and keeps the session, for
+  a terminator that has `require_authentication` (`SessionReauthenticator`); one that has not
+  ends the session. It replaces the two lists `session-termination.session-event-types` and
+  `user-event-types`, which are deprecated, still work, and are removed in 0.11.0: a list that is
+  set replaces the events mapped to its action. `EventAction`, `EventActionHandler` and
+  `resolve_action_names` (`easyssf.receiver.action`) are there for an integration of its own, and
+  `SessionTerminationHandler` takes `reauthentication_event_types` and `logged_event_types`.
+- `Event` in `easyssf.core` is what the events of all families have in common: `event_type`,
+  `alias`, `payload` and `initiator`, the `initiating_entity` as `InitiatingEntity`. `caep.Event`,
+  `risc.Event` and `scim.Event` satisfy it, and there are two new ones: `StreamEvent` for the
+  verification and the stream updated event, and `GenericEvent` for event types easyssf has no
+  model of. `events_of(token)` gives the events of a SET as the types of their families.
+- `EventContext.events()` gives the events of a SET that way, `events(caep.Event)` those of one
+  class, and `for_events(kind, handler)` makes a handler that is called with each event of a
+  class and the context of its SET (`TypedEventHandler`).
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
@@ -55,6 +79,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- An event that logs the user out (`logout-user`, `CaepCredentialChange` by default) and names a
+  session ends that session by itself, and then the sessions of the user if it names one: until
+  now the session stayed open where the event named no user, or where the terminator did not find
+  the user in it. A `SessionTerminator` is called twice for such an event. An event type of both
+  lists of a `SessionTerminationHandler` is handled as a user event, once.
 - A SET that holds text that is not Unicode, an escaped surrogate without its pair such as
   `"\uD800"` (RFC 8259, section 8.2), in its header or anywhere in its claims, is rejected as
   `invalid_request`. `json.loads` passes such text on, so it was accepted before, and a `jti`

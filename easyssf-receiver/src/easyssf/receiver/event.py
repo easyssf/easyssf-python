@@ -7,9 +7,19 @@ import functools
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime
-from typing import Any, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, overload, runtime_checkable
 
-from easyssf.core import Claims, DeliveryMethod, EventToken, Subject, event_timestamp, event_types, object_member
+from easyssf.core import (
+    Claims,
+    DeliveryMethod,
+    Event,
+    EventToken,
+    Subject,
+    event_timestamp,
+    event_types,
+    events_of,
+    object_member,
+)
 
 from ._threads import run_in_thread
 
@@ -18,10 +28,16 @@ __all__ = [
     "Handler",
     "HandlerCallable",
     "HandlerFunc",
+    "TypedEventCallable",
+    "TypedEventHandler",
     "as_handler",
     "for_event",
+    "for_events",
     "handler_name",
 ]
+
+
+_E = TypeVar("_E")
 
 
 class EventContext:
@@ -36,7 +52,7 @@ class EventContext:
             own, see :attr:`subject_issuers`; none by default.
     """
 
-    __slots__ = ("_delivery", "_subject", "_subject_issuers", "_token")
+    __slots__ = ("_delivery", "_events", "_subject", "_subject_issuers", "_token")
 
     def __init__(
         self, token: EventToken, delivery: DeliveryMethod, subject_issuers: Iterable[str] | None = None
@@ -49,6 +65,7 @@ class EventContext:
             if issuer.strip() and issuer not in issuers:
                 issuers.append(issuer)
         self._subject_issuers = tuple(issuers)
+        self._events: tuple[Event, ...] | None = None
 
     @property
     def event_token(self) -> EventToken:
@@ -85,6 +102,30 @@ class EventContext:
     def event_types(self) -> list[str]:
         """The event type URIs contained in the SET, in the order received."""
         return list(self._token.events)
+
+    @overload
+    def events(self) -> list[Event]: ...
+
+    @overload
+    def events(self, kind: type[_E]) -> list[_E]: ...
+
+    def events(self, kind: type[Any] | None = None) -> list[Any]:
+        """The events of the SET, each as the type of its family: :class:`easyssf.core.caep.Event`,
+        :class:`easyssf.core.risc.Event`, :class:`easyssf.core.scim.Event`,
+        :class:`~easyssf.core.StreamEvent` for the events about the stream itself, and
+        :class:`~easyssf.core.GenericEvent` for an event type that has no model here. An event
+        knows its type, alias and payload, and has the accessors of its family; its subject is
+        :meth:`subject_for` of its type. In the order of the SET, which is one event in most
+        cases.
+
+        With ``kind``, the events that are of that class only: ``context.events(caep.Event)`` for
+        the CAEP events, empty if there is none.
+        """
+        if self._events is None:
+            self._events = tuple(events_of(self._token))
+        if kind is None:
+            return list(self._events)
+        return [event for event in self._events if isinstance(event, kind)]
 
     def has_event(self, alias_or_uri: str) -> bool:
         """Whether the SET contains an event of the given type, named by alias (such as
@@ -226,6 +267,55 @@ class _ForEvent:
 
     def __repr__(self) -> str:
         return self.name
+
+
+TypedEventCallable: TypeAlias = Callable[[Any, EventContext], Awaitable[None] | None]
+"""A handler of one type of event written as a function, taking the event and the context of its
+SET: ``async def`` is awaited, a sync ``def`` runs in a worker thread."""
+
+
+class TypedEventHandler:
+    """A :class:`Handler` that calls a function for each event of a SET that is of a type; what
+    :func:`for_events` returns.
+
+    Args:
+        kind: the class of the events, of a family or :class:`~easyssf.core.Event` for all.
+        func: called with each such event and the context, sync or async.
+    """
+
+    __slots__ = ("_func", "_is_async", "_kind")
+
+    def __init__(self, kind: type[Any], func: TypedEventCallable) -> None:
+        self._kind = kind
+        self._func = func
+        self._is_async = _is_coroutine_function(func)
+
+    @property
+    def name(self) -> str:
+        """The class of the events and the name of the function, for the log."""
+        kind = f"{self._kind.__module__.rsplit('.', 1)[-1]}.{self._kind.__name__}"
+        return f"for_events({kind}, {_callable_name(self._func)})"
+
+    async def handle(self, context: EventContext) -> None:
+        """Calls the function for each event of the type, in the order of the SET."""
+        for event in context.events(self._kind):
+            if self._is_async:
+                result = self._func(event, context)
+            else:
+                result = await run_in_thread(self._func, event, context)
+            if inspect.isawaitable(result):
+                await result
+
+    def __repr__(self) -> str:
+        return self.name
+
+
+def for_events(kind: type[_E], handler: Callable[[_E, EventContext], Awaitable[None] | None]) -> Handler:
+    """A handler that calls ``handler`` for each event of a SET that is of the given class, with
+    the event and the context of its SET: ``for_events(caep.Event, on_caep)`` for the CAEP events,
+    ``for_events(StreamEvent, ...)`` for the events about the stream. A sync function runs in a
+    worker thread."""
+    return TypedEventHandler(kind, handler)
 
 
 def for_event(alias_or_uri: str, handler: Handler | HandlerCallable) -> Handler:

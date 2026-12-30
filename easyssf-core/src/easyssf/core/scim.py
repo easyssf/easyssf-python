@@ -9,6 +9,7 @@ from typing import Final
 
 from . import event_types
 from .claims import Claims, object_member, string_member, strings
+from .event import EventMembers
 from .event_types import EventTypes
 from .subject import Subject, SubjectIdentifier
 from .token import EventToken
@@ -189,7 +190,7 @@ class ScimSubject:
         return f"ScimSubject({self._identifier.claims!r})"
 
 
-class Event:
+class Event(EventMembers):
     """A SCIM Event (RFC 9967) of a SET, with typed access to the common payload attributes of
     section 2.2: the resource as :attr:`data` in full mode, the modified :attr:`attributes` in
     notice mode, and the ETag :attr:`version` of the resource after the event. The ``txn`` that

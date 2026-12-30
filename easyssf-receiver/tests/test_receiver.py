@@ -13,7 +13,17 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from easyssf.core import POLL_URI, Claims, EventToken, Subject, audiences, event_types, object_member, string_member
+from easyssf.core import (
+    POLL_URI,
+    Claims,
+    Event,
+    EventToken,
+    Subject,
+    audiences,
+    event_types,
+    object_member,
+    string_member,
+)
 from easyssf.core.subjects import complex_subject, iss_sub, opaque
 from easyssf.receiver.asgi import push_endpoints_app
 from easyssf.receiver.config import (
@@ -277,6 +287,130 @@ async def test_session_terminator_is_called_for_session_events():
     assert (await receiver.push_handler.handle(SECRET, encoded_set)).status == 202
     assert len(terminated) == 1 and terminated[0].session_id == "s1", "terminated"
     assert list(within[0]) == [transmitter.issuer], "within the issuer of the transmitter"
+
+
+# easyssf.receiver.event-actions
+
+
+class EndingSessions:
+    """A session terminator that can take the login out of a session as well."""
+
+    def __init__(self) -> None:
+        self.terminated: list[Subject] = []
+        self.asked: list[Subject] = []
+
+    async def terminate_sessions(self, subject: Subject, issuers: Sequence[str]) -> int:
+        self.terminated.append(subject)
+        return 1
+
+    async def require_authentication(self, subject: Subject, issuers: Sequence[str]) -> int:
+        self.asked.append(subject)
+        return 1
+
+
+class Recorded:
+    """An action of the application."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.applied: list[str] = []
+
+    def apply(self, event: Event, context: EventContext) -> None:
+        self.applied.append(event.alias)
+
+
+async def push(receiver: Receiver, transmitter: TestTransmitter, event_type: str) -> None:
+    encoded_set = transmitter.set(event_type, complex_subject(alice(transmitter), opaque("s1")))
+    assert (await receiver.push_handler.handle(SECRET, encoded_set)).status == 202
+
+
+async def test_events_do_what_the_configuration_maps_them_to():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    # as an environment variable has the key, which takes the default away
+    config.event_actions = {
+        "caepsessionrevoked": "ignore",
+        "CaepAssuranceLevelChange": "require-authentication",
+        "RiscAccountDisabled": "LOGOUT_USER",
+        "CaepDeviceComplianceChange": "quarantine",
+    }
+    sessions = EndingSessions()
+    quarantine = Recorded("quarantine")
+    receiver = Receiver(config, http_client=transmitter.client, session_terminator=sessions, event_actions=[quarantine])
+    await push(receiver, transmitter, "CaepSessionRevoked")
+    assert sessions.terminated == [], "ignored"
+    await push(receiver, transmitter, "CaepAssuranceLevelChange")
+    assert len(sessions.asked) == 1 and sessions.terminated == [], "the login is taken out, the session stays"
+    await push(receiver, transmitter, "RiscAccountDisabled")
+    assert [s.session_id for s in sessions.terminated] == ["s1", ""], "the session, then the sessions of the user"
+    # the default that nothing was said of
+    sessions.terminated = []
+    await push(receiver, transmitter, "CaepCredentialChange")
+    assert len(sessions.terminated) == 2
+    await push(receiver, transmitter, "CaepDeviceComplianceChange")
+    assert quarantine.applied == ["CaepDeviceComplianceChange"]
+
+
+async def test_action_of_the_application_replaces_the_one_of_the_receiver_of_that_name():
+    transmitter = TestTransmitter()
+    sessions = EndingSessions()
+    own = Recorded("terminate-session")
+    receiver = Receiver(
+        push_config(transmitter), http_client=transmitter.client, session_terminator=sessions, event_actions=[own]
+    )
+    await push(receiver, transmitter, "CaepSessionRevoked")
+    assert own.applied == ["CaepSessionRevoked"] and sessions.terminated == []
+
+
+async def test_deprecated_lists_replace_the_events_mapped_to_their_action():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.session_termination.user_event_types = ["RiscAccountDisabled"]
+    config.session_termination.session_event_types = ["CaepSessionEstablished", "RiscAccountDisabled"]
+    resolved = config.resolved_event_actions()
+    assert resolved == {
+        event_types.resolve("RiscAccountDisabled"): "logout-user",  # of both lists: it keeps logging the user out
+        event_types.resolve("CaepSessionEstablished"): "terminate-session",
+    }
+    sessions = EndingSessions()
+    receiver = Receiver(config, http_client=transmitter.client, session_terminator=sessions)
+    await push(receiver, transmitter, "CaepSessionRevoked")
+    await push(receiver, transmitter, "CaepCredentialChange")
+    assert sessions.terminated == [], "the lists replace the defaults"
+    await push(receiver, transmitter, "CaepSessionEstablished")
+    assert [s.session_id for s in sessions.terminated] == ["s1"]
+
+
+def test_event_action_for_something_that_is_no_event_type_or_no_action_fails_the_start():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_aliases = {"AcmeLogin": "https://events.acme.example/login"}
+    config.event_actions = {"CaepSessionRevokd": "ignore", "acmelogin": "log"}
+    with pytest.raises(ConfigurationError) as refused:
+        Receiver(config, http_client=transmitter.client)
+    assert refused.value.failures == [
+        "easyssf.receiver.event-actions.CaepSessionRevokd: is no event type: neither the URI of one nor an alias"
+    ]
+    config.event_actions = {"CaepSessionRevoked": "lock-account"}
+    with pytest.raises(ConfigurationError, match="There is no action 'lock-account'") as refused:
+        Receiver(config, http_client=transmitter.client)
+    assert "log, logout-user, require-authentication, terminate-session" in refused.value.failures[0]
+
+
+async def test_action_for_sessions_is_not_applied_where_there_are_none_and_a_warning_says_so(
+    caplog: pytest.LogCaptureFixture,
+):
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_actions = {"RiscAccountDisabled": "logout-user", "CaepRiskLevelChange": "log"}
+    with caplog.at_level("INFO"):
+        receiver = Receiver(config, http_client=transmitter.client)
+        warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+        assert len([w for w in warnings if "event-actions maps" in w]) == 1, "not for the defaults"
+        assert "RiscAccountDisabled to 'logout-user'" in "".join(warnings)
+        # log applies in any application
+        await push(receiver, transmitter, "CaepRiskLevelChange")
+    assert "CaepRiskLevelChange event of SET" in caplog.text and "logged by the action 'log'" in caplog.text
 
 
 async def test_user_agent_is_sent_when_configured():
