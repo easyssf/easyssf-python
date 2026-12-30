@@ -24,12 +24,13 @@ from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 from joserfc import jws
 from joserfc.errors import BadSignatureError, JoseError
-from joserfc.jwk import Key, KeySet, OKPKey, RSAKey
+from joserfc.jwk import ECKey, Key, KeySet, OKPKey, RSAKey
 from joserfc.jws import JWSRegistry
 
 from easyssf.core import Claims, EventToken, SubjectCompatibilityMode, as_int, audiences, object_member, parse_claims
 from easyssf.core import string_member as _string_member
 from easyssf.core.signing import SECEVENT_JWT_TYPE
+from easyssf.core.unicode import is_unicode
 
 from .errors import Clock, ErrorCode, RejectedError, system_clock
 from .jwks import JwkSetSource
@@ -294,6 +295,14 @@ class JwtVerifier:
             raise RejectedError(
                 ErrorCode.INVALID_REQUEST, f"The payload of the SET is not a JSON object: {error}"
             ) from error
+        # RFC 8259, section 8.2: a surrogate without its pair is not Unicode, and json.loads
+        # passes it on. An identifier with one can be neither stored nor sent back as it came,
+        # so the SET is refused wherever the text is, also in what the verifier does not read
+        if not is_unicode(compact.protected) or not is_unicode(claims):
+            raise RejectedError(
+                ErrorCode.INVALID_REQUEST,
+                "The SET holds text that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2)",
+            )
         return await self._validate_claims(claims)
 
     async def _expected_audiences(self) -> Sequence[str]:
@@ -353,13 +362,23 @@ class JwtVerifier:
             raise RejectedError(
                 ErrorCode.INVALID_REQUEST, f"The jti claim of the SET is longer than {MAX_JTI_LENGTH} characters"
             )
+        if "\x00" in jti:
+            # Unicode, and JSON can write it (RFC 8259, section 7), but PostgreSQL does not take
+            # it in a text column: the SET could not be recorded as processed. A limit of the
+            # receiver like the length, not a rule of a specification
+            raise RejectedError(ErrorCode.INVALID_REQUEST, "The jti claim of the SET holds the character U+0000")
         issued_at = as_int(claims.get("iat"))
         if issued_at is None:
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET has no iat claim")
         if issued_at > int(self._options.clock().timestamp()) + int(self._options.clock_skew.total_seconds()):
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET was issued in the future")
-        if not object_member(claims, "events"):
+        events = object_member(claims, "events")
+        if not events:
             raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET has no events claim")
+        # RFC 8417, section 2.2: the name of an event is a URI. One without a name is refused
+        # here, rather than failing in every handler and coming back forever
+        if any(not isinstance(event_type, str) or not event_type.strip() for event_type in events):
+            raise RejectedError(ErrorCode.INVALID_REQUEST, "The SET has an event without an event type")
         if self._options.subject_compatibility is SubjectCompatibilityMode.STRICT and not object_member(
             claims, "sub_id"
         ):
@@ -384,12 +403,19 @@ def rsa_key_bits(key: Key) -> int:
     return 0
 
 
+_EC_CURVE_BY_ALGORITHM: Final = {"ES256": "P-256", "ES384": "P-384", "ES512": "P-521", "ES256K": "secp256k1"}
+
+
 def _key_type_matches(key: Key, algorithm: str) -> bool:
     kty = key.key_type
     if kty == "RSA":
         return algorithm.startswith(("RS", "PS"))
-    if kty == "EC":
-        return algorithm.startswith("ES")
+    if kty == "EC" and isinstance(key, ECKey):
+        # RFC 7518, section 3.4: an ECDSA algorithm goes with one curve, ES384 with P-384 and
+        # ES512 with P-521. A key of another curve is no key for the SET, which is what its
+        # transmitter is told (invalid_key, RFC 8935, section 2.4), where joserfc would fail on
+        # it as on a SET that cannot be read
+        return _EC_CURVE_BY_ALGORITHM.get(algorithm) == key.curve_name
     if kty == "OKP" and isinstance(key, OKPKey):
         return algorithm in _EDDSA_NAMES and key.curve_name == "Ed25519"
     return False

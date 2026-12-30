@@ -134,6 +134,11 @@ class EventToken:
         A handler that has side effects outside the receiver's stores uses it to make them
         idempotent, because a SET may be handled more than once: after a handler failed, or on
         another instance after the one that handled it died before recording the success.
+
+        The two are joined with ``::``, which either may contain: the issuer ``https://a`` with
+        the ``jti`` ``b::c`` has the key of the issuer ``https://a::b`` with the ``jti`` ``c``. A
+        handler that takes SETs of several transmitters whose issuers it does not choose keys by
+        :attr:`issuer` and :attr:`jti` instead, as the de-duplication of the receiver does.
         """
         return f"{self._iss}::{self._jti}"
 

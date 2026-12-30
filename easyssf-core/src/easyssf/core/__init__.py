@@ -2,7 +2,7 @@
 configuration, transmitter metadata, event types with aliases, and the typed CAEP, RISC and SCIM
 events. The port of ``easyssf-core`` of the Java library."""
 
-from . import caep, event_types, risc, scim, subjects
+from . import caep, event_types, risc, scim, subjects, unicode
 from .claims import (
     Claims,
     as_int,
@@ -13,7 +13,7 @@ from .claims import (
     string_member,
     strings,
 )
-from .delivery import POLL_URI, PUSH_URI, DeliveryMethod
+from .delivery import POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode
 from .event_types import EventTypes
 from .metadata import SPEC_VERSION_1_0, TransmitterMetadata
 from .stream import StreamConfiguration, StreamStatus, StreamStatusValue
@@ -28,6 +28,7 @@ __all__ = [
     "SPEC_VERSION_1_0",
     "Claims",
     "DeliveryMethod",
+    "ErrorCode",
     "EventToken",
     "EventTypes",
     "Format",
@@ -54,4 +55,5 @@ __all__ = [
     "string_member",
     "strings",
     "subjects",
+    "unicode",
 ]

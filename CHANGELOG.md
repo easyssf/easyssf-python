@@ -5,14 +5,48 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Security
+
+- `InMemoryJtiDedupStore` told two SETs of two transmitters apart by the issuer and the `jti`
+  joined with `::`, which is the same text for the issuer `https://a` with the `jti` `b::c` and
+  the issuer `https://a::b` with the `jti` `c`: with both as transmitters of one receiver the
+  second SET was skipped as a duplicate and acknowledged without its handlers running. The store
+  keeps the two apart now. `EventToken.idempotency_key` is unchanged and says what it cannot
+  tell apart; a handler that takes SETs of several transmitters whose issuers it does not choose
+  keys by `issuer` and `jti`.
+
+### Added
+
+- `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
+  `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
+  signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
+  is, for a SET no JSON writer produces.
+
 ### Changed
 
+- A SET that holds text that is not Unicode, an escaped surrogate without its pair such as
+  `"\uD800"` (RFC 8259, section 8.2), in its header or anywhere in its claims, is rejected as
+  `invalid_request`. `json.loads` passes such text on, so it was accepted before, and a `jti`
+  with one can be neither stored nor acknowledged: it cannot be encoded as UTF-8.
+- A SET whose `jti` holds the character U+0000 is rejected as `invalid_request`. It is Unicode
+  and JSON writes it as `\u0000`, so this is a limit of the receiver like the 255 characters of
+  a `jti`, not a rule of a specification: PostgreSQL keeps that character in no text column.
+- A SET with an event whose name in `events` is empty or blank is rejected as `invalid_request`
+  (RFC 8417, section 2.2: the name of an event is a URI). It was accepted before, and the event
+  without a type was handed to the handlers next to the real ones.
+- `ErrorCode` is defined in `easyssf.core` (`easyssf.core.ErrorCode`), where a transmitter reads
+  the codes as well, and has the two codes of RFC 8935, section 2.4 it lacked,
+  `ACCESS_DENIED` and `AUTHENTICATION_FAILED`. `easyssf.receiver.ErrorCode` is the same class.
 - The Keycloak of the examples is 26.8.4-0 (was 26.8.2-3).
 - The examples moved from `examples/` to `examples-receiver/`, to make room for the examples of
   the transmitter: `examples-receiver/keycloak` and `examples-receiver/fastapi/resource-server`.
 
 ### Fixed
 
+- A SET whose ECDSA algorithm does not go with the curve of its key (RFC 7518, section 3.4),
+  `ES512` with a key of the curve P-384 for instance, is refused with `invalid_key` and no longer
+  with `invalid_request`: the key is no key for that SET, which is what RFC 8935, section 2.4 has
+  the code for.
 - A poll no longer calls a failing handler up to a hundred times in a row. While the transmitter
   said `moreAvailable`, the poller asked for the next batch although no SET of the last one could
   be acknowledged or reported: these come back with the next request (RFC 8936, section 2.4), so

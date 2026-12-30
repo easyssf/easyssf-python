@@ -8,7 +8,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Final, Protocol
+from typing import Final, Protocol, TypeAlias
 
 from easyssf.core import EventToken
 
@@ -118,6 +118,17 @@ class _Known:
         return self.state is _KnownState.IN_PROGRESS and self.token == claim.token
 
 
+_Key: TypeAlias = tuple[str, str]
+
+
+def _key_of(token: EventToken) -> _Key:
+    """The issuer and the ``jti`` as two: joined into one text, as
+    :attr:`~easyssf.core.EventToken.idempotency_key` is, the issuer ``https://a`` with the ``jti``
+    ``b::c`` and the issuer ``https://a::b`` with the ``jti`` ``c`` would be the same SET, and with
+    both as transmitters of one receiver the second would be skipped as a duplicate."""
+    return token.issuer, token.jti
+
+
 class InMemoryJtiDedupStore:
     """A :class:`JtiDedupStore` that remembers a bounded number of SETs in memory, evicting the
     oldest first. Its content is lost on restart and not shared between instances, so the
@@ -138,20 +149,20 @@ class InMemoryJtiDedupStore:
         self._capacity = max(1, capacity)
         self._lease = lease if lease is not None and lease > timedelta(0) else DEFAULT_DEDUP_LEASE
         self._clock = clock if clock is not None else system_clock
-        self._entries: OrderedDict[str, _Known] = OrderedDict()  # oldest first
+        self._entries: OrderedDict[_Key, _Known] = OrderedDict()  # oldest first
         self._next_token = 0
 
     def __len__(self) -> int:
         """The number of SETs remembered."""
         return len(self._entries)
 
-    def _put(self, key: str, state: _KnownState, token: int) -> None:
+    def _put(self, key: _Key, state: _KnownState, token: int) -> None:
         self._entries.pop(key, None)
         self._entries[key] = _Known(state, self._clock(), token)
         while len(self._entries) > self._capacity:
             self._entries.popitem(last=False)
 
-    def _grant(self, key: str) -> JtiClaim:
+    def _grant(self, key: _Key) -> JtiClaim:
         self._next_token += 1
         self._put(key, _KnownState.IN_PROGRESS, self._next_token)
         return JtiClaim(JtiClaimState.GRANTED, self._next_token)
@@ -159,7 +170,7 @@ class InMemoryJtiDedupStore:
     async def claim(self, token: EventToken) -> JtiClaim:
         """Grants the claim unless the SET was processed or is in progress within the lease; an
         abandoned claim is taken over, with a token of its own."""
-        key = token.idempotency_key
+        key = _key_of(token)
         existing = self._entries.get(key)
         if existing is None:
             return self._grant(key)
@@ -173,7 +184,7 @@ class InMemoryJtiDedupStore:
     async def processed(self, token: EventToken, claim: JtiClaim) -> bool:
         """Records the success of the claim unless it was taken over; an evicted claim is
         recorded anyway."""
-        key = token.idempotency_key
+        key = _key_of(token)
         existing = self._entries.get(key)
         # the claim may have been evicted meanwhile: record the success anyway
         if existing is None or existing.holds(claim):
@@ -183,14 +194,14 @@ class InMemoryJtiDedupStore:
 
     async def forget(self, token: EventToken, claim: JtiClaim) -> None:
         """Forgets the SET if the claim still holds it."""
-        key = token.idempotency_key
+        key = _key_of(token)
         existing = self._entries.get(key)
         if existing is not None and existing.holds(claim):
             del self._entries[key]
 
     async def renew(self, token: EventToken, claim: JtiClaim) -> JtiClaim | None:
         """Starts the age of the claim over, keeping its token; ``None`` if it was taken over."""
-        key = token.idempotency_key
+        key = _key_of(token)
         existing = self._entries.get(key)
         if existing is not None and not existing.holds(claim):
             return None

@@ -43,7 +43,7 @@ PUSH_CONTENT_TYPE: Final = "application/json"
 PUSH_CONTENT_LANGUAGE: Final = "en"
 """The language of the description in the error document, sent as ``Content-Language`` header
 (RFC 8935, section 2.3)."""
-AUTHENTICATION_FAILED: Final = "authentication_failed"
+AUTHENTICATION_FAILED: Final = ErrorCode.AUTHENTICATION_FAILED
 """The error code of a push request whose transmitter could not be authenticated (RFC 8935,
 section 2.4)."""
 

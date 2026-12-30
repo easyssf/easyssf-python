@@ -540,8 +540,10 @@ class TestTransmitter:
         """A valid, signed SET with a single event."""
         return self.sign_set(self.set_claims(event_type, subject_id))
 
-    def sign_set(self, claims: Claims) -> str:
-        """Signs the claims as a SET: typed ``secevent+jwt``, with the transmitter's key."""
+    def sign_set(self, claims: Claims | str) -> str:
+        """Signs the claims as a SET: typed ``secevent+jwt``, with the transmitter's key. Claims
+        given as JSON text are signed as they are, for a SET no JSON writer produces: an escaped
+        surrogate without its pair, a member twice."""
         return sign(self._key, SECEVENT_JWT_TYPE, claims)
 
     def access_token_for(self, subject: str, session_id: str, issued_at: datetime) -> str:

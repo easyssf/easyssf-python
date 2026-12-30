@@ -84,16 +84,17 @@ def public_jwk(key: SigningKey | RSAKey | ECKey | OKPKey | Claims) -> Claims:
     return jwk
 
 
-def sign(key: SigningKey, typ: str | None, claims: Claims) -> str:
+def sign(key: SigningKey, typ: str | None, claims: Claims | str) -> str:
     """Signs the claims with ``RS256``; ``typ`` is the ``typ`` header, left out if ``None`` or
     ``""``. ``SECEVENT_JWT_TYPE`` makes a SET."""
     return sign_with(key, "RS256", typ, claims)
 
 
-def sign_with(key: SigningKey | ECKey | OKPKey, algorithm: str, typ: str | None, claims: Claims) -> str:
+def sign_with(key: SigningKey | ECKey | OKPKey, algorithm: str, typ: str | None, claims: Claims | str) -> str:
     """Signs the claims as a JWS in compact serialization with any algorithm of RFC 7518 that fits
     the key: ``RS256``, ``PS256``, ``ES256``, ``EdDSA``, ... No minimum key size, unlike
-    :class:`~easyssf.core.signing.Signer`: tests need to sign with keys the receiver has to reject."""
+    :class:`~easyssf.core.signing.Signer`: tests need to sign with keys the receiver has to reject.
+    Claims given as text are signed as they are, for a payload no JSON writer produces."""
     import warnings
 
     if isinstance(key, SigningKey):
@@ -106,7 +107,7 @@ def sign_with(key: SigningKey | ECKey | OKPKey, algorithm: str, typ: str | None,
         private = key  # type: ignore[assignment]
     if typ:
         protected["typ"] = typ
-    payload = json.dumps(claims, separators=(",", ":")).encode()
+    payload = claims.encode() if isinstance(claims, str) else json.dumps(claims, separators=(",", ":")).encode()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return jws.serialize_compact(protected, payload, private, algorithms=[algorithm])

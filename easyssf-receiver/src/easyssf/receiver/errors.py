@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Final, TypeAlias
+from typing import TypeAlias
+
+from easyssf.core.delivery import ErrorCode
 
 __all__ = [
     "Clock",
@@ -32,27 +34,6 @@ Clock: TypeAlias = Callable[[], datetime]
 def system_clock() -> datetime:
     """The system clock: now in UTC."""
     return datetime.now(tz=UTC)
-
-
-class ErrorCode:
-    """The error codes of RFC 8935, section 2.4, and ``invalid_state`` of SSF 1.0, section 8.1.4.1,
-    reported to the transmitter when a SET is rejected. Decided by the receiver, not by the JWT
-    library.
-
-    An open set: the specification may add codes, so a :class:`RejectedError` carries any string
-    and nothing switches over these exhaustively.
-    """
-
-    INVALID_REQUEST: Final = "invalid_request"
-    """The SET is malformed or lacks a claim."""
-    INVALID_KEY: Final = "invalid_key"
-    """The SET is signed with a key the receiver does not accept."""
-    INVALID_ISSUER: Final = "invalid_issuer"
-    """The SET was issued by another transmitter."""
-    INVALID_AUDIENCE: Final = "invalid_audience"
-    """The SET is not addressed to this receiver."""
-    INVALID_STATE: Final = "invalid_state"
-    """The state of a verification event is not the expected one."""
 
 
 class EasyssfError(Exception):

@@ -18,6 +18,19 @@ async def claim_state(store: JtiDedupStore, set_: EventToken) -> JtiClaimState:
     return (await store.claim(set_)).state
 
 
+async def test_tells_sets_apart_whose_issuer_and_jti_join_to_the_same_text():
+    # https://a + b::c and https://a::b + c are two SETs of two transmitters
+    store = InMemoryJtiDedupStore(10)
+    first = EventToken.from_claims({"iss": "https://a", "jti": "b::c", "iat": 1, "events": {"urn:x": {}}})
+    second = EventToken.from_claims({"iss": "https://a::b", "jti": "c", "iat": 1, "events": {"urn:x": {}}})
+    assert first is not None and second is not None
+    assert first.idempotency_key == second.idempotency_key
+    claim = await store.claim(first)
+    assert await store.processed(first, claim)
+    assert (await store.claim(second)).state is JtiClaimState.GRANTED, "skipped as a duplicate of another SET"
+    assert (await store.claim(first)).state is JtiClaimState.PROCESSED
+
+
 async def test_claim_in_progress_processed_forget():
     store = InMemoryJtiDedupStore(10)
     set_ = token("1")

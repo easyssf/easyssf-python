@@ -1,5 +1,6 @@
 """NimbusSsfSetVerifierTests of the Java library, receiver/set_test.go of the Go port."""
 
+import base64
 import json
 import time
 from dataclasses import replace
@@ -39,6 +40,7 @@ from easyssf.testing import (
 )
 
 JWKS_PATH = "/realms/test/protocol/openid-connect/certs"
+INVALID_REQUEST = ErrorCode.INVALID_REQUEST
 
 
 def options() -> VerifierOptions:
@@ -247,6 +249,84 @@ async def test_rejects_set_signed_with_key_of_another_type_than_the_algorithm():
     claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
     forged = sign(transmitter.key.with_key_id("ec-key"), SECEVENT_JWT_TYPE, claims)
     assert await code(verifier(transmitter), forged) == ErrorCode.INVALID_KEY
+
+
+async def test_rejects_ecdsa_signature_made_with_a_key_of_another_curve_than_the_one_of_the_algorithm():
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    transmitter = TestTransmitter()
+    p384 = ECKey.generate_key("P-384", parameters={"kid": "p-384", "use": "sig"})
+    transmitter.publish_document(JWKS_PATH, json.dumps({"keys": [p384.as_dict(private=False)]}))
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    v = verifier_with(transmitter, replace(options(), accepted_algorithms=["ES384", "ES512"]))
+
+    # RFC 7518, section 3.4: ES512 is ECDSA with the curve P-521. joserfc does not sign such a
+    # SET, so it is signed by hand
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    header = {"alg": "ES512", "typ": SECEVENT_JWT_TYPE, "kid": "p-384"}
+    signing_input = b64(json.dumps(header).encode()) + "." + b64(json.dumps(claims).encode())
+    private_key = p384.private_key
+    assert isinstance(private_key, ec.EllipticCurvePrivateKey)
+    r, s = decode_dss_signature(private_key.sign(signing_input.encode(), ec.ECDSA(hashes.SHA512())))
+    labelled_es512 = signing_input + "." + b64(r.to_bytes(48, "big") + s.to_bytes(48, "big"))
+    # a key of the curve P-384 is one for ES384 only: there is no key for this SET
+    assert await code(v, labelled_es512) == ErrorCode.INVALID_KEY
+    await v.verify(sign_with(p384, "ES384", SECEVENT_JWT_TYPE, claims))
+
+
+def not_unicode(claims: Claims) -> str:
+    """The claims as JSON text in which the placeholder is an escaped surrogate without its pair,
+    which no JSON writer produces (RFC 8259, section 8.2)."""
+    return json.dumps(claims).replace("PLACEHOLDER", "\\uD800")
+
+
+async def test_rejects_text_that_is_not_unicode_wherever_it_is():
+    transmitter = TestTransmitter()
+    v = verifier(transmitter)
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    assert await code(v, transmitter.sign_set(not_unicode({**claims, "jti": "PLACEHOLDER"}))) == INVALID_REQUEST
+    # in a claim the verifier does not read
+    assert await code(v, transmitter.sign_set(not_unicode({**claims, "txn": "txn-PLACEHOLDER"}))) == INVALID_REQUEST
+    # inside an event, as a value and as the name of a member
+    for payload in ({"reason_admin": {"en": ["PLACEHOLDER"]}}, {"PLACEHOLDER": 1}):
+        with_payload = transmitter.set_claims_with_payload("CaepSessionRevoked", alice(transmitter), payload)
+        assert await code(v, transmitter.sign_set(not_unicode(with_payload))) == INVALID_REQUEST
+    # in the header
+    header = {"alg": "RS256", "typ": SECEVENT_JWT_TYPE, "kid": transmitter.key.key_id, "cty": "\ud800"}
+    signed = jws.serialize_compact(header, json.dumps(claims).encode(), transmitter.key.key, algorithms=["RS256"])
+    assert await code(v, signed) == INVALID_REQUEST
+
+
+async def test_rejects_jti_that_holds_nul():
+    # Unicode and valid in JSON as \u0000, but PostgreSQL keeps it in no text column
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["jti"] = "order-\x00-1"
+    with pytest.raises(RejectedError, match="U\\+0000") as rejected:
+        await verifier(transmitter).verify(transmitter.sign_set(claims))
+    assert rejected.value.code == INVALID_REQUEST
+
+
+@pytest.mark.parametrize("name", ["", "   ", "\t"])
+async def test_rejects_event_without_an_event_type(name: str):
+    # RFC 8417, section 2.2: the name of an event is a URI
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    claims["events"][name] = {}
+    with pytest.raises(RejectedError, match="without an event type") as rejected:
+        await verifier(transmitter).verify(transmitter.sign_set(claims))
+    assert rejected.value.code == INVALID_REQUEST
+
+
+async def test_accepts_escaped_surrogates_that_are_a_pair():
+    transmitter = TestTransmitter()
+    claims = transmitter.set_claims("CaepSessionRevoked", alice(transmitter))
+    text = json.dumps({**claims, "txn": "PLACEHOLDER"}).replace("PLACEHOLDER", "\\uD83D\\uDE00")
+    assert (await verifier(transmitter).verify(transmitter.sign_set(text))).txn == "\U0001f600"
 
 
 async def test_selects_the_key_by_kid_and_needs_an_unambiguous_set_without_one():
