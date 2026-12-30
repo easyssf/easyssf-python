@@ -7,7 +7,18 @@ from datetime import timedelta
 import pytest
 from transmitter_support import ISSUER, PUSH_URL, READ_TOKEN, new_fixture
 
-from easyssf.core import POLL_URI, PUSH_URI, DeliveryMethod, EventToken, EventTypes, StreamEvent, StreamState, caep
+from easyssf.core import (
+    POLL_URI,
+    PUSH_URI,
+    DeliveryMethod,
+    EventFamily,
+    EventToken,
+    EventTypes,
+    StreamEvent,
+    StreamState,
+    caep,
+    event_types,
+)
 from easyssf.core.subjects import iss_sub
 from easyssf.testing.keys import claims_of
 from easyssf.transmitter import (
@@ -16,6 +27,7 @@ from easyssf.transmitter import (
     ReceiverAccess,
     ReceiverRegistration,
     TransmitterSettings,
+    validate_push_endpoint_patterns,
 )
 
 ALICE = iss_sub("https://idp.example", "alice")
@@ -234,3 +246,108 @@ async def test_registration_gives_a_receiver_a_timeout_of_its_own_and_nothing_ex
     assert other.transmitter.expire_inactive_streams() == [stream_id]
     with pytest.raises(ValueError, match="inactivity_action"):
         TransmitterSettings(ISSUER, inactivity_action="ignore")
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*",
+        "https://*.example/push",
+        "https://receiver.example*",
+        "https://receiver.example/*/push",
+        "receiver.example/push",
+        "/push",
+        "https://receiver.example",
+        "https://user@receiver.example/push",
+        "https://receiver.example/push#here",
+        "https://receiver.example:port/push",
+        "https://receiver.example/pu sh",
+        # a prefix is the path an endpoint begins with, which has no query
+        "https://receiver.example/push?tenant=*",
+        "https://receiver.example/push?*",
+        # a path no push endpoint may use fits nothing
+        "https://receiver.example/ssf/.",
+        "https://receiver.example/ssf/../*",
+        "https://receiver.example/ssf/a%5Cb",
+        "https://receiver.example/ssf/a%5cb*",
+        "",
+    ],
+)
+def test_pattern_is_a_url_with_at_most_one_star_at_its_end(pattern: str):
+    with pytest.raises(ValueError):
+        ReceiverRegistration("acme", push_endpoint_patterns=[pattern])
+    with pytest.raises(ValueError):
+        validate_push_endpoint_patterns([pattern])
+    with pytest.raises(ValueError):
+        TransmitterSettings(ISSUER, insecure_push_endpoint_urls=[pattern])
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://receiver.example.evil.example/ssf/push",  # another host that begins like it
+        "https://evil.example/https://receiver.example/ssf/push",
+        "https://receiver.example:8443/ssf/push",  # another port
+        "http://receiver.example/ssf/push",  # another scheme
+        "https://receiver.example/ssfx",  # the prefix is /ssf/
+        "https://receiver.example/other?next=/ssf/push",
+        "https://user@receiver.example/ssf/push",
+        "https://receiver.example/ssf/push#here",
+        "https://receiver.example/ssf/../admin",
+        "https://receiver.example/exact?tenant=2",
+        "https://receiver.example/exactly",
+        "https://receiver.example/EXACT?tenant=1",
+        "receiver.example/ssf/push",
+        "https://receiver.example:port/ssf/push",
+    ],
+)
+def test_push_endpoint_that_fits_no_pattern_is_refused(endpoint: str):
+    registration = ReceiverRegistration(
+        "acme", push_endpoint_patterns=["https://receiver.example/ssf/*", "https://receiver.example/exact?tenant=1"]
+    )
+    assert not registration.may_be_pushed_to(endpoint)
+
+
+def test_push_endpoint_that_fits_a_pattern_is_allowed():
+    registration = ReceiverRegistration(
+        "acme",
+        push_endpoint_patterns=[
+            "https://receiver.example/ssf/*",
+            "https://receiver.example/exact?tenant=1",
+            "https://receiver.example/.*",
+            "http://*",
+        ],
+    )
+    for endpoint in (
+        "https://receiver.example/ssf/push",
+        "https://RECEIVER.example:443/ssf/push?tenant=7",  # the query is whatever the receiver chose
+        "https://receiver.example/ssf/",
+        "https://receiver.example/exact?tenant=1",
+        # a prefix that ends with a dot still stands for names such as .well-known
+        "https://receiver.example/.well-known/push",
+        "http://anywhere.example:8080/push",
+    ):
+        assert registration.may_be_pushed_to(endpoint), endpoint
+    # what fnmatch would take for wildcards is text
+    literal = ReceiverRegistration("acme", push_endpoint_patterns=["https://receiver.example/p?sh", "https://[::1]/*"])
+    assert not literal.may_be_pushed_to("https://receiver.example/push")
+    assert literal.may_be_pushed_to("https://[::1]/push")
+    # no patterns: any URL the policy of the transmitter takes
+    assert ReceiverRegistration("acme").may_be_pushed_to("https://anywhere.example/push")
+
+
+def test_name_of_an_event_family_stands_for_its_event_types_in_what_a_transmitter_supports_and_a_receiver_gets():
+    settings = TransmitterSettings(ISSUER, events_supported=["risc", "CaepSessionRevoked"])
+    assert settings.events_supported == (*event_types.of_family(EventFamily.RISC), EventTypes.CAEP_SESSION_REVOKED)
+    registration = ReceiverRegistration("acme", events=["caep"])
+    assert registration.events == tuple(event_types.of_family(EventFamily.CAEP))
+    EventFamily.register("transmitter-empty", "urn:transmitter:empty:")
+    with pytest.raises(ValueError, match="transmitter-empty"):
+        TransmitterSettings(ISSUER, events_supported=["transmitter-empty"])
+
+
+async def test_name_of_an_event_family_is_no_event_type_a_receiver_asks_for():
+    fixture = new_fixture()
+    stream = await fixture.create({"events_requested": ["caep", "CaepSessionRevoked"]})
+    assert stream["events_requested"] == ["caep", EventTypes.CAEP_SESSION_REVOKED]
+    assert stream["events_delivered"] == [EventTypes.CAEP_SESSION_REVOKED]

@@ -91,9 +91,9 @@ A `ReceiverRegistration` limits and describes one receiver of one transmitter:
 | | |
 |---|---|
 | `client_id` | The OAuth 2.0 client the receiver is; `find_by_client_id` finds the registration from the client of an access token. |
-| `events` | The event types it may get, out of the ones the transmitter supports: the `events_supported` of its streams. |
+| `events` | The event types it may get, out of the ones the transmitter supports: the `events_supported` of its streams. By alias or URI, and the name of an event family for all its event types (`caep`), as in `events_supported` of the settings. |
 | `delivery_methods` | The delivery methods it may ask for. |
-| `push_endpoint_patterns` | Where the transmitter may push its SETs: exact URLs, or URLs with `*`. Asked when a stream is created or changed and again before every push. |
+| `push_endpoint_patterns` | Where the transmitter may push its SETs. A pattern is a URL with scheme, host and path, which a push endpoint has to be exactly; such a URL without a query followed by `*`, which it has to begin with (`https://acme.example/ssf/*`; the query of the endpoint is whatever the receiver chose); or a scheme followed by `://*`, for development. Scheme, host and port are always the ones of the pattern, there is no wildcard for a part of a host, and a pattern that is none of the three, or that no endpoint fits, is refused when it is configured. Asked when a stream is created or changed and again before every push. |
 | `audience` | The `aud` of its SETs. |
 | `access` | The most it may do, whatever its credentials allow. |
 | `min_verification_interval`, `inactivity_timeout` | Its own, where they differ from the transmitter's; zero for no limit. |
@@ -176,7 +176,7 @@ by default). A push that does not happen then is picked up by the next tick of t
 meanwhile.
 
 **Where the transmitter calls out.** Push endpoints are `https` only unless a URL is named in
-`insecure_push_endpoint_urls`, for development; the policy is asked when a stream is created or
+`insecure_push_endpoint_urls`, for development, by the patterns a registration has; the policy is asked when a stream is created or
 its delivery changed and again before every push. The metadata and the keys of an authorization
 server are fetched over `https` only as well, and an issuer without a host, or with a query or a
 fragment, is refused before any URL is built from it (RFC 8414, section 2). Redirects are not

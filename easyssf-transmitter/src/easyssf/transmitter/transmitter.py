@@ -365,7 +365,8 @@ class Transmitter:
         else:
             # the poll endpoint is the transmitter's to say
             delivery = StreamDelivery.poll()
-        return StreamRequest(
+        # as sent: the name of an event family is no event type from a peer
+        return StreamRequest.as_sent(
             delivery=delivery, events_requested=request.events_requested, description=request.description
         )
 

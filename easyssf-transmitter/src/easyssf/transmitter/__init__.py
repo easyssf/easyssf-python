@@ -27,7 +27,10 @@ from .settings import (
     PushEndpointPolicy,
     TransmitterSettings,
     check_issuer,
+    matches_push_endpoint_pattern,
+    names_another_place,
     standard_push_endpoint_policy,
+    validate_push_endpoint_patterns,
 )
 from .store import InMemoryStreamStore, InMemorySubjectStore, Stream
 from .transmitter import Publication, StreamManagementError, Transmitter
@@ -72,6 +75,9 @@ __all__ = [
     "TransmitterSettings",
     "any_of",
     "check_issuer",
+    "matches_push_endpoint_pattern",
+    "names_another_place",
     "standard_push_endpoint_policy",
     "transmitter_app",
+    "validate_push_endpoint_patterns",
 ]

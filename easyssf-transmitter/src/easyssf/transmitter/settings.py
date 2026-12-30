@@ -8,12 +8,12 @@ SETs; both the metadata it publishes and how it behaves follow from them. The po
 
 from __future__ import annotations
 
-import fnmatch
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Final
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from easyssf.core import DeliveryMethod, SpecVersion, TransmitterMetadata, event_types
 from easyssf.core.uris import is_loopback
@@ -27,8 +27,10 @@ __all__ = [
     "PushEndpointPolicy",
     "TransmitterSettings",
     "check_issuer",
+    "matches_push_endpoint_pattern",
     "names_another_place",
     "standard_push_endpoint_policy",
+    "validate_push_endpoint_patterns",
 ]
 
 DEFAULT_SUBJECTS_ALL: Final = "ALL"
@@ -90,12 +92,133 @@ def names_another_place(path: str) -> bool:
     )
 
 
+_SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*")
+_NO_URL_CHARACTER: Final = re.compile(r'[\x00-\x20\x7f"<>\\^`{|}]|%(?![0-9A-Fa-f]{2})')
+"""What a URL does not hold as it is (RFC 3986, section 2)."""
+
+
+def _any_of_scheme(pattern: str) -> str | None:
+    """The scheme of a pattern for every URL of a scheme, in lower case; ``None`` for another
+    pattern."""
+    if pattern.endswith("://*") and _SCHEME.fullmatch(pattern[:-4]):
+        return pattern[:-4].lower()
+    return None
+
+
+def _port(parts: SplitResult) -> int:
+    if parts.port is not None:
+        return parts.port
+    return 80 if parts.scheme.lower() == "http" else 443
+
+
+def validate_push_endpoint_patterns(patterns: Iterable[str]) -> None:
+    """Checks patterns for the URLs a transmitter may push to. The ``endpoint_url`` of a stream
+    is chosen by its receiver (RFC 8935, section 2), and the transmitter calls it: a pattern says
+    which URLs it is willing to call. A pattern is one of three:
+
+    - a URL with scheme, host and path, which a push endpoint has to be exactly:
+      ``https://receiver.example/ssf/push``;
+    - such a URL without a query, followed by ``*``, which a push endpoint has to begin with:
+      ``https://receiver.example/ssf/*``. Scheme, host and port are always the ones of the
+      pattern; there is no wildcard for a part of a host. It is the path that is compared, so the
+      query of the endpoint is whatever the receiver chose;
+    - a scheme followed by ``://*``, for every URL of that scheme: ``http://*``. It says nothing
+      about where, so it is for development.
+
+    Raises:
+        ValueError: one of them is no pattern, or one no push endpoint fits: with a query before
+            its ``*``, or with a path that names another place than it looks like
+            (:func:`names_another_place`).
+    """
+    for pattern in patterns:
+        if not pattern.strip():
+            raise ValueError("a push endpoint pattern must not be empty")
+        if _any_of_scheme(pattern) is not None:
+            continue
+        prefix = pattern.endswith("*")
+        url = pattern[:-1] if prefix else pattern
+        try:
+            parts = urlsplit(url)
+            _port(parts)
+        except ValueError as error:
+            raise ValueError(f"the push endpoint pattern is no URL: {pattern}") from error
+        if _NO_URL_CHARACTER.search(url):
+            raise ValueError(f"the push endpoint pattern is no URL: {pattern}")
+        if (
+            "*" in url
+            or not parts.scheme
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or "#" in url
+            or not parts.path.startswith("/")
+        ):
+            raise ValueError(
+                "a push endpoint pattern is a URL with scheme, host and path, with * at its end at most, or a "
+                f"scheme followed by ://*: {pattern}"
+            )
+        # what a prefix is compared with is the path of an endpoint, which has no query: a prefix
+        # with one would fit no endpoint
+        if prefix and "?" in url:
+            raise ValueError(
+                "a push endpoint pattern that ends with * has no query, as it is the path an endpoint has to "
+                f"begin with: {pattern}"
+            )
+        # a prefix that ends with a dot still stands for names such as .well-known
+        if names_another_place(parts.path + "x" if prefix else parts.path):
+            raise ValueError(f"the push endpoint pattern has a path that no push endpoint may use: {pattern}")
+
+
+def matches_push_endpoint_pattern(patterns: Iterable[str], endpoint_url: str) -> bool:
+    """Whether the URL fits one of the patterns, which :func:`validate_push_endpoint_patterns`
+    passed; ``False`` for no patterns, and for a URL that names another place than it looks
+    like."""
+    try:
+        endpoint = urlsplit(endpoint_url)
+        endpoint_port = _port(endpoint)
+    except ValueError:
+        return False
+    if (
+        not endpoint.scheme
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.password is not None
+        or "#" in endpoint_url
+        or _NO_URL_CHARACTER.search(endpoint_url)
+        or names_another_place(endpoint.path)
+    ):
+        return False
+    path_and_query = endpoint.path + ("?" + endpoint.query if "?" in endpoint_url else "")
+    for pattern in patterns:
+        scheme = _any_of_scheme(pattern)
+        if scheme is not None:
+            if scheme == endpoint.scheme.lower():
+                return True
+            continue
+        prefix = pattern.endswith("*")
+        allowed_url = pattern[:-1] if prefix else pattern
+        allowed = urlsplit(allowed_url)
+        if (
+            allowed.scheme.lower() != endpoint.scheme.lower()
+            or (allowed.hostname or "") != endpoint.hostname
+            or _port(allowed) != endpoint_port
+        ):
+            continue
+        allowed_path = allowed.path + ("?" + allowed.query if "?" in allowed_url else "")
+        if endpoint.path.startswith(allowed_path) if prefix else path_and_query == allowed_path:
+            return True
+    return False
+
+
 def standard_push_endpoint_policy(insecure_urls: Sequence[str] = ()) -> PushEndpointPolicy:
     """The default policy: an absolute ``https`` URL with a host and without credentials, a
     fragment or a path that names another place than it looks like
     (:func:`names_another_place`), or such an ``http`` URL that fits one of the given patterns
-    (``http://localhost:9001/*``, ``http://*`` for any), for development. It does not keep the
+    (:func:`validate_push_endpoint_patterns`: ``http://localhost:9001/*``, ``http://*`` for any),
+    for development. It does not keep the
     transmitter from addresses inside its own network: an application that has to, wraps it."""
+    insecure_urls = tuple(insecure_urls)
+    validate_push_endpoint_patterns(insecure_urls)
 
     def policy(endpoint_url: str, receiver: str) -> str:
         try:
@@ -110,7 +233,7 @@ def standard_push_endpoint_policy(insecure_urls: Sequence[str] = ()) -> PushEndp
             return "delivery.endpoint_url must not have a path with dot segments or a backslash"
         if parts.scheme == "https":
             return ""
-        if parts.scheme == "http" and any(fnmatch.fnmatchcase(endpoint_url, pattern) for pattern in insecure_urls):
+        if parts.scheme == "http" and matches_push_endpoint_pattern(insecure_urls, endpoint_url):
             return ""
         return "delivery.endpoint_url must be an https URL"
 
@@ -181,7 +304,9 @@ class TransmitterSettings:
         if self.inactivity_action not in (INACTIVITY_PAUSE, INACTIVITY_DISABLE, INACTIVITY_DELETE):
             raise ValueError("inactivity_action must be pause, disable or delete")
         object.__setattr__(self, "issuer", self.issuer.rstrip("/"))
-        resolved = tuple(dict.fromkeys(event_types.resolve(event) for event in self.events_supported))
+        validate_push_endpoint_patterns(self.insecure_push_endpoint_urls)
+        # an alias, a URI, or the name of an event family for all its event types
+        resolved = tuple(event_types.resolve_all(self.events_supported))
         object.__setattr__(self, "events_supported", resolved)
 
     def audience_of(self, receiver: str) -> list[str]:

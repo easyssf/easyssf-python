@@ -7,16 +7,14 @@ A :class:`ReceiverRegistration` limits and describes one receiver of one transmi
 
 from __future__ import annotations
 
-import fnmatch
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from urllib.parse import urlsplit
 
 from easyssf.core import DeliveryMethod, StreamState, event_types
 
 from .auth import ReceiverAccess
-from .settings import names_another_place
+from .settings import matches_push_endpoint_pattern, validate_push_endpoint_patterns
 
 __all__ = ["InMemoryReceiverRegistrationStore", "ReceiverRegistration"]
 
@@ -72,8 +70,10 @@ class ReceiverRegistration:
         if not self.name.strip():
             raise ValueError("a receiver needs a name")
         if self.events is not None:
-            resolved = tuple(dict.fromkeys(event_types.resolve(event) for event in self.events))
-            object.__setattr__(self, "events", resolved)
+            # an alias, a URI, or the name of an event family for all its event types
+            object.__setattr__(self, "events", tuple(event_types.resolve_all(self.events)))
+        object.__setattr__(self, "push_endpoint_patterns", tuple(self.push_endpoint_patterns))
+        validate_push_endpoint_patterns(self.push_endpoint_patterns)
 
     def may_be_pushed_to(self, endpoint_url: str) -> bool:
         """Whether the URL fits the patterns of the registration; any URL if it has none. A URL
@@ -82,13 +82,7 @@ class ReceiverRegistration:
         patterns = self.push_endpoint_patterns
         if not patterns:
             return True
-        try:
-            path = urlsplit(endpoint_url).path
-        except ValueError:
-            return False
-        if names_another_place(path):
-            return False
-        return any(fnmatch.fnmatchcase(endpoint_url, pattern) for pattern in patterns)
+        return matches_push_endpoint_pattern(patterns, endpoint_url)
 
 
 class InMemoryReceiverRegistrationStore:

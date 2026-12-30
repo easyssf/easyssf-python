@@ -205,7 +205,10 @@ All notable changes to this project are documented in this file. The format foll
   [`examples-transmitter/fastapi/transmitter`](examples-transmitter/fastapi/transmitter) is an
   application on FastAPI that is a transmitter and nothing else. A push endpoint whose path names another
   place than it looks like, with a dot segment or a backslash, is refused, and a failed push is
-  tried nine times within about 31 hours.
+  tried nine times within about 31 hours. A push endpoint pattern, of a registration and of
+  `insecure_push_endpoint_urls`, is an exact URL, a URL without a query followed by `*`, or a
+  scheme followed by `://*`, and is checked when it is configured; scheme, host and port are
+  always the ones of the pattern.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
