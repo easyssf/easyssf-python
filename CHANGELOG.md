@@ -85,10 +85,29 @@ All notable changes to this project are documented in this file. The format foll
   namespaces of which one begins with the other the longer one is the family of an event type,
   and a name is a family or an alias of an event type and never both, whatever its case: a family
   called `caepsessionrevoked` would otherwise take the age limit of `CaepSessionRevoked`.
-  `EventFamily` is a class and no enumeration; `EventFamily.values()` lists the families. In the
-  configuration: `event-families.<name>: <namespace>`.
+  `EventFamily` is a class and no enumeration; `EventFamily.values()` lists the families.
+  A family names its event types with `register_event_types("workload-disabled", ...)`, each by
+  what follows the namespace in its URI. Each gets the alias the event types of the
+  specifications have, the name of the family and its own in Pascal case (`WiseWorkloadDisabled`,
+  see `alias_of`), so no URI is written twice; a name that makes no URI (`broken%zz`) is refused
+  and nothing is registered for it. And the name of a family stands for all its event types
+  where several are listed: the event types a stream asks for
+  (`StreamRequest(events_requested=["wise"])`, `stream.events-requested`) and, on the
+  transmitter, the ones it supports and a receiver may get. `event_types.resolve_all` does that;
+  `caep` is every CAEP event type easyssf has a constant for, and a family without event types
+  known by name is refused there. What a peer sends is not read that way:
+  `StreamRequest.parse`, `from_claims` and the new `StreamRequest.as_sent` keep a name as it is.
+  In the configuration: `event-families.<name>.namespace` and `.event-types`, or the namespace
+  alone as `event-families.<name>`.
+- `GenericEvent.builder(event_type)` builds an event of a type easyssf has no model of, member by
+  member, with a method for each of the members CAEP 1.0, section 2 has for all its events and
+  other profiles take over: `event_timestamp(datetime)`, which is written in seconds,
+  `initiating_entity`, and `reason_admin` and `reason_user` by language. A reason added to a
+  dict the caller gave leaves that dict as it is; `caep.PayloadBuilder` changed it and does not
+  any more.
 - `Settings` in `easyssf.core` is what an application settles once for all of easyssf in it, for
-  its receiver and its transmitter alike: so far `event_families` and `event_aliases`.
+  its receiver and its transmitter alike: so far `event_families` (a namespace, or
+  `EventFamilySettings(namespace, event_types)`) and `event_aliases`.
   `Settings(...).apply()` registers the families, then the aliases, and a `SettingsError` names
   the setting and the entry that was refused (`setting`, `name`, `value`); `check()` says what
   would be refused without registering anything. `ReceiverConfig.settings` is the one of a

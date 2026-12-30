@@ -1,6 +1,8 @@
+from datetime import UTC, datetime
+
 import pytest
 
-from easyssf.core import EventTypes, event_types
+from easyssf.core import EventTypes, GenericEvent, InitiatingEntity, caep, event_types
 from easyssf.core.event_types import (
     EventFamily,
     alias_of,
@@ -17,6 +19,7 @@ from easyssf.core.event_types import (
     of_family,
     register_alias,
     resolve,
+    resolve_all,
     resolve_name,
 )
 
@@ -242,3 +245,138 @@ def test_names_of_the_families_are_ones_they_are_found_by():
     assert "caep" in names and "ssf" in names
     assert all(EventFamily.named(name) is not None for name in names), names
     assert EventFamily.named("D\u0130SK") is dotted
+
+
+def test_event_type_of_a_family_that_is_no_uri_is_refused_before_its_alias_is_registered():
+    family = EventFamily.register("bad-uri-demo", "https://events.example.org/bad-uri-demo/")
+    with pytest.raises(ValueError, match="absolute URI"):
+        family.register_event_types("broken%zz")
+    assert not is_alias("BadUriDemoBrokenZz")
+    assert family.event_type("value%20changed") == family.namespace + "value%20changed"
+
+
+def test_event_type_of_another_namespace_or_without_a_name_is_none_of_a_family():
+    family = EventFamily.register("fleet-refusals", "https://events.fleet-refusals.example/v1/")
+    with pytest.raises(ValueError, match="fleet-refusals"):
+        family.register_event_types("https://events.other.example/v1/vehicle-parked")
+    with pytest.raises(ValueError, match="fleet-refusals"):
+        family.register_event_types("URN:other:thing")
+    for name in ("/", "with space", " ", ""):
+        with pytest.raises(ValueError):
+            family.register_event_types(name)
+    assert of_family(family) == []
+
+
+def test_alias_of_a_family_event_type_that_is_taken_is_refused():
+    register_alias("TakenDemoThing", "urn:taken:elsewhere")
+    family = EventFamily.register("taken-demo", "urn:taken-demo:")
+    with pytest.raises(ValueError, match="already mapped"):
+        family.register_event_types("thing")
+    # and one that is the name of a family
+    EventFamily.register("TakenDemoOther", "urn:taken-demo-other:")
+    with pytest.raises(ValueError, match="event family"):
+        family.register_event_types("other")
+
+
+def test_family_that_names_no_event_types_stands_for_nothing_in_a_list():
+    EventFamily.register("listed-empty", "urn:example:listed-empty:")
+    with pytest.raises(ValueError, match="listed-empty"):
+        resolve_all(["listed-empty"])
+
+
+def test_event_types_of_a_family_get_the_aliases_the_ones_of_the_specifications_have():
+    # as the built-in ones are named
+    assert EventFamily.CAEP.alias_of("session-revoked") == "CaepSessionRevoked"
+    assert EventFamily.SCIM.alias_of("prov:create:full") == "ScimProvCreateFull"
+    assert resolve(EventFamily.RISC.alias_of("account-disabled")) == EventTypes.RISC_ACCOUNT_DISABLED
+
+    family = EventFamily.register("fleet-ops", "https://events.fleet.example/v1/").register_event_types(
+        "vehicle-parked", "vehicle:moved"
+    )
+    assert family.event_type("vehicle-parked") == "https://events.fleet.example/v1/vehicle-parked"
+    assert family.alias_of("vehicle-parked") == "FleetOpsVehicleParked"
+    assert resolve("FleetOpsVehicleParked") == "https://events.fleet.example/v1/vehicle-parked"
+    assert resolve("FleetOpsVehicleMoved") == "https://events.fleet.example/v1/vehicle:moved"
+    assert of_family(family) == [
+        "https://events.fleet.example/v1/vehicle-parked",
+        "https://events.fleet.example/v1/vehicle:moved",
+    ]
+    # once more is the same, also with the separator in front and as the whole URI
+    family.register_event_types("vehicle-parked", "/vehicle-parked", "https://events.fleet.example/v1/vehicle-parked")
+    assert family.event_type("/vehicle-parked") == "https://events.fleet.example/v1/vehicle-parked"
+    assert family.alias_of("https://events.fleet.example/v1/vehicle-parked") == "FleetOpsVehicleParked"
+    assert len(of_family(family)) == 2
+
+
+def test_family_aliases_resolve_back_to_the_built_in_event_types():
+    # some have another alias than the convention makes: SsfStreamVerification
+    assert EventFamily.SSF.alias_of("verification") == "SsfStreamVerification"
+    for family in EventFamily.values():
+        if family.is_built_in:
+            for uri in of_family(family):
+                assert resolve(family.alias_of(uri)) == uri, uri
+
+
+def test_name_of_a_family_stands_for_its_event_types_where_several_are_listed():
+    family = EventFamily.register("listed", "urn:example:listed:").register_event_types("one", "two")
+    assert resolve_all(["CaepSessionRevoked", "LISTED", "urn:other:thing", "ListedOne"]) == [
+        EventTypes.CAEP_SESSION_REVOKED,
+        "urn:example:listed:one",
+        "urn:example:listed:two",
+        "urn:other:thing",
+    ]
+    # a family of a specification is the event types easyssf has a constant for
+    assert resolve_all(["caep"]) == of_family(EventFamily.CAEP)
+    assert family.name == "listed"
+
+
+def test_adding_a_language_keeps_the_reasons_of_the_caller_unchanged():
+    original = {"en": "Hello"}
+    event = (
+        GenericEvent.builder("urn:example:localized")
+        .members({"reason_user": original, "reason_admin": {"en": "Done"}})
+        .reason_user("fr", "Bonjour")
+        .reason_admin("fr", "Fini")
+        .build()
+    )
+    assert original == {"en": "Hello"}
+    assert event.payload["reason_user"] == {"en": "Hello", "fr": "Bonjour"}
+    assert event.payload["reason_admin"] == {"en": "Done", "fr": "Fini"}
+    # the builder of the CAEP payload as well
+    payload = caep.new_payload().claim("reason_user", original).reason_user("de", "Hallo").build()
+    assert original == {"en": "Hello"} and payload["reason_user"] == {"en": "Hello", "de": "Hallo"}
+
+
+def test_event_without_a_model_is_built_member_by_member():
+    with pytest.raises(ValueError):
+        GenericEvent.builder(" ")
+    with pytest.raises(ValueError):
+        GenericEvent.builder("urn:example:built").member(" ", 1)
+    with pytest.raises(ValueError):
+        GenericEvent.builder("urn:example:built").reason_admin("", "Because")
+    event = (
+        GenericEvent.builder("urn:example:built:thing-happened")
+        .event_timestamp(datetime.fromtimestamp(1_700_000_000.999, tz=UTC))
+        .initiating_entity(InitiatingEntity.POLICY)
+        .reason_admin("en", "Because")
+        .reason_admin("de", "Darum")
+        .reason_user("en", "Sorry")
+        .member("credential_type", "wit")
+        .member("gone", "x")
+        .member("gone", None)
+        .members({"severity": "high"})
+        .build()
+    )
+    assert event.event_type == "urn:example:built:thing-happened"
+    assert event.payload == {
+        "event_timestamp": 1_700_000_000,
+        "initiating_entity": "policy",
+        "reason_admin": {"en": "Because", "de": "Darum"},
+        "reason_user": {"en": "Sorry"},
+        "credential_type": "wit",
+        "severity": "high",
+    }
+    assert event.initiator is InitiatingEntity.POLICY
+    # by an alias as well
+    register_alias("BuiltThingHappened", "urn:example:built:thing-happened")
+    assert GenericEvent.builder("BuiltThingHappened").build().event_type == "urn:example:built:thing-happened"

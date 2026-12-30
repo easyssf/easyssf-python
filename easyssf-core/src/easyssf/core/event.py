@@ -10,15 +10,27 @@ of an event is not part of it: SSF 1.0 names it once for the SET (``sub_id``).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
+from datetime import datetime
 from enum import Enum
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 from . import event_types
 from .claims import Claims, string_member
 from .event_types import EventTypes
 from .token import EventToken
 
-__all__ = ["INITIATING_ENTITY", "Event", "EventMembers", "GenericEvent", "InitiatingEntity", "StreamEvent", "events_of"]
+__all__ = [
+    "INITIATING_ENTITY",
+    "Event",
+    "EventMembers",
+    "GenericEvent",
+    "GenericEventBuilder",
+    "InitiatingEntity",
+    "StreamEvent",
+    "events_of",
+]
 
 INITIATING_ENTITY: Final = "initiating_entity"
 """The member of an event that says who invoked it (CAEP 1.0, section 2)."""
@@ -123,6 +135,18 @@ class GenericEvent(EventMembers):
         return cls(event_types.resolve(event_type), payload)
 
     @classmethod
+    def builder(cls, event_type: str) -> GenericEventBuilder:
+        """Builds an event of a type easyssf has no model of, member by member; the event type
+        as URI or as an alias that is registered.
+
+        Raises:
+            ValueError: the event type is empty.
+        """
+        if not event_type.strip():
+            raise ValueError("the event type must not be empty")
+        return GenericEventBuilder(event_types.resolve(event_type))
+
+    @classmethod
     def in_token(cls, token: EventToken) -> list[GenericEvent]:
         """All events of a SET, whatever their type, in the order of its ``events`` claim."""
         return [cls(event_type, _payload_of(payload)) for event_type, payload in token.events.items()]
@@ -152,6 +176,72 @@ class GenericEvent(EventMembers):
 
 
 _STREAM_EVENT_TYPES: Final = (EventTypes.SSF_STREAM_VERIFICATION, EventTypes.SSF_STREAM_UPDATED)
+
+
+class GenericEventBuilder:
+    """Builds a :class:`GenericEvent`, see :meth:`GenericEvent.builder`. Besides :meth:`member`
+    for any member it has the members CAEP 1.0, section 2 defines for all its events, which other
+    profiles take over for theirs: when the event happened, who caused it, and why, for
+    administrators and for users."""
+
+    __slots__ = ("_event_type", "_payload")
+
+    def __init__(self, event_type: str) -> None:
+        self._event_type = event_type
+        self._payload: Claims = {}
+
+    def event_timestamp(self, at: datetime) -> GenericEventBuilder:
+        """When the event happened (``event_timestamp``), which is written in seconds since the
+        epoch."""
+        return self.member("event_timestamp", math.floor(at.timestamp()))
+
+    def initiating_entity(self, entity: InitiatingEntity | None) -> GenericEventBuilder:
+        """Who invoked the event (``initiating_entity``); ``None`` to take the member out."""
+        return self.member(INITIATING_ENTITY, entity.value if entity is not None else None)
+
+    def reason_admin(self, language: str, reason: str) -> GenericEventBuilder:
+        """Adds the reason for administrators in a language (``reason_admin``), a BCP 47 tag
+        such as ``en``; call it once per language."""
+        return self._localized("reason_admin", language, reason)
+
+    def reason_user(self, language: str, reason: str) -> GenericEventBuilder:
+        """Adds the reason for display to the end user in a language (``reason_user``); call it
+        once per language."""
+        return self._localized("reason_user", language, reason)
+
+    def member(self, name: str, value: Any) -> GenericEventBuilder:
+        """A member of the event by its name, with its value as JSON has it: a string, a number,
+        a boolean, a list or a dict of these; ``None`` to take the member out."""
+        if not name.strip():
+            raise ValueError("the name of a member must not be empty")
+        if value is not None:
+            self._payload[name] = value
+        else:
+            self._payload.pop(name, None)
+        return self
+
+    def members(self, members: Mapping[str, Any] | None) -> GenericEventBuilder:
+        """Members of the event by their names, added to the ones given before; ``None`` for
+        none."""
+        for name, value in (members or {}).items():
+            self.member(name, value)
+        return self
+
+    def _localized(self, name: str, language: str, reason: str) -> GenericEventBuilder:
+        if not language.strip():
+            raise ValueError("the language must not be empty")
+        if not reason.strip():
+            raise ValueError("the reason must not be empty")
+        # A copy: a member() before may have given the mapping of the caller, which stays as it is.
+        by_language = self._payload.get(name)
+        self._payload[name] = (
+            {**by_language, language: reason} if isinstance(by_language, Mapping) else {language: reason}
+        )
+        return self
+
+    def build(self) -> GenericEvent:
+        """The event, with the members given so far."""
+        return GenericEvent(self._event_type, dict(self._payload))
 
 
 class StreamEvent(EventMembers):

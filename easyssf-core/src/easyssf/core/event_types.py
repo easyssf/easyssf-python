@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Iterable
 from typing import ClassVar, Final
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "aliases",
     "check_alias",
     "check_family",
+    "check_family_event_type",
     "deliverable",
     "family_of",
     "is_alias",
@@ -35,6 +37,7 @@ __all__ = [
     "of_family",
     "register_alias",
     "resolve",
+    "resolve_all",
     "resolve_name",
 ]
 
@@ -43,6 +46,10 @@ CAEP_NAMESPACE: Final = "https://schemas.openid.net/secevent/caep/event-type/"
 RISC_NAMESPACE: Final = "https://schemas.openid.net/secevent/risc/event-type/"
 SCIM_NAMESPACE: Final = "urn:ietf:params:scim:event:"
 _ABSOLUTE_URI: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:[^\s]*")
+_NO_URI_CHARACTER: Final = re.compile(r'[\x00-\x20\x7f"<>\\^`{|}]|%(?![0-9A-Fa-f]{2})')
+"""What a URI does not hold as it is (RFC 3986, section 2): a control character, a space, one of
+the delimiters that are not allowed unencoded, and a ``%`` that begins no percent-encoded octet."""
+_NO_WORD: Final = re.compile(r"[^A-Za-z0-9]+")
 
 _lock = threading.RLock()
 """Families and aliases are registered under one lock, so that a name cannot become both at once."""
@@ -140,6 +147,55 @@ class EventFamily:
                 found = family
         return found
 
+    def register_event_types(self, *event_names: str) -> EventFamily:
+        """Names event types of this family, each by what follows the namespace in its URI:
+        ``workload-disabled`` for
+        ``https://schemas.openid.net/secevent/wise/event-type/workload-disabled``. Each gets the
+        alias the event types of the specifications have, the name of the family and the name of
+        the event type in Pascal case (:meth:`alias_of`, ``WiseWorkloadDisabled``), by which it
+        is named wherever an event type is, and all of them together by the name of the family,
+        see :func:`resolve_all`. Returns this family.
+
+        Raises:
+            ValueError: a name is no name of an event type of this family (:meth:`event_type`),
+                or its alias is taken by another event type or is the name of a family. What was
+                named before it stays registered.
+        """
+        for event_name in event_names:
+            register_alias(self.alias_of(event_name), self.event_type(event_name))
+        return self
+
+    def event_type(self, event_name: str) -> str:
+        """The URI of an event type of this family by its name, which is what follows the
+        namespace: ``credential-issued`` is
+        ``https://schemas.openid.net/secevent/wise/event-type/credential-issued``. The name may
+        begin with the separator the namespace ends with, ``/credential-issued``, and may be the
+        whole URI, if it is one of this family.
+
+        Raises:
+            ValueError: for a URI of another namespace, a name that is empty or holds whitespace,
+                and a name that makes no absolute URI (RFC 8417, section 2.2 has event types as
+                URIs), ``broken%zz`` for instance.
+        """
+        return self._namespace + _event_name(self._name, self._namespace, event_name)
+
+    def alias_of(self, event_name: str) -> str:
+        """The alias of an event type of this family, as the event types of the specifications
+        have theirs: the name of the family and the name of the event type, each word with a
+        capital, without what is between the words. ``session-revoked`` of ``CAEP`` is
+        ``CaepSessionRevoked``, ``prov:create:full`` of ``SCIM`` is ``ScimProvCreateFull``. An
+        event type of a specification that has an alias has that one, which is not always the
+        one this convention makes: ``SsfStreamVerification``, ``ScimMiscAsyncResponse``.
+
+        Args:
+            event_name: the name of the event type, as it ends its URI, or what
+                :meth:`event_type` takes for it.
+
+        Raises:
+            ValueError: as :meth:`event_type`.
+        """
+        return _family_alias(self._name, self._namespace, self._built_in, event_name)
+
     @property
     def name(self) -> str:
         """The name a configuration refers to the family by."""
@@ -171,6 +227,68 @@ for _name, _namespace in (
 ):
     _families[_fold(_name)] = EventFamily(_name, _namespace, True)
     setattr(EventFamily, _name, _families[_fold(_name)])
+
+
+def _is_absolute_uri(uri: str) -> bool:
+    return bool(_ABSOLUTE_URI.fullmatch(uri)) and not _NO_URI_CHARACTER.search(uri)
+
+
+def _event_name(family: str, namespace: str, event_name: str) -> str:
+    """The name of an event type as it follows the namespace, from what a configuration may
+    write for it."""
+    name = event_name.strip()
+    if not name:
+        raise ValueError("the name of an event type must not be empty")
+    if name.startswith(namespace):
+        name = name[len(namespace) :]
+    else:
+        # a URL or a URN of another namespace; a name may hold a colon itself, as
+        # prov:create:full of SCIM does
+        if "://" in name or name[:4].lower() == "urn:":
+            raise ValueError(
+                f"the event type {name} is not one of the family {family}, whose event types begin with {namespace}"
+            )
+        # "/credential-issued" below a namespace that ends with "/"
+        name = name.removeprefix(namespace[-1])
+    if not name or any(character.isspace() for character in name):
+        raise ValueError(f"the name of an event type must not be empty and not hold whitespace: {event_name!r}")
+    if not _is_absolute_uri(namespace + name):
+        raise ValueError(f"the event type of the family {family} must be an absolute URI: {namespace + name}")
+    return name
+
+
+def _family_alias(family: str, namespace: str, built_in: bool, event_name: str) -> str:
+    name = _event_name(family, namespace, event_name)
+    if built_in:
+        # some aliases spell out more than the URI, as ScimMiscAsyncResponse does
+        uri = namespace + name
+        alias = alias_of(uri)
+        if alias != uri:
+            return alias
+    return _pascal_case(family) + _pascal_case(name)
+
+
+def _pascal_case(name: str) -> str:
+    words: list[str] = []
+    for word in _NO_WORD.split(name):
+        if word:
+            # a word in capitals is a word: CAEP is Caep
+            rest = word[1:]
+            words.append(word[0].upper() + (rest.lower() if word == word.upper() else rest))
+    return "".join(words)
+
+
+def check_family_event_type(name: str, namespace: str, event_name: str) -> tuple[str, str]:
+    """Checks whether a family of that name and namespace, registered or not, would take the
+    event type with :meth:`EventFamily.register_event_types`, without registering anything, for
+    validating a configuration before anything of it takes effect. Returns the alias and the
+    URI it would register. Raises ``ValueError`` if it would be refused."""
+    family = EventFamily.named(name)
+    built_in = family is not None and family.is_built_in
+    alias = _family_alias(name, namespace, built_in, event_name)
+    uri = namespace + _event_name(name, namespace, event_name)
+    check_alias(alias, uri)
+    return alias, uri
 
 
 def check_family(name: str, namespace: str) -> EventFamily | None:
@@ -363,6 +481,38 @@ def resolve(alias_or_uri: str) -> str:
     unchanged, so full URIs (including vendor specific ones) pass through."""
     with _lock:
         return _uri_by_alias.get(alias_or_uri, alias_or_uri)
+
+
+def resolve_all(names: Iterable[str]) -> list[str]:
+    """Resolves what names event types where several are listed, the event types a stream asks
+    for or a transmitter supports: an alias or a URI is the event type it is, as with
+    :func:`resolve`, and the name of an :class:`EventFamily`, in any case, is all event types of
+    that family that are known by name, see :func:`of_family`. So ``caep`` is every CAEP event
+    type easyssf has a constant for, and the name of a family an application registered is the
+    event types it registered for it. For what an application says: what a peer sent is event
+    types and is not read that way.
+
+    Returns:
+        The event type URIs, each once, in the order they were named.
+
+    Raises:
+        ValueError: a family is named that has no event types known by name, which would be a
+            list of nothing.
+    """
+    resolved: dict[str, None] = {}
+    for name in names:
+        family = EventFamily.named(name)
+        if family is None:
+            resolved[resolve(name)] = None
+            continue
+        of_the_family = of_family(family)
+        if not of_the_family:
+            raise ValueError(
+                f"the event family {family.name} has no event types that are known by name: register them "
+                "with the family"
+            )
+        resolved.update(dict.fromkeys(of_the_family))
+    return list(resolved)
 
 
 def alias_of(event_type_uri: str) -> str:

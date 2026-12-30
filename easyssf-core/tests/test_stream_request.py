@@ -11,6 +11,7 @@ from easyssf.core import (
     POLL_URI,
     PUSH_URI,
     DeliveryMethod,
+    EventFamily,
     EventTypes,
     Profile,
     SpecVersion,
@@ -21,6 +22,7 @@ from easyssf.core import (
     StreamState,
     StreamStatus,
     TransmitterMetadata,
+    event_types,
 )
 
 PUSH_ENDPOINT = "https://receiver.example/push"
@@ -403,3 +405,22 @@ def test_status_is_read_from_the_members_of_a_response_and_written_back():
     assert StreamStatus("stream-1", "enabled").claims == {"stream_id": "stream-1", "status": "enabled"}
     assert StreamStatus.from_claims(None) is None
     assert StreamStatus.from_claims({"status": 1}) == StreamStatus("", "")
+
+
+def test_name_of_an_event_family_asks_for_all_its_event_types_and_is_no_event_type_from_a_peer():
+    # what an application asks for
+    request = StreamRequest(events_requested=["risc", "CaepSessionRevoked"])
+    assert request.events_requested is not None
+    assert set(event_types.of_family(EventFamily.RISC)) < set(request.events_requested)
+    assert EventTypes.CAEP_SESSION_REVOKED in request.events_requested and "risc" not in request.events_requested
+    assert StreamRequest.poll(["risc"]).events_requested == tuple(event_types.of_family(EventFamily.RISC))
+    # what a peer sent is event types: the name of a family is not expanded
+    claims = {"delivery": {"method": POLL_URI}, "events_requested": ["risc", "CaepSessionRevoked"]}
+    as_sent = ("risc", EventTypes.CAEP_SESSION_REVOKED)
+    assert StreamRequest.parse(claims).events_requested == as_sent
+    assert StreamRequest.from_claims(claims).events_requested == as_sent
+    # and stays what it is when the request is changed
+    parsed = StreamRequest.parse(claims)
+    assert parsed.with_property("vendor", 1).events_requested == as_sent
+    assert parsed.merge(StreamRequest(description="x")).events_requested == as_sent
+    assert StreamRequest(description="x").merge(parsed).events_requested == as_sent

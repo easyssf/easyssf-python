@@ -18,7 +18,14 @@ from datetime import timedelta
 from typing import Any, Final, NewType, TypeVar
 from urllib.parse import urlsplit
 
-from easyssf.core import DeliveryMethod, EventFamily, Settings, SubjectCompatibilityMode, event_types
+from easyssf.core import (
+    DeliveryMethod,
+    EventFamily,
+    EventFamilySettings,
+    Settings,
+    SubjectCompatibilityMode,
+    event_types,
+)
 
 from .errors import ConfigurationError
 
@@ -367,7 +374,8 @@ class StreamConfig:
     id: str = ""
     """The stream to look up, if the transmitter assigned one out of band."""
     events_requested: list[str] = field(default_factory=list)
-    """The event types to request (alias or URI)."""
+    """The event types to request: by alias or URI, and the name of a family for all its event
+    types (``caep``, ``risc``, ``scim``, or one of ``event-families`` that names event types)."""
     description: str = ""
     """The description of the stream."""
     delete_on_shutdown: bool = False
@@ -544,7 +552,7 @@ class TransmitterConfig:
         self,
         name: str = DEFAULT_TRANSMITTER_NAME,
         event_aliases: Mapping[str, str] | None = None,
-        event_families: Mapping[str, str] | None = None,
+        event_families: Mapping[str, str | EventFamilySettings] | None = None,
     ) -> list[str]:
         """Checks the settings of the transmitter named ``name``. Returns what is wrong, empty if
         the settings are usable. ``event_aliases`` and ``event_families`` are the ones the
@@ -589,6 +597,12 @@ class TransmitterConfig:
                 failures.append(
                     key + "is no event type: not the URI of one, no alias, no family (caep, risc, scim, ssf or a "
                     "registered one) and not what URIs start with, which ends in / or :"
+                )
+        for requested in self.stream.events_requested:
+            if not _has_event_types(requested, event_aliases or {}, event_families or {}):
+                failures.append(
+                    f"{prefix}stream.events-requested: the event family {requested} has no event types that are "
+                    "known by name, name them with the family (event-families.<name>.event-types)"
                 )
         if (
             not self.expected_audience.strip()
@@ -807,12 +821,16 @@ class ReceiverConfig(TransmitterConfig):
 
     enabled: bool = True
     """Whether the SSF receiver is enabled."""
-    event_families: dict[str, str] = field(default_factory=dict)
+    event_families: dict[str, str | EventFamilySettings] = field(default_factory=dict)
     """Families of event types of the application, or of a profile that is still a draft, by
-    their name: what the URIs of their event types begin with, e.g.
+    their name: ``namespace`` is what the URIs of their event types begin with, ``event-types``
+    are its event types, each by what follows the namespace (``workload-disabled``), which get an
+    alias, the name of the family and their own in Pascal case (``WiseWorkloadDisabled``). The
+    namespace alone may be the value of the family:
     ``wise = https://schemas.openid.net/secevent/wise/event-type/``. A family is named where a
-    setting names one, ``set-validation.event-max-age.wise``. A name or a namespace that another
-    family has is refused, and a name is a family or an alias of an event type, never both."""
+    setting names one, ``set-validation.event-max-age.wise``, and for all its event types in
+    ``stream.events-requested``. A name or a namespace that another family has is refused, and a
+    name is a family or an alias of an event type, never both."""
     event_aliases: dict[str, str] = field(default_factory=dict)
     """Aliases for event type URIs, e.g. ``AcmeLogin = https://events.acme.example/login``, usable
     wherever an event type is named. They add to the built-in aliases and cannot redefine one."""
@@ -852,6 +870,20 @@ class ReceiverConfig(TransmitterConfig):
         of event types: registered for the process when the receiver is built, so they are there
         for a transmitter in the same application as well."""
         return Settings(dict(self.event_families), dict(self.event_aliases))
+
+    def configured_aliases(self) -> dict[str, str]:
+        """The aliases the configuration makes, which are not registered yet when it is
+        validated: ``event-aliases``, and the ones the event types of ``event-families`` get.
+        An event type that would be refused is left out; :meth:`validate` reports it."""
+        aliases = dict(self.event_aliases)
+        for name, family in self.settings.event_families.items():
+            for event_type in family.event_types:
+                try:
+                    alias, uri = event_types.check_family_event_type(name, family.namespace, event_type)
+                except ValueError:
+                    continue
+                aliases.setdefault(alias, uri)
+        return aliases
 
     def resolved_event_actions(self) -> dict[str, str]:
         """What each event type does: the name of the action by event type URI, the
@@ -934,7 +966,7 @@ class ReceiverConfig(TransmitterConfig):
         self,
         name: str = DEFAULT_TRANSMITTER_NAME,
         event_aliases: Mapping[str, str] | None = None,
-        event_families: Mapping[str, str] | None = None,
+        event_families: Mapping[str, str | EventFamilySettings] | None = None,
     ) -> list[str]:
         """Checks the configuration the way the receiver does when it builds its parts and raises
         everything that is wrong at once. Pure: registers no alias, changes nothing.
@@ -969,6 +1001,7 @@ class ReceiverConfig(TransmitterConfig):
                 f"configured under {CONFIGURATION_SECTION}.transmitters as well"
             )
         by_issuer: dict[str, str] = {}
+        configured_aliases = self.configured_aliases()
         for transmitter_name in self.transmitter_names():
             transmitter = transmitters[transmitter_name]
             if not transmitter_name.strip():
@@ -976,7 +1009,7 @@ class ReceiverConfig(TransmitterConfig):
                     f"{CONFIGURATION_SECTION}.transmitters: A transmitter under {CONFIGURATION_SECTION}.transmitters "
                     "needs a name"
                 )
-            failures.extend(transmitter.validate(transmitter_name, self.event_aliases, self.event_families))
+            failures.extend(transmitter.validate(transmitter_name, configured_aliases, self.event_families))
             issuer = transmitter.transmitter_issuer.strip()
             if issuer:
                 if issuer in by_issuer:
@@ -999,7 +1032,7 @@ class ReceiverConfig(TransmitterConfig):
         for refused in self.settings.check():
             failures.append(f"{CONFIGURATION_SECTION}.{refused.setting.value}.{refused.name}: {refused}")
         for event_type in self.event_actions:
-            if not _names_event_type(event_type, self.event_aliases):
+            if not _names_event_type(event_type, configured_aliases):
                 # a mapping for nothing, without anybody noticing
                 failures.append(
                     f"{CONFIGURATION_SECTION}.event-actions.{event_type}: is no event type: neither the URI of one "
@@ -1083,7 +1116,27 @@ def _check_endpoint(value: str, description: str, allow_insecure_http: bool) -> 
     return ""
 
 
-def _names_events(name: str, event_aliases: Mapping[str, str], event_families: Mapping[str, str]) -> bool:
+def _has_event_types(
+    name: str, event_aliases: Mapping[str, str], event_families: Mapping[str, str | EventFamilySettings]
+) -> bool:
+    """Whether what ``events-requested`` names is something to ask for: anything but a family
+    without event types known by name, of the configuration, which is not registered yet when
+    the configuration is validated, or registered."""
+    folded = name.casefold()
+    for family_name, family in event_families.items():
+        if family_name.casefold() == folded:
+            namespace = family.namespace if isinstance(family, EventFamilySettings) else family
+            if any(uri.startswith(namespace) for uri in event_aliases.values()):
+                return True
+    registered = EventFamily.named(name)
+    if registered is not None:
+        return bool(event_types.of_family(registered))
+    return not any(family_name.casefold() == folded for family_name in event_families)
+
+
+def _names_events(
+    name: str, event_aliases: Mapping[str, str], event_families: Mapping[str, str | EventFamilySettings]
+) -> bool:
     """Whether a key of ``event-max-age`` names something: a family, what URIs start with, or an
     event type by URI or by alias in any case, an alias of the configuration included, which is
     not registered yet when the configuration is validated."""
@@ -1175,6 +1228,8 @@ def _bind_value(hint: Any, value: Any, key: str, failures: list[str], strict: bo
         value_type = typing.get_args(hint)[1]
         if not isinstance(value, Mapping):
             failures.append(f"{key}: must be a mapping (value: {value!r})")
+        elif value_type == str | EventFamilySettings:
+            return _bind_families(value, key, failures, strict)
         elif value_type is str:
             if all(isinstance(element, str) for element in value.values()):
                 return {str(name): element for name, element in value.items()}
@@ -1207,6 +1262,38 @@ def _bind_value(hint: Any, value: Any, key: str, failures: list[str], strict: bo
     return _UNBOUND
 
 
+def _bind_families(
+    value: Mapping[Any, Any], key: str, failures: list[str], strict: bool
+) -> dict[str, str | EventFamilySettings]:
+    """The families of ``event-families``: each its namespace as text, or a mapping with
+    ``namespace`` and ``event-types``."""
+    families: dict[str, str | EventFamilySettings] = {}
+    for name, element in value.items():
+        if isinstance(element, str):
+            families[str(name)] = element
+            continue
+        if not isinstance(element, Mapping):
+            failures.append(f"{key}.{name}: must be a namespace or a mapping with one (value: {element!r})")
+            continue
+        members = {str(member).replace("_", "-"): member_value for member, member_value in element.items()}
+        if strict:
+            known = ["namespace", "event-types"]
+            for member in members:
+                if member not in known:
+                    failures.append(f"{key}.{name}.{member}: unknown setting{_did_you_mean(member, known)}")
+        namespace = members.get("namespace")
+        named = members.get("event-types")
+        if not isinstance(namespace, str):
+            failures.append(f"{key}.{name}.namespace: must be a string (value: {namespace!r})")
+        elif named is None:
+            families[str(name)] = EventFamilySettings(namespace)
+        elif isinstance(named, list | tuple) and all(isinstance(event_type, str) for event_type in named):
+            families[str(name)] = EventFamilySettings(namespace, tuple(named))
+        else:
+            failures.append(f"{key}.{name}.event-types: must be a list of strings (value: {named!r})")
+    return families
+
+
 def _unbind(config: Any) -> dict[str, Any]:
     mapping: dict[str, Any] = {}
     for f in fields(config):
@@ -1219,6 +1306,8 @@ def _unbind(config: Any) -> dict[str, Any]:
 def _unbind_value(value: Any) -> Any:
     if isinstance(value, timedelta):
         return format_duration(value)
+    if isinstance(value, EventFamilySettings):
+        return {"namespace": value.namespace, "event-types": list(value.event_types)}
     if is_dataclass(value) and not isinstance(value, type):
         return _unbind(value)
     if isinstance(value, dict):

@@ -264,14 +264,16 @@ class StreamRequest:
 
     Args:
         delivery: how the SETs are delivered.
-        events_requested: the event types asked for (alias or URI), resolved and without
-            duplicates.
+        events_requested: the event types asked for, resolved and without duplicates: an alias,
+            a URI, or the name of an event family for all its event types
+            (:func:`easyssf.core.event_types.resolve_all`).
         description: a description of the stream.
         properties: members a transmitter defines for itself, sent as they are; one that is
             ``None`` is left out.
 
     Raises:
-        ValueError: a property has the name of a member of a stream configuration.
+        ValueError: a property has the name of a member of a stream configuration, or a family
+            is asked for that has no event types known by name.
     """
 
     __slots__ = ("_delivery", "_description", "_events_requested", "_properties")
@@ -286,12 +288,27 @@ class StreamRequest:
     ) -> None:
         self._delivery = delivery
         self._events_requested: tuple[str, ...] | None = (
-            None
-            if events_requested is None
-            else tuple(dict.fromkeys(event_types.resolve(event) for event in events_requested))
+            None if events_requested is None else tuple(event_types.resolve_all(events_requested))
         )
         self._description = description
         self._properties = _without_none(properties, _STREAM_MEMBERS, "a stream request")
+
+    @classmethod
+    def as_sent(
+        cls,
+        *,
+        delivery: StreamDelivery | None = None,
+        events_requested: Iterable[str] | None = None,
+        description: str | None = None,
+        properties: Mapping[str, Any] | None = None,
+    ) -> StreamRequest:
+        """A request with the event types a peer named, or that were resolved before: an alias is
+        the event type it stands for, and the name of an event family is no event type. Families
+        are for what an application says, see the constructor."""
+        request = cls(delivery=delivery, description=description, properties=properties)
+        if events_requested is not None:
+            request._events_requested = tuple(dict.fromkeys(event_types.resolve(event) for event in events_requested))
+        return request
 
     @classmethod
     def push(
@@ -337,7 +354,7 @@ class StreamRequest:
         description = claims.get("description")
         if description is not None and not isinstance(description, str):
             raise StreamRequestError("description", "must be a string")
-        return cls(delivery=delivery, events_requested=events, description=description)
+        return cls.as_sent(delivery=delivery, events_requested=events, description=description)
 
     @classmethod
     def from_claims(cls, claims: Mapping[str, Any] | None) -> StreamRequest:
@@ -347,7 +364,7 @@ class StreamRequest:
             return cls()
         events = claims.get("events_requested")
         description = claims.get("description")
-        return cls(
+        return cls.as_sent(
             delivery=StreamDelivery.from_claims(claims.get("delivery")),
             events_requested=[event for event in events if isinstance(event, str)]
             if isinstance(events, list | tuple)
@@ -384,7 +401,7 @@ class StreamRequest:
     def merge(self, changes: StreamRequest) -> StreamRequest:
         """This request with what the other one says in place of what this one says: how an
         update (``PATCH``) changes a stream."""
-        return StreamRequest(
+        return StreamRequest.as_sent(
             delivery=changes._delivery if changes._delivery is not None else self._delivery,
             events_requested=changes._events_requested
             if changes._events_requested is not None
@@ -394,7 +411,7 @@ class StreamRequest:
         )
 
     def _copy(self, properties: Mapping[str, Any]) -> StreamRequest:
-        return StreamRequest(
+        return StreamRequest.as_sent(
             delivery=self._delivery,
             events_requested=self._events_requested,
             description=self._description,

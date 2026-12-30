@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from easyssf.core import EventFamily, Setting, Settings, SettingsError, event_types
+from easyssf.core import EventFamily, EventFamilySettings, Setting, Settings, SettingsError, event_types
 
 
 def test_registers_families_and_aliases_and_applying_twice_is_applying_once():
@@ -61,3 +61,39 @@ def test_is_immutable():
     with pytest.raises(dataclasses.FrozenInstanceError):
         settings.event_families = {}  # type: ignore[misc]
     assert settings.event_aliases == {}
+
+
+def test_event_type_of_a_family_that_is_refused_is_reported_with_the_family():
+    settings = Settings(
+        event_families={
+            "settings-broken": EventFamilySettings("urn:settings:broken:", ["fine", "bro ken", "fine-too"]),
+            "settings-twice": EventFamilySettings("urn:settings:twice:", ["a-b", "a:b"]),
+        },
+        event_aliases={"SettingsBrokenFine": "urn:settings:other"},
+    )
+    errors = settings.check()
+    assert [(error.setting, error.name, error.value) for error in errors] == [
+        (Setting.EVENT_FAMILY, "settings-broken", "bro ken"),
+        (Setting.EVENT_FAMILY, "settings-twice", "a:b"),
+        (Setting.EVENT_ALIAS, "SettingsBrokenFine", "urn:settings:other"),
+    ]
+    assert EventFamily.named("settings-broken") is None
+    with pytest.raises(SettingsError) as refused:
+        Settings(event_families={"settings-broken": EventFamilySettings("urn:settings:broken:", ["bro ken"])}).apply()
+    assert (refused.value.name, refused.value.value) == ("settings-broken", "bro ken")
+
+
+def test_family_is_registered_with_its_event_types_and_their_aliases():
+    settings = Settings(
+        event_families={
+            "settings-fleet": EventFamilySettings("urn:settings:fleet:", ["parked", "moved"]),
+            "settings-plain": "urn:settings:plain:",
+        }
+    )
+    assert settings.event_families["settings-fleet"].event_types == ("parked", "moved")
+    assert settings.event_families["settings-plain"] == EventFamilySettings("urn:settings:plain:")
+    assert settings.check() == []
+    settings.apply()
+    settings.apply()
+    assert event_types.resolve("SettingsFleetParked") == "urn:settings:fleet:parked"
+    assert event_types.resolve_all(["settings-fleet"]) == ["urn:settings:fleet:moved", "urn:settings:fleet:parked"]

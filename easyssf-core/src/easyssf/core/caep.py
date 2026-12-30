@@ -344,11 +344,9 @@ class PayloadBuilder:
     def _localized(self, name: str, language: str, text: str) -> PayloadBuilder:
         # The reasons are kept as the dict of a decoded payload, so that localized() reads them
         # back whether the payload was built or received.
+        # A copy: a claim() before may have given the dict of the caller, which stays as it is.
         reasons = self._claims.get(name)
-        if not isinstance(reasons, dict):
-            reasons = {}
-            self._claims[name] = reasons
-        reasons[language] = text
+        self._claims[name] = {**reasons, language: text} if isinstance(reasons, dict) else {language: text}
         return self
 
     def claim(self, name: str, value: Any) -> PayloadBuilder:

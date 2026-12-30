@@ -18,7 +18,9 @@ from easyssf.core import (
     Claims,
     Event,
     EventFamily,
+    EventFamilySettings,
     EventToken,
+    EventTypes,
     Subject,
     audiences,
     event_types,
@@ -285,6 +287,88 @@ def test_family_or_alias_that_is_refused_fails_the_start_and_registers_nothing()
         "easyssf.receiver.event-aliases.Refused-One",
     ], failures
     assert EventFamily.named("refused-two") is None and not event_types.is_alias("Refused-One")
+
+
+def test_family_without_event_types_cannot_be_asked_for_and_a_refused_event_type_fails_the_start():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_families = {
+        "asked-empty": "urn:asked:empty:",
+        "asked-broken": EventFamilySettings("urn:asked:broken:", ["fine", "bro%zzken"]),
+    }
+    config.stream.events_requested = ["asked-empty", "ASKED-BROKEN", "caep"]
+    with pytest.raises(ConfigurationError) as refused:
+        Receiver(config, http_client=transmitter.client)
+    failures = refused.value.failures
+    assert any(
+        failure.startswith("easyssf.receiver.stream.events-requested") and "asked-empty" in failure
+        for failure in failures
+    ), failures
+    assert any(failure.startswith("easyssf.receiver.event-families.asked-broken") for failure in failures), failures
+    assert len(failures) == 2, failures
+    assert EventFamily.named("asked-empty") is None and not event_types.is_alias("AskedBrokenFine")
+
+
+def test_family_mapping_of_the_configuration_with_what_is_no_setting_is_reported():
+    config = ReceiverConfig.from_mapping(
+        {
+            "transmitter-issuer": "https://idp.example",
+            "expected-audience": "app",
+            "event-families": {
+                "bound-a": {"namespace": "urn:bound:a:", "event-typs": ["x"]},
+                "bound-b": {"event-types": ["x"]},
+                "bound-c": {"namespace": "urn:bound:c:", "event-types": "x"},
+                "bound-d": 7,
+            },
+        }
+    )
+    with pytest.raises(ConfigurationError) as refused:
+        config.validate()
+    keys = [failure.split(":")[0] for failure in refused.value.failures]
+    assert keys == [
+        "easyssf.receiver.event-families.bound-a.event-typs",
+        "easyssf.receiver.event-families.bound-b.namespace",
+        "easyssf.receiver.event-families.bound-c.event-types",
+        "easyssf.receiver.event-families.bound-d",
+    ], refused.value.failures
+
+
+async def test_family_of_the_configuration_names_its_event_types_and_stands_for_them_in_what_is_requested():
+    transmitter = TestTransmitter()
+    namespace = "https://events.fleet-config.example/v1/"
+    config = ReceiverConfig.from_mapping(
+        {
+            "transmitter-issuer": transmitter.issuer,
+            "transmitter-access-token": ACCESS_TOKEN,
+            "delivery-method": "poll",
+            "event-families": {
+                "fleet-config": {"namespace": namespace, "event_types": ["vehicle-parked", "vehicle-moved"]},
+                "fleet-plain": "urn:fleet:plain:",
+            },
+            "event-aliases": {"FleetPlainThing": "urn:fleet:plain:thing"},
+            "event-actions": {"FleetConfigVehicleParked": "log"},
+            "set-validation": {"event-max-age": {"fleetconfigvehiclemoved": "1h"}},
+            "stream": {
+                "management": "receiver",
+                "events-requested": ["Fleet-Config", "fleet-plain", "CaepSessionRevoked"],
+            },
+        }
+    )
+    assert config.event_families["fleet-config"] == EventFamilySettings(namespace, ["vehicle-parked", "vehicle-moved"])
+    assert ReceiverConfig.from_mapping(config.to_mapping()) == config
+    receiver = Receiver(config, http_client=transmitter.client)
+    assert event_types.resolve("FleetConfigVehicleParked") == namespace + "vehicle-parked"
+    registrar = receiver.transmitters[0].registrar
+    assert registrar is not None
+    await receiver.start()
+    await eventually(lambda: registrar.state is StreamRegistrarState.REGISTERED, what="the stream")
+    await receiver.stop()
+    assert transmitter.streams[0]["events_requested"] == [
+        namespace + "vehicle-moved",
+        namespace + "vehicle-parked",
+        "urn:fleet:plain:thing",
+        EventTypes.CAEP_SESSION_REVOKED,
+    ]
 
 
 def test_limit_for_a_name_that_is_no_event_type_fails_the_start():

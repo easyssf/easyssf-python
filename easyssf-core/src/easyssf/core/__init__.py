@@ -14,10 +14,10 @@ from .claims import (
     strings,
 )
 from .delivery import LEGACY_POLL_URI, LEGACY_PUSH_URI, POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode, Profile
-from .event import Event, GenericEvent, InitiatingEntity, StreamEvent, events_of
+from .event import Event, GenericEvent, GenericEventBuilder, InitiatingEntity, StreamEvent, events_of
 from .event_types import EventFamily, EventTypes
 from .metadata import SPEC_VERSION_1_0, SpecVersion, TransmitterMetadata
-from .settings import Setting, Settings, SettingsError
+from .settings import EventFamilySettings, Setting, Settings, SettingsError
 from .stream import (
     StreamConfiguration,
     StreamDelivery,
@@ -43,10 +43,12 @@ __all__ = [
     "ErrorCode",
     "Event",
     "EventFamily",
+    "EventFamilySettings",
     "EventToken",
     "EventTypes",
     "Format",
     "GenericEvent",
+    "GenericEventBuilder",
     "InitiatingEntity",
     "Member",
     "Profile",
