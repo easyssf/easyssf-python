@@ -58,6 +58,7 @@ One `uv` workspace, one `easyssf` namespace:
 | `easyssf-core` | `easyssf.core` | The vocabulary: SETs (`EventToken`, the `new_set` builder), subjects, delivery methods, stream configuration, transmitter metadata; `easyssf.core.event_types` the event type URIs with aliases; `easyssf.core.caep`, `.risc`, `.scim` the typed events; `easyssf.core.signing` signs SETs (`easyssf-core[signing]`) |
 | `easyssf-receiver` | `easyssf.receiver` | The receiver: verification, de-duplication with a lease, push and poll, stream management, typed handlers, token revocation, session termination, metrics; `ReceiverConfig` and `Receiver`, which assembles a receiver from it; `PushHandler`, mounted on any framework with `easyssf.receiver.asgi.push_app` or `easyssf.receiver.wsgi.push_wsgi_app`; `RevocationMiddleware` |
 | `easyssf-receiver-fastapi` | `easyssf.fastapi` | The push endpoint as an `APIRouter` (`push_router_for`), the rejection of revoked access tokens as a dependency (`revocation_dependency`) or middleware, the receiver's lifecycle as a lifespan (`receiver_lifespan`), its health as a route (`health_router`), see [FastAPI](#fastapi) |
+| [`easyssf-receiver-sqlalchemy`](easyssf-receiver-sqlalchemy/README.md) | `easyssf.sqlalchemy` | The database stores of the receiver on SQLAlchemy 2: processed SETs, revocations and poll acknowledgements in the tables shared with easyssf for Java, Go, .NET and Rust, with their migrations. |
 | `easyssf-test` | `easyssf.testing` | `TestTransmitter`: signs SETs, serves metadata and the JWK Set, issues tokens, emulates stream management and the poll endpoint, in-process through the `httpx.AsyncClient` it hands out, no socket involved |
 | [`easyssf-transmitter`](easyssf-transmitter/README.md) (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory: metadata, stream management, receiver authentication, signed SETs delivered through an outbox by push and poll. A proof of concept, built and tested with the project, to use the core from the producing side and to test the receiver against; its API may change in any release. |
 | `conformance/` (not published) | `easyssf.conformance` | Runs the OpenID conformance suite's SSF receiver test plans against the receiver, with the suite started by testcontainers-python, see [Conformance](#conformance) |
@@ -726,7 +727,7 @@ manual runs against a suite of your own.
 uv sync --all-packages                        # the workspace, every member, the dev tools
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run ruff check . && uv run ruff format --check .
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout, the porting rules and the conventions of the code.

@@ -238,23 +238,24 @@ Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not su
 
 ## Releasing
 
-Releases go to [PyPI](https://pypi.org): the four libraries `easyssf-core`, `easyssf-receiver`,
-`easyssf-test` and `easyssf-receiver-fastapi`, always together and at one version.
+Releases go to [PyPI](https://pypi.org): the five libraries `easyssf-core`, `easyssf-receiver`,
+`easyssf-test`, `easyssf-receiver-fastapi` and `easyssf-receiver-sqlalchemy`, always together and
+at one version.
 `easyssf-conformance`, `easyssf-transmitter` and the examples carry the classifier
 `Private :: Do Not Upload`, so PyPI refuses them even if uploaded by mistake. `release.yml` runs on
 a pushed tag `v<version>`. It checks that the tag matches the version of every member of the
 workspace and takes the release notes from the `CHANGELOG.md` section of that version. It then
-tests, lints, builds the four, checks that there is a wheel and an sdist of each at that version
+tests, lints, builds the five, checks that there is a wheel and an sdist of each at that version
 (`twine check --strict`), and installs the wheels in a clean environment. The `publish` matrix
 uploads each library in a job of its own, and the `github-release` job creates the GitHub release
-with the files attached once all four are up, marked as a prerelease when the version has a label
+with the files attached once all five are up, marked as a prerelease when the version has a label
 (`0.8.0rc1`).
 
 The upload uses [trusted publishing](https://docs.pypi.org/trusted-publishers/): no API token is
 stored. Only the `publish` jobs have `id-token: write`, each in the GitHub environment
 `pypi-<distribution>` (`pypi-easyssf-core`, ...). `pypa/gh-action-pypi-publish` exchanges the job's
 OIDC token for a short-lived PyPI token for that one project and uploads with digital attestations
-(PEP 740). Each of the four projects on PyPI has a trusted publisher that names owner `easyssf`,
+(PEP 740). Each of the five projects on PyPI has a trusted publisher that names owner `easyssf`,
 repository `easyssf-python`, workflow `release.yml` and its environment. One environment per
 library is needed because PyPI accepts a pending publisher (the publisher of a project that does
 not exist yet, in the PyPI account under Your projects, Publishing) only once per owner,

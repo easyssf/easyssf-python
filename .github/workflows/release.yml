@@ -2,12 +2,13 @@
 # "v<version>" whose version matches the version of every member of the workspace, see "Releasing"
 # in AGENTS.md.
 #
-# The distributions are the four libraries easyssf-core, easyssf-receiver, easyssf-test and
-# easyssf-receiver-fastapi (the conformance harness and the examples carry the classifier
+# The distributions are the five libraries easyssf-core, easyssf-receiver, easyssf-test,
+# easyssf-receiver-fastapi and easyssf-receiver-sqlalchemy (the conformance harness, the
+# transmitter and the examples carry the classifier
 # "Private :: Do Not Upload" and are not built here), built once, tested, checked, and uploaded
 # with trusted publishing: no stored API token, each publish job's GitHub OIDC token is exchanged
 # for a PyPI token that lives a quarter of an hour and reaches its one project. The trusted
-# publisher of each of the four projects on PyPI names this repository, this workflow file and the
+# publisher of each of the five projects on PyPI names this repository, this workflow file and the
 # environment "pypi-<distribution>". Only the publish jobs may request the OIDC token, as PyPI
 # recommends; they run no code of the repository.
 name: Release
@@ -25,7 +26,7 @@ concurrency:
   group: release-${{ github.ref }}
 
 env:
-  DISTRIBUTIONS: easyssf-core easyssf-receiver easyssf-test easyssf-receiver-fastapi
+  DISTRIBUTIONS: easyssf-core easyssf-receiver easyssf-test easyssf-receiver-fastapi easyssf-receiver-sqlalchemy
 
 jobs:
   build:
@@ -79,7 +80,7 @@ jobs:
           done
 
       - name: Check the distributions
-        # a wheel and an sdist of each of the four, at the version of the tag, with metadata PyPI
+        # a wheel and an sdist of each of the five, at the version of the tag, with metadata PyPI
         # renders
         run: |
           version=${GITHUB_REF_NAME#v}
@@ -107,8 +108,8 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           uv venv --python 3.11 "$RUNNER_TEMP/clean"
           uv pip install --python "$RUNNER_TEMP/clean" --find-links dist --no-build \
-            "easyssf-receiver-fastapi==$version" "easyssf-test==$version"
-          "$RUNNER_TEMP/clean/bin/python" -c "import easyssf.core, easyssf.receiver, easyssf.testing, easyssf.fastapi"
+            "easyssf-receiver-fastapi==$version" "easyssf-receiver-sqlalchemy==$version" "easyssf-test==$version"
+          "$RUNNER_TEMP/clean/bin/python" -c "import easyssf.core, easyssf.receiver, easyssf.testing, easyssf.fastapi, easyssf.sqlalchemy"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -130,7 +131,7 @@ jobs:
       fail-fast: false
       matrix:
         # the DISTRIBUTIONS of the build job; the env context is not available to a matrix
-        distribution: [easyssf-core, easyssf-receiver, easyssf-test, easyssf-receiver-fastapi]
+        distribution: [easyssf-core, easyssf-receiver, easyssf-test, easyssf-receiver-fastapi, easyssf-receiver-sqlalchemy]
     # one GitHub environment per distribution, which its trusted publisher names: PyPI accepts a
     # pending publisher only once per owner, repository, workflow and environment
     environment:
