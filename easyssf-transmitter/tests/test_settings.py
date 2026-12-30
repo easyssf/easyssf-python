@@ -44,6 +44,17 @@ def test_issuer_urls_must_not_be_built_from_is_refused(issuer: str):
         "https://app.example/push#x",
         "ftp://app.example/push",
         "https://app.example/a b",
+        # a path that names another place than it looks like (RFC 3986, section 5.2.4)
+        "https://app.example/ssf/../admin",
+        "https://app.example/ssf/..",
+        "https://app.example/ssf/./push",
+        "https://app.example/ssf/.",
+        "https://app.example/ssf/push/.",
+        "https://app.example/ssf/%2e%2e/admin",
+        "https://app.example/ssf/%2E./admin",
+        "https://app.example/ssf\\admin",
+        "https://app.example/ssf/..%5cadmin",
+        "https://app.example/ssf/%5C..%5Cadmin",
     ],
 )
 def test_push_endpoint_without_tls_or_without_a_host_is_refused(endpoint: str):

@@ -54,6 +54,10 @@ async def test_receiver_is_pushed_to_where_its_registration_says_only():
     elsewhere = {"method": PUSH_URI, "endpoint_url": "https://elsewhere.example/ssf/push"}
     refused = await fixture.call("POST", "/streams", {"delivery": elsewhere})
     assert refused.status == 400 and "delivery.endpoint_url" in json.loads(refused.body)["description"]
+    # a path that fits the pattern and names another place fits none
+    assert not registered.may_be_pushed_to("https://app.example/ssf/../admin")
+    assert not registered.may_be_pushed_to("https://app.example/ssf/..%5cadmin")
+    assert registered.may_be_pushed_to("https://app.example/ssf/push.v2")
     stream_id = (await fixture.create({"delivery": PUSH}))["stream_id"]
     # and again right before every push: the registration may have changed
     jti = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]

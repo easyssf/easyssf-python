@@ -27,6 +27,7 @@ __all__ = [
     "PushEndpointPolicy",
     "TransmitterSettings",
     "check_issuer",
+    "names_another_place",
     "standard_push_endpoint_policy",
 ]
 
@@ -72,11 +73,29 @@ def check_issuer(issuer: str, what: str = "the issuer") -> None:
         raise ValueError(f"{what} must be an https URL")
 
 
+def names_another_place(path: str) -> bool:
+    """Whether a path has a segment that a server or a client may read as another place than the
+    path looks like (RFC 3986, section 5.2.4): ``.`` and ``..``, wherever they are and also at the
+    end, a dot that is percent-encoded, and a backslash, which some take for a slash, as it is or
+    percent-encoded."""
+    lower = path.lower()
+    return (
+        "/../" in path
+        or path.endswith("/..")
+        or "/./" in path
+        or path.endswith("/.")
+        or "%2e" in lower
+        or "\\" in path
+        or "%5c" in lower
+    )
+
+
 def standard_push_endpoint_policy(insecure_urls: Sequence[str] = ()) -> PushEndpointPolicy:
-    """The default policy: an absolute ``https`` URL with a host and without credentials or a
-    fragment, or an ``http`` URL that fits one of the given patterns (``http://localhost:9001/*``,
-    ``http://*`` for any), for development. It does not keep the transmitter from addresses
-    inside its own network: an application that has to, wraps it."""
+    """The default policy: an absolute ``https`` URL with a host and without credentials, a
+    fragment or a path that names another place than it looks like
+    (:func:`names_another_place`), or such an ``http`` URL that fits one of the given patterns
+    (``http://localhost:9001/*``, ``http://*`` for any), for development. It does not keep the
+    transmitter from addresses inside its own network: an application that has to, wraps it."""
 
     def policy(endpoint_url: str, receiver: str) -> str:
         try:
@@ -87,6 +106,8 @@ def standard_push_endpoint_policy(insecure_urls: Sequence[str] = ()) -> PushEndp
             return "delivery.endpoint_url must be an absolute URL"
         if parts.username is not None or parts.password is not None or parts.fragment:
             return "delivery.endpoint_url must have neither credentials nor a fragment"
+        if names_another_place(parts.path):
+            return "delivery.endpoint_url must not have a path with dot segments or a backslash"
         if parts.scheme == "https":
             return ""
         if parts.scheme == "http" and any(fnmatch.fnmatchcase(endpoint_url, pattern) for pattern in insecure_urls):

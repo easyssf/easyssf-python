@@ -11,10 +11,12 @@ import fnmatch
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 from easyssf.core import DeliveryMethod, StreamState, event_types
 
 from .auth import ReceiverAccess
+from .settings import names_another_place
 
 __all__ = ["InMemoryReceiverRegistrationStore", "ReceiverRegistration"]
 
@@ -74,9 +76,19 @@ class ReceiverRegistration:
             object.__setattr__(self, "events", resolved)
 
     def may_be_pushed_to(self, endpoint_url: str) -> bool:
-        """Whether the URL fits the patterns of the registration; any URL if it has none."""
+        """Whether the URL fits the patterns of the registration; any URL if it has none. A URL
+        whose path names another place than it looks like fits no pattern: ``/ssf/../admin``
+        would fit ``/ssf/*``."""
         patterns = self.push_endpoint_patterns
-        return not patterns or any(fnmatch.fnmatchcase(endpoint_url, pattern) for pattern in patterns)
+        if not patterns:
+            return True
+        try:
+            path = urlsplit(endpoint_url).path
+        except ValueError:
+            return False
+        if names_another_place(path):
+            return False
+        return any(fnmatch.fnmatchcase(endpoint_url, pattern) for pattern in patterns)
 
 
 class InMemoryReceiverRegistrationStore:
