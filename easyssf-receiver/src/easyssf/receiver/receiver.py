@@ -57,7 +57,7 @@ from .config import (
     ReceiverConfig,
     TransmitterConfig,
 )
-from .dedup import InMemoryJtiDedupStore, JtiDedupStore
+from .dedup import InMemoryJtiDedupStore, JtiDedupStore, StorableIssuerChecker
 from .errors import (
     Clock,
     ConfigurationError,
@@ -850,11 +850,29 @@ class Receiver:
         async with self._lifecycle:
             await self._start()
 
+    async def _require_storable_issuers(self) -> None:
+        """Asks the stores that cannot keep every issuer about the issuer of every transmitter:
+        better said when the receiver starts than with the first SET."""
+        failures: list[str] = []
+        stores: tuple[object, ...] = (self._dedup, self._acks)
+        for store in stores:
+            if not isinstance(store, StorableIssuerChecker):
+                continue
+            for transmitter in self._transmitters:
+                try:
+                    await store.require_storable_issuer(transmitter.issuer)
+                except Exception as error:
+                    # by its name: the message of a store does not quote the issuer either
+                    failures.append(f"{CONFIGURATION_SECTION}, transmitter '{transmitter.name}': {error}")
+        if failures:
+            raise ConfigurationError(failures)
+
     async def _start(self) -> None:
         if self._closed:
             raise RuntimeError("The SSF receiver was closed, a closed receiver cannot start again")
         if self._started:
             return
+        await self._require_storable_issuers()
         self._started = True
         names: list[str] = []
         try:

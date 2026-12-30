@@ -112,6 +112,7 @@ from .dedup import (
     JtiClaim,
     JtiClaimState,
     JtiDedupStore,
+    StorableIssuerChecker,
 )
 from .errors import (
     Clock,
@@ -457,6 +458,7 @@ __all__ = [
     "SetValidationConfig",
     "StaticHeaders",
     "StaticJwkSet",
+    "StorableIssuerChecker",
     "StoreError",
     "StreamClient",
     "StreamConfig",

@@ -8,7 +8,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Final, Protocol, TypeAlias
+from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 from easyssf.core import EventToken
 
@@ -20,6 +20,7 @@ __all__ = [
     "JtiClaim",
     "JtiClaimState",
     "JtiDedupStore",
+    "StorableIssuerChecker",
 ]
 
 DEFAULT_DEDUP_LEASE: Final = timedelta(seconds=60)
@@ -51,6 +52,18 @@ class JtiClaim:
     def is_granted(self) -> bool:
         """Whether the claim was granted: the caller handles the SET."""
         return self.state is JtiClaimState.GRANTED
+
+
+@runtime_checkable
+class StorableIssuerChecker(Protocol):
+    """A store that cannot keep every issuer and says which, so that the receiver asks when it
+    starts and not with the first SET: a database store whose column has a length, for instance.
+    Optional for a :class:`JtiDedupStore` and a ``PollAckStore``."""
+
+    async def require_storable_issuer(self, issuer: str) -> None:
+        """Raises if the store cannot keep rows of that issuer, with a message that says why and
+        does not quote the issuer."""
+        ...
 
 
 class JtiDedupStore(Protocol):
