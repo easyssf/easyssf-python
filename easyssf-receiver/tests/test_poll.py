@@ -874,7 +874,8 @@ async def test_set_a_store_fails_on_does_not_fail_the_poll_and_shows_in_its_last
 
 class StoreWithAColumnForTheJti(InMemoryPollAckStore):
     """An acknowledgement store as a database is one: it fails on a ``jti`` its column cannot
-    keep, and on a description with what PostgreSQL keeps in no text column."""
+    keep, an empty one included, which Oracle Database takes for NULL, and on a description with
+    what PostgreSQL keeps in no text column."""
 
     async def record(self, issuer: str, ack: PendingAck) -> None:
         for text in (ack.jti, ack.description):
@@ -882,11 +883,13 @@ class StoreWithAColumnForTheJti(InMemoryPollAckStore):
                 raise ValueError("the database does not keep that text")
         if len(ack.jti) > 255:
             raise ValueError("value too long for type character varying(255)")
+        if not ack.jti:
+            raise ValueError("ORA-01400: cannot insert NULL into the column of the jti")
         await super().record(issuer, ack)
 
 
 def strict_poller(transmitter: TestTransmitter, recorder: Recorder, **options: object) -> Poller:
-    with_store = replace(poller_options(), ack_store=StoreWithAColumnForTheJti(), **options)  # type: ignore[arg-type]
+    with_store = replace(poller_options(), **{"ack_store": StoreWithAColumnForTheJti(), **options})  # type: ignore[arg-type]
     return poller_with(transmitter, processor(transmitter, recorder), with_store)
 
 
@@ -965,6 +968,19 @@ async def test_report_of_a_set_listed_under_another_jti_does_not_carry_what_a_st
     assert "order-\ufffd-2" in errors["listed-2"].description
     assert p.last_poll_error == ""
     assert await p.pending_ack_count() == 0
+    assert await p.poll_now() == 0
+
+
+async def test_set_listed_under_an_empty_key_is_reported_and_not_delivered_again():
+    transmitter = TestTransmitter()
+    store = StoreWithAColumnForTheJti()
+    p = strict_poller(transmitter, Recorder(), ack_store=store)
+    transmitter.queue_set_with_jti("", "not-a-set")
+
+    assert await p.poll_now() == 1
+    assert set(reported(transmitter)) == {""}
+    # Oracle Database takes an empty string for NULL: the store is not asked
+    assert await store.size(transmitter.issuer) == 0
     assert await p.poll_now() == 0
 
 

@@ -958,8 +958,9 @@ def _storable(jti: str) -> bool:
     :data:`~easyssf.receiver.verifier.MAX_JTI_LENGTH`, the length of the column of the SQL stores,
     not one that is not Unicode, a surrogate without its pair (RFC 8259, section 8.2), which a
     database refuses or replaces, and not one with U+0000, which is Unicode but which PostgreSQL
-    does not take in a text column."""
-    return len(jti) <= MAX_JTI_LENGTH and is_well_formed(jti) and "\x00" not in jti
+    does not take in a text column. Not an empty one either: Oracle Database takes an empty string
+    for NULL, which the column does not allow."""
+    return bool(jti) and len(jti) <= MAX_JTI_LENGTH and is_well_formed(jti) and "\x00" not in jti
 
 
 def _abbreviate(jti: str) -> str:
