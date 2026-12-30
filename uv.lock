@@ -696,24 +696,43 @@ dependencies = [
     { name = "joserfc" },
 ]
 
+[package.optional-dependencies]
+sql = [
+    { name = "easyssf-core", extra = ["sql"] },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "aiosqlite" },
+    { name = "easyssf-core", extra = ["sql"] },
     { name = "easyssf-receiver" },
     { name = "easyssf-test" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "pymysql" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "testcontainers" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=43" },
     { name = "easyssf-core", extras = ["signing"], editable = "easyssf-core" },
+    { name = "easyssf-core", extras = ["sql"], marker = "extra == 'sql'", editable = "easyssf-core" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "joserfc", specifier = ">=1.7,<2" },
 ]
+provides-extras = ["sql"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "aiosqlite", specifier = ">=0.20" },
+    { name = "easyssf-core", extras = ["sql"], editable = "easyssf-core" },
     { name = "easyssf-receiver", editable = "easyssf-receiver" },
     { name = "easyssf-test", editable = "easyssf-test" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
+    { name = "pymysql", specifier = ">=1.1" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.30,<3" },
+    { name = "testcontainers", specifier = ">=4.15,<5" },
 ]
 
 [[package]]

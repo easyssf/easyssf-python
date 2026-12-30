@@ -12,8 +12,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
+from typing import Protocol
 
-__all__ = ["DeadLetterCause", "EntryStatus", "InMemoryOutbox", "OutboxEntry", "OutboxSettings"]
+__all__ = ["DeadLetterCause", "EntryStatus", "InMemoryOutbox", "OutboxEntry", "OutboxSettings", "OutboxStore"]
 
 
 class EntryStatus(Enum):
@@ -74,6 +75,10 @@ class OutboxSettings:
     """How long a SET waits to be fetched before it is given up."""
     push_timeout: timedelta = timedelta(seconds=10)
     """The most one push takes, body included."""
+    claim_lease: timedelta = timedelta(minutes=5)
+    """How long a node holds a SET it is pushing. With several nodes on one outbox the one that
+    claims a SET pushes it and the others pass it over; a claim a node left behind when it died
+    ends after this time, and another node pushes the SET."""
 
     @property
     def max_attempts(self) -> int:
@@ -106,6 +111,10 @@ class OutboxEntry:
     settled_at: datetime | None = None
     """When it was delivered or given up."""
     cause: DeadLetterCause | None = None
+    receiver: str = ""
+    """The name of the receiver its stream belonged to when it was queued."""
+    event_type: str = ""
+    """The event type of the SET, as URI."""
     sequence: int = field(default=0, compare=False)
     """The order it was queued in."""
 
@@ -114,14 +123,66 @@ class OutboxEntry:
         return replace(self, **changes)  # type: ignore[arg-type]
 
 
+class OutboxStore(Protocol):
+    """Keeps the entries of the outbox, by issuer, stream and ``jti``. Every operation names the
+    issuer: several transmitters may share one store, and several nodes of an application one
+    database. :class:`InMemoryOutbox` keeps them for one process;
+    ``easyssf.transmitter.sql.SqlOutboxStore`` in a database."""
+
+    async def add(self, entry: OutboxEntry) -> bool:
+        """Queues the entry unless the outbox has one for its stream and ``jti``, whatever became
+        of that one: a SET is taken once for as long as its entry is kept. Whether it was taken."""
+        ...
+
+    async def has(self, issuer: str, stream_id: str, jti: str) -> bool:
+        """Whether the outbox has an entry for that SET."""
+        ...
+
+    async def find(self, issuer: str, stream_id: str, jti: str) -> OutboxEntry | None:
+        """The entry of that SET, ``None`` if there is none."""
+        ...
+
+    async def save(self, entry: OutboxEntry) -> None:
+        """Keeps what became of an entry, and ends the claim on it; nothing if the entry is gone."""
+        ...
+
+    async def remove(self, entry: OutboxEntry) -> None:
+        """Drops an entry."""
+        ...
+
+    async def of_stream(self, issuer: str, stream_id: str, *statuses: EntryStatus) -> list[OutboxEntry]:
+        """The entries of a stream in the order they were queued, of the given statuses or all."""
+        ...
+
+    async def all(self, issuer: str, *statuses: EntryStatus) -> list[OutboxEntry]:
+        """The entries of a transmitter in the order they were queued, of the given statuses or all."""
+        ...
+
+    async def due(self, issuer: str, now: datetime) -> list[OutboxEntry]:
+        """The pushed entries that are pending, due and claimed by nobody, in the order they were
+        queued."""
+        ...
+
+    async def claim(self, entry: OutboxEntry, token: str, until: datetime, now: datetime) -> bool:
+        """Claims a pending entry for the node with that token until the given time, unless
+        another node holds it: whether this node has it now, and pushes it. :meth:`save` ends
+        the claim."""
+        ...
+
+    async def delete_stream(self, issuer: str, stream_id: str) -> int:
+        """Drops the entries of a stream; how many there were."""
+        ...
+
+
 class InMemoryOutbox:
     """The entries of the outbox by issuer, stream and ``jti``, in the order they were queued."""
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str, str], OutboxEntry] = {}
+        self._claims: dict[tuple[str, str, str], tuple[str, datetime]] = {}
         self._sequence = itertools.count(1)
 
-    def add(self, entry: OutboxEntry) -> bool:
+    async def add(self, entry: OutboxEntry) -> bool:
         """Queues the entry unless the outbox has one for its stream and ``jti``, whatever became
         of that one: a SET is taken once for as long as its entry is kept. Whether it was taken."""
         key = (entry.issuer, entry.stream_id, entry.jti)
@@ -130,25 +191,27 @@ class InMemoryOutbox:
         self._entries[key] = entry.with_changes(sequence=next(self._sequence))
         return True
 
-    def has(self, issuer: str, stream_id: str, jti: str) -> bool:
+    async def has(self, issuer: str, stream_id: str, jti: str) -> bool:
         """Whether the outbox has an entry for that SET."""
         return (issuer, stream_id, jti) in self._entries
 
-    def find(self, issuer: str, stream_id: str, jti: str) -> OutboxEntry | None:
+    async def find(self, issuer: str, stream_id: str, jti: str) -> OutboxEntry | None:
         """The entry of that SET, ``None`` if there is none."""
         return self._entries.get((issuer, stream_id, jti))
 
-    def save(self, entry: OutboxEntry) -> None:
+    async def save(self, entry: OutboxEntry) -> None:
         """Keeps what became of an entry; nothing if the entry is gone."""
         key = (entry.issuer, entry.stream_id, entry.jti)
+        self._claims.pop(key, None)
         if key in self._entries:
             self._entries[key] = entry
 
-    def remove(self, entry: OutboxEntry) -> None:
+    async def remove(self, entry: OutboxEntry) -> None:
         """Drops an entry."""
         self._entries.pop((entry.issuer, entry.stream_id, entry.jti), None)
+        self._claims.pop((entry.issuer, entry.stream_id, entry.jti), None)
 
-    def of_stream(self, issuer: str, stream_id: str, *statuses: EntryStatus) -> list[OutboxEntry]:
+    async def of_stream(self, issuer: str, stream_id: str, *statuses: EntryStatus) -> list[OutboxEntry]:
         """The entries of a stream in the order they were queued, of the given statuses or all."""
         return [
             entry
@@ -156,7 +219,7 @@ class InMemoryOutbox:
             if entry.issuer == issuer and entry.stream_id == stream_id and (not statuses or entry.status in statuses)
         ]
 
-    def all(self, issuer: str, *statuses: EntryStatus) -> list[OutboxEntry]:
+    async def all(self, issuer: str, *statuses: EntryStatus) -> list[OutboxEntry]:
         """The entries of a transmitter in the order they were queued, of the given statuses or all."""
         return [
             entry
@@ -164,18 +227,32 @@ class InMemoryOutbox:
             if entry.issuer == issuer and (not statuses or entry.status in statuses)
         ]
 
-    def due(self, issuer: str, now: datetime) -> list[OutboxEntry]:
-        """The pushed entries that are pending and due, in the order they were queued."""
+    async def due(self, issuer: str, now: datetime) -> list[OutboxEntry]:
+        """The pushed entries that are pending, due and claimed by nobody, in the order they
+        were queued."""
         return [
             entry
-            for entry in self._entries.values()
+            for key, entry in self._entries.items()
             if entry.issuer == issuer
             and entry.push
             and entry.status is EntryStatus.PENDING
             and (entry.next_attempt_at is None or entry.next_attempt_at <= now)
+            and (key not in self._claims or self._claims[key][1] <= now)
         ]
 
-    def delete_stream(self, issuer: str, stream_id: str) -> int:
+    async def claim(self, entry: OutboxEntry, token: str, until: datetime, now: datetime) -> bool:
+        """Claims a pending entry unless another node holds it."""
+        key = (entry.issuer, entry.stream_id, entry.jti)
+        current = self._entries.get(key)
+        if current is None or current.status is not EntryStatus.PENDING:
+            return False
+        held = self._claims.get(key)
+        if held is not None and held[0] != token and held[1] > now:
+            return False
+        self._claims[key] = (token, until)
+        return True
+
+    async def delete_stream(self, issuer: str, stream_id: str) -> int:
         """Drops the entries of a stream; how many there were."""
         keys = [key for key in self._entries if key[0] == issuer and key[1] == stream_id]
         for key in keys:

@@ -15,9 +15,9 @@ from .auth import (
     any_of,
 )
 from .endpoints import MAX_REQUEST_SIZE, EndpointResponse, TransmitterEndpoints, transmitter_app
-from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings
+from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
 from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher
-from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration
+from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
 from .settings import (
     DEFAULT_SUBJECTS_ALL,
     DEFAULT_SUBJECTS_NONE,
@@ -32,7 +32,7 @@ from .settings import (
     standard_push_endpoint_policy,
     validate_push_endpoint_patterns,
 )
-from .store import InMemoryStreamStore, InMemorySubjectStore, Stream
+from .store import InMemoryStreamStore, InMemorySubjectStore, Stream, StreamStore, SubjectStore, subject_key
 from .transmitter import Publication, StreamManagementError, Transmitter
 
 __all__ = [
@@ -60,6 +60,7 @@ __all__ = [
     "JwtAccessTokenAuthenticator",
     "OutboxEntry",
     "OutboxSettings",
+    "OutboxStore",
     "Publication",
     "PushEndpointPolicy",
     "PushOutcome",
@@ -67,9 +68,12 @@ __all__ = [
     "ReceiverAccess",
     "ReceiverAuthenticator",
     "ReceiverRegistration",
+    "ReceiverRegistrationStore",
     "SetPusher",
     "Stream",
     "StreamManagementError",
+    "StreamStore",
+    "SubjectStore",
     "Transmitter",
     "TransmitterEndpoints",
     "TransmitterSettings",
@@ -78,6 +82,7 @@ __all__ = [
     "matches_push_endpoint_pattern",
     "names_another_place",
     "standard_push_endpoint_policy",
+    "subject_key",
     "transmitter_app",
     "validate_push_endpoint_patterns",
 ]

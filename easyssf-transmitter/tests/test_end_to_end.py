@@ -66,15 +66,15 @@ async def test_receiver_registers_its_stream_at_the_transmitter_and_polls_what_i
     assert registrar is not None
     async with receiver:
         await eventually(lambda: registrar.state is StreamRegistrarState.REGISTERED, 5, what="the stream")
-        (stream,) = transmitter.stream_store.all(ISSUER)
+        (stream,) = await transmitter.stream_store.all(ISSUER)
         assert stream.receiver == "app" and stream.events_delivered == (EventTypes.CAEP_SESSION_REVOKED,)
         # the audience of the stream is the one the receiver expects of the SETs
-        publication = transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1")))
+        publication = await transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1")))
         (queued,) = publication.queued
         await eventually(lambda: handled == [("CaepSessionRevoked", "alice")], 5, what="the event")
 
-        def delivered() -> bool:
-            entry = transmitter.outbox.find(ISSUER, *queued)
+        async def delivered() -> bool:
+            entry = await transmitter.outbox.find(ISSUER, *queued)
             return entry is not None and entry.status is EntryStatus.DELIVERED
 
         await eventually(delivered, 5, what="the acknowledgement")
@@ -85,7 +85,7 @@ async def test_receiver_registers_its_stream_at_the_transmitter_and_polls_what_i
         await eventually(lambda: [event.state for event in verified] == [state], 5, what="the verification")
         assert not configured.verification.is_pending
         # an event the stream does not deliver reaches nobody
-        assert transmitter.publish(caep.Event.of("CaepCredentialChange"), ALICE).queued == ()  # type: ignore[arg-type]
+        assert (await transmitter.publish(caep.Event.of("CaepCredentialChange"), ALICE)).queued == ()  # type: ignore[arg-type]
     await client.aclose()
     await transmitter.stop()
 
@@ -114,20 +114,21 @@ async def test_transmitter_pushes_to_the_endpoint_of_the_receiver_and_gives_up_a
     await transmitter.start()
     async with receiver:
         await eventually(lambda: registrar.state is StreamRegistrarState.REGISTERED, 5, what="the stream")
-        (stream,) = transmitter.stream_store.all(ISSUER)
+        (stream,) = await transmitter.stream_store.all(ISSUER)
         assert stream.is_push and stream.request.delivery is not None
         assert stream.request.delivery.authorization_header == "Bearer push-secret"
-        (queued,) = transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-1").queued
+        (queued,) = (await transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-1")).queued
         await eventually(lambda: any(token.jti == queued[1] for token in handled), 5, what="the pushed SET")
-        entry = transmitter.outbox.find(ISSUER, *queued)
+        entry = await transmitter.outbox.find(ISSUER, *queued)
         assert entry is not None
-        await eventually(
-            lambda: transmitter.outbox.find(ISSUER, *queued).status is EntryStatus.DELIVERED,  # type: ignore[union-attr]
-            5,
-            what="the push to be recorded",
-        )
+
+        async def recorded() -> bool:
+            pushed = await transmitter.outbox.find(ISSUER, *queued)
+            return pushed is not None and pushed.status is EntryStatus.DELIVERED
+
+        await eventually(recorded, 5, what="the push to be recorded")
         # published again under its key: nothing is signed, nothing is pushed
-        assert transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-1").queued == ()
+        assert (await transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-1")).queued == ()
 
         # a SET the receiver refuses (RFC 8935, section 2.3) is given up: here one whose
         # Authorization header the receiver does not expect any more

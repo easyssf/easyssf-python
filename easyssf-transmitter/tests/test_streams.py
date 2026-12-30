@@ -21,7 +21,7 @@ async def test_request_without_credentials_or_with_unknown_ones_is_answered_with
         assert response.status == 401 and response.headers["WWW-Authenticate"] == challenge
         assert (await fixture.call("POST", "/streams", {}, token=token)).status == 401
         assert (await fixture.call("POST", "/poll/x", {}, token=token)).status == 401
-    assert fixture.transmitter.streams("receiver") == []
+    assert await fixture.transmitter.streams("receiver") == []
 
 
 async def test_receiver_with_read_access_may_read_and_poll_and_nothing_else(fixture: Fixture):
@@ -63,7 +63,7 @@ async def test_stream_request_that_cannot_be_taken_is_refused_with_the_member_th
     assert response.status == 400, response.body
     error = json.loads(response.body)
     assert error["err"] == "invalid_request" and member in error["description"]
-    assert fixture.transmitter.streams("receiver") == []
+    assert await fixture.transmitter.streams("receiver") == []
 
 
 async def test_request_that_is_no_json_object_or_too_large_is_refused(fixture: Fixture):
@@ -75,7 +75,7 @@ async def test_request_that_is_no_json_object_or_too_large_is_refused(fixture: F
 async def test_second_stream_of_a_receiver_is_refused_with_409(fixture: Fixture):
     await fixture.poll_stream()
     assert (await fixture.call("POST", "/streams", {})).status == 409
-    assert len(fixture.transmitter.streams("receiver")) == 1
+    assert len(await fixture.transmitter.streams("receiver")) == 1
     # another receiver has a stream of its own
     await fixture.poll_stream(token=OTHER_TOKEN)
 
@@ -176,7 +176,7 @@ async def test_receiver_creates_reads_updates_replaces_and_deletes_its_stream(fi
     updated = await fixture.json("PATCH", "/streams", {"stream_id": stream_id, "description": "second"})
     assert updated["description"] == "second" and updated["delivery"] == PUSH
     assert updated["events_delivered"] == [EventTypes.CAEP_SESSION_REVOKED], "what was not named stays"
-    kept = fixture.transmitter.stream_store.find(ISSUER, stream_id)
+    kept = await fixture.transmitter.stream_store.find(ISSUER, stream_id)
     assert kept is not None and kept.request.delivery is not None
     assert kept.request.delivery.authorization_header == "Bearer push-secret", "the header survives an update"
 
@@ -257,7 +257,7 @@ async def test_request_goes_to_the_transmitter_whose_issuer_its_url_is_below():
         return (await endpoints.handle(EndpointRequest(method, url, headers, body))).status
 
     assert await call("POST", "https://idp.example/t1/streams", "token-1") == 201
-    assert len(tenants["t1"].streams("app")) == 1 and tenants["t2"].streams("app") == []
+    assert len(await tenants["t1"].streams("app")) == 1 and await tenants["t2"].streams("app") == []
     # a token for one tenant is not a token for another
     assert await call("GET", "https://idp.example/t2/streams", "token-1") == 401
     assert await call("GET", "https://idp.example/t1/eu/streams", "token-1") == 401, "a transmitter of its own"

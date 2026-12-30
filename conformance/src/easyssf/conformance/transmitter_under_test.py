@@ -83,7 +83,7 @@ class TransmitterUnderTest:
         self._app = transmitter_app(endpoints)
         await transmitter.start()
 
-    def _publish_caep_events(self, stream: Stream) -> None:
+    async def _publish_caep_events(self, stream: Stream) -> None:
         transmitter = self._transmitter
         if transmitter is None:
             return
@@ -114,7 +114,7 @@ class TransmitterUnderTest:
         for event_type, payload in payloads.items():
             event = caep.Event.of(event_type, {"event_timestamp": now, **payload})
             assert event is not None
-            transmitter.publish(event, _USER)
+            await transmitter.publish(event, _USER)
         _log.info("Published the CAEP events for stream %s", stream.stream_id)
 
     @staticmethod

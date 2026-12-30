@@ -229,7 +229,13 @@ All notable changes to this project are documented in this file. The format foll
   [`examples-transmitter/fastapi/transmitter`](examples-transmitter/fastapi/transmitter) is an
   application on FastAPI that is a transmitter and nothing else. A push endpoint whose path names another
   place than it looks like, with a dot segment or a backslash, is refused, and a failed push is
-  tried nine times within about 31 hours. A push endpoint pattern, of a registration and of
+  tried nine times within about 31 hours. Its stores are protocols with coroutines (`StreamStore`,
+  `SubjectStore`, `OutboxStore`, `ReceiverRegistrationStore`), so `publish`, `set_status`, `poll`
+  and the stream management of a `Transmitter` are awaited. `easyssf.transmitter.sql`
+  (`easyssf-transmitter[sql]`) keeps all four in a database, in the tables of
+  `easyssf-transmitter-jdbc` with its migration scripts: streams and what waits for them survive
+  a restart, and several nodes deliver from one outbox, each claiming a SET before it pushes it. The metadata and the JWK Set may be read from a page of
+  another origin (CORS, `cors_enabled`), the endpoints that need a token never. A push endpoint pattern, of a registration and of
   `insecure_push_endpoint_urls`, is an exact URL, a URL without a query followed by `*`, or a
   scheme followed by `://*`, and is checked when it is configured; scheme, host and port are
   always the ones of the pattern.
@@ -240,15 +246,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 
+- `Signer` of `easyssf.core.signing` refuses a key that says it is for something else than
+  signing: a `use` other than `sig` (RFC 7517, section 4.2) or `key_ops` without `sign`
+  (section 4.3).
 - The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at, next
   to the `typ` header `JWT` it already had. Both are optional in RFC 7523 and listed by Microsoft
   Entra ID. An authorization server that validates `nbf` and whose clock is behind the receiver's
   by more than it tolerates refuses the assertion as not yet valid, where it took it before.
 - An event that logs the user out (`logout-user`, `CaepCredentialChange` by default) and names a
   session ends that session by itself, and then the sessions of the user if it names one: until
-- `Signer` of `easyssf.core.signing` refuses a key that says it is for something else than
-  signing: a `use` other than `sig` (RFC 7517, section 4.2) or `key_ops` without `sign`
-  (section 4.3).
   now the session stayed open where the event named no user, or where the terminator did not find
   the user in it. A `SessionTerminator` is called twice for such an event. An event type of both
   lists of a `SessionTerminationHandler` is handled as a user event, once.

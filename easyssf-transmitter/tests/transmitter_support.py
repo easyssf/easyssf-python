@@ -3,16 +3,23 @@ reaches them and the push endpoint of a receiver in-process."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
-from collections.abc import Awaitable, Callable
+import os
+import tempfile
+import threading
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 import httpx
+from sqlalchemy import Engine, create_engine
 
 from easyssf.core import DeliveryMethod
 from easyssf.core.signing import Signer
+from easyssf.core.sql import Operations, statements
 from easyssf.testing import ManualClock, shared_key
 from easyssf.transmitter import (
     EndpointRequest,
@@ -36,6 +43,79 @@ READ_TOKEN = "read-token"
 OTHER_TOKEN = "other-token"
 PUSH_URL = "https://app.example/ssf/push"
 EVENTS = ["CaepSessionRevoked", "CaepCredentialChange"]
+
+BACKENDS = ["memory", "sqlite"]
+"""Where the transmitters of the tests keep their state: in memory, and in the tables of
+``easyssf.transmitter.sql``, on SQLite always and on PostgreSQL, MySQL and MariaDB in containers
+with ``EASYSSF_DATABASE_TESTS=true``. Every test runs once for each."""
+if os.environ.get("EASYSSF_DATABASE_TESTS", "").strip().lower() == "true":
+    BACKENDS += ["postgresql", "mysql", "mariadb"]
+backend = "memory"
+"""The backend of the test that runs, set by the fixture of ``conftest.py``."""
+_containers: dict[str, Any] = {}
+_engines: list[Engine] = []
+
+
+def stop_containers() -> None:
+    for container in _containers.values():
+        container.stop()
+    _containers.clear()
+
+
+def dispose_engines() -> None:
+    while _engines:
+        _engines.pop().dispose()
+
+
+def run(coroutine: Coroutine[Any, Any, Any]) -> Any:
+    """Runs a coroutine to its end from code that is none, in a thread with a loop of its own:
+    ``new_fixture`` is called by tests that have a loop running."""
+    result: list[Any] = []
+    failure: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            result.append(asyncio.run(coroutine))
+        except BaseException as error:
+            failure.append(error)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    if failure:
+        raise failure[0]
+    return result[0]
+
+
+def new_database() -> Operations:
+    """A database of the backend of the test with the tables of the transmitter, empty."""
+    from easyssf.transmitter.sql import SCHEMA_SQL, Tables
+
+    if backend == "sqlite":
+        directory = tempfile.mkdtemp(prefix="easyssf-transmitter-")
+        engine = create_engine(f"sqlite:///{directory}/transmitter.db")
+    else:
+        if backend not in _containers:
+            if backend == "postgresql":
+                from testcontainers.community.postgres import PostgresContainer
+
+                container: Any = PostgresContainer("postgres:17-alpine", driver="psycopg")
+            else:
+                from testcontainers.community.mysql import MySqlContainer
+
+                image = "mysql:8.4" if backend == "mysql" else "mariadb:11.4"
+                container = MySqlContainer(image, dialect="pymysql")
+            container.start()
+            _containers[backend] = container
+        engine = create_engine(_containers[backend].get_connection_url())
+    _engines.append(engine)
+    with engine.begin() as connection:
+        for table in Tables().all:
+            with contextlib.suppress(Exception), connection.begin_nested():
+                connection.exec_driver_sql(f"DROP TABLE {table}")
+        for statement in statements(SCHEMA_SQL):
+            connection.exec_driver_sql(statement)
+    return Operations(engine)
 
 
 class ScriptedPusher:
@@ -101,16 +181,32 @@ def new_fixture(**settings: Any) -> Fixture:
     pusher = ScriptedPusher()
     key = shared_key()
     deferred: list[Callable[[], None]] = []
-    registrations = InMemoryReceiverRegistrationStore()
+    stores: dict[str, Any] = {"registrations": InMemoryReceiverRegistrationStore()}
+    if backend != "memory":
+        from easyssf.transmitter.sql import (
+            SqlOutboxStore,
+            SqlReceiverRegistrationStore,
+            SqlStreamStore,
+            SqlSubjectStore,
+        )
+
+        operations = settings.pop("operations", None) or new_database()
+        stores = {
+            "streams": SqlStreamStore(operations, clock=clock),
+            "subjects": SqlSubjectStore(operations),
+            "outbox": SqlOutboxStore(operations, clock=clock),
+            "registrations": SqlReceiverRegistrationStore(operations),
+        }
+    settings.pop("operations", None)
     for registration in settings.pop("registrations", ()):
-        registrations.save(settings.get("issuer", ISSUER), registration)
+        run(stores["registrations"].save(settings.get("issuer", ISSUER), registration))
     transmitter = Transmitter(
         TransmitterSettings(settings.pop("issuer", ISSUER), events_supported=EVENTS, **settings),
         Signer(key.key, key_id=key.key_id),
         pusher=pusher,
         outbox_settings=OutboxSettings(interval=timedelta(hours=1)),
-        registrations=registrations,
         clock=clock,
+        **stores,
     )
     authenticator = any_of(
         FixedTokenAuthenticator("receiver", TOKEN),

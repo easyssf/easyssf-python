@@ -173,13 +173,13 @@ class TransmitterEndpoints:
             presented = bool(request.header("authorization").strip())
             challenge = 'Bearer error="invalid_token"' if presented else "Bearer"
             return EndpointResponse(401, {"WWW-Authenticate": challenge})
-        registration = transmitter.receiver_registration(receiver.name)
+        registration = await transmitter.receiver_registration(receiver.name)
         most = registration.access if registration is not None else None
         # the most the receiver may do, whatever its credentials allow
         if most is not None and receiver.access is not None and not most.allows(receiver.access):
             receiver = AuthenticatedReceiver(receiver.name, most)
         try:
-            return self._dispatch(transmitter, receiver, method, path, request)
+            return await self._dispatch(transmitter, receiver, method, path, request)
         except StreamManagementError as error:
             response = EndpointResponse.error(error.status, error.code, error.description)
             if error.retry_after is not None:
@@ -189,7 +189,7 @@ class TransmitterEndpoints:
                 )
             return response
 
-    def _dispatch(
+    async def _dispatch(
         self,
         transmitter: Transmitter,
         receiver: AuthenticatedReceiver,
@@ -211,31 +211,31 @@ class TransmitterEndpoints:
                 if not read:
                     return forbidden
                 if "stream_id" in query:
-                    return EndpointResponse.json(200, transmitter.stream(name, query["stream_id"]).claims)
-                return EndpointResponse.json(200, [stream.claims for stream in transmitter.streams(name)])
+                    return EndpointResponse.json(200, (await transmitter.stream(name, query["stream_id"])).claims)
+                return EndpointResponse.json(200, [stream.claims for stream in await transmitter.streams(name)])
             if method not in ("POST", "PATCH", "PUT", "DELETE"):
                 return _not_allowed("GET, POST, PATCH, PUT, DELETE")
             if not manage:
                 return forbidden
             if method == "DELETE":
-                transmitter.delete_stream(name, query.get("stream_id", ""))
+                await transmitter.delete_stream(name, query.get("stream_id", ""))
                 return EndpointResponse(204)
             body = _body(request)
             if method == "POST":
-                return EndpointResponse.json(201, transmitter.create_stream(name, body).claims)
+                return EndpointResponse.json(201, (await transmitter.create_stream(name, body)).claims)
             if method == "PATCH":
-                return EndpointResponse.json(200, transmitter.update_stream(name, body).claims)
-            return EndpointResponse.json(200, transmitter.replace_stream(name, body).claims)
+                return EndpointResponse.json(200, (await transmitter.update_stream(name, body)).claims)
+            return EndpointResponse.json(200, (await transmitter.replace_stream(name, body)).claims)
         if path == "/status":
             if method == "GET":
                 if not read:
                     return forbidden
-                return EndpointResponse.json(200, transmitter.status(name, query.get("stream_id", "")).claims)
+                return EndpointResponse.json(200, (await transmitter.status(name, query.get("stream_id", ""))).claims)
             if method != "POST":
                 return _not_allowed("GET, POST")
             if not manage:
                 return forbidden
-            return EndpointResponse.json(200, transmitter.update_status(name, _body(request)).claims)
+            return EndpointResponse.json(200, (await transmitter.update_status(name, _body(request))).claims)
         if path in ("/subjects/add", "/subjects/remove", "/verify"):
             if method != "POST":
                 return _not_allowed("POST")
@@ -243,14 +243,14 @@ class TransmitterEndpoints:
                 return forbidden
             body = _body(request)
             if path == "/verify":
-                transmitter.request_verification(name, body)
+                await transmitter.request_verification(name, body)
                 return EndpointResponse(204)
             if path == "/subjects/add":
                 # SSF 1.0, section 8.1.3.2: 200 for a subject that was added
-                transmitter.add_subject(name, body)
+                await transmitter.add_subject(name, body)
                 return EndpointResponse(200)
             # section 8.1.3.3: 204 for one that was removed
-            transmitter.remove_subject(name, body)
+            await transmitter.remove_subject(name, body)
             return EndpointResponse(204)
         if path.startswith("/poll/") and "/" not in path[len("/poll/") :]:
             if method != "POST":
@@ -259,7 +259,7 @@ class TransmitterEndpoints:
             if not read:
                 return forbidden
             return EndpointResponse.json(
-                200, transmitter.poll(name, path[len("/poll/") :], _body(request, empty_ok=True))
+                200, await transmitter.poll(name, path[len("/poll/") :], _body(request, empty_ok=True))
             )
         return EndpointResponse.error(404, "not_found", "There is no such endpoint")
 

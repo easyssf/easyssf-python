@@ -48,7 +48,7 @@ jobs:
           enable-cache: true
       - run: uv sync --all-packages
       # the databases run in containers that testcontainers starts
-      - run: uv run pytest -q easyssf-receiver-sqlalchemy
+      - run: uv run pytest -q easyssf-receiver-sqlalchemy easyssf-transmitter
         env:
           EASYSSF_DATABASE_TESTS: "true"
 

@@ -10,13 +10,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Protocol
 
 from easyssf.core import DeliveryMethod, StreamState, event_types
 
 from .auth import ReceiverAccess
 from .settings import matches_push_endpoint_pattern, validate_push_endpoint_patterns
 
-__all__ = ["InMemoryReceiverRegistrationStore", "ReceiverRegistration"]
+__all__ = ["InMemoryReceiverRegistrationStore", "ReceiverRegistration", "ReceiverRegistrationStore"]
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,37 @@ class ReceiverRegistration:
         return matches_push_endpoint_pattern(patterns, endpoint_url)
 
 
+class ReceiverRegistrationStore(Protocol):
+    """Keeps what transmitters know of their receivers, by issuer and name. Every operation
+    names the issuer: a receiver and a client are known for their transmitter only.
+    :class:`InMemoryReceiverRegistrationStore` keeps them for one process,
+    ``easyssf.transmitter.sql.SqlReceiverRegistrationStore`` in a database."""
+
+    async def save(self, issuer: str, registration: ReceiverRegistration) -> None:
+        """Keeps the registration, in place of the one with its name.
+
+        Raises:
+            ValueError: another receiver of the transmitter is that client already.
+        """
+        ...
+
+    async def find(self, issuer: str, name: str) -> ReceiverRegistration | None:
+        """The registration of the receiver of that name, ``None`` if it is not registered."""
+        ...
+
+    async def find_by_client_id(self, issuer: str, client_id: str) -> ReceiverRegistration | None:
+        """The registration of the receiver that is the client, ``None`` if there is none."""
+        ...
+
+    async def all(self, issuer: str) -> list[ReceiverRegistration]:
+        """The registrations of a transmitter."""
+        ...
+
+    async def delete(self, issuer: str, name: str) -> bool:
+        """Removes a registration; whether there was one."""
+        ...
+
+
 class InMemoryReceiverRegistrationStore:
     """Registrations by issuer and name. Every operation names the issuer: a receiver and a
     client are known for their transmitter only."""
@@ -92,7 +124,7 @@ class InMemoryReceiverRegistrationStore:
     def __init__(self) -> None:
         self._registrations: dict[tuple[str, str], ReceiverRegistration] = {}
 
-    def save(self, issuer: str, registration: ReceiverRegistration) -> None:
+    async def save(self, issuer: str, registration: ReceiverRegistration) -> None:
         """Keeps the registration, in place of the one with its name.
 
         Raises:
@@ -100,16 +132,16 @@ class InMemoryReceiverRegistrationStore:
         """
         issuer = issuer.rstrip("/")
         if registration.client_id:
-            other = self.find_by_client_id(issuer, registration.client_id)
+            other = await self.find_by_client_id(issuer, registration.client_id)
             if other is not None and other.name != registration.name:
                 raise ValueError(f"the client {registration.client_id} is the receiver {other.name} already")
         self._registrations[(issuer, registration.name)] = registration
 
-    def find(self, issuer: str, name: str) -> ReceiverRegistration | None:
+    async def find(self, issuer: str, name: str) -> ReceiverRegistration | None:
         """The registration of the receiver of that name, ``None`` if it is not registered."""
         return self._registrations.get((issuer.rstrip("/"), name))
 
-    def find_by_client_id(self, issuer: str, client_id: str) -> ReceiverRegistration | None:
+    async def find_by_client_id(self, issuer: str, client_id: str) -> ReceiverRegistration | None:
         """The registration of the receiver that is the client, ``None`` if there is none."""
         issuer = issuer.rstrip("/")
         for (owner, _), registration in self._registrations.items():
@@ -117,11 +149,11 @@ class InMemoryReceiverRegistrationStore:
                 return registration
         return None
 
-    def all(self, issuer: str) -> list[ReceiverRegistration]:
+    async def all(self, issuer: str) -> list[ReceiverRegistration]:
         """The registrations of a transmitter."""
         issuer = issuer.rstrip("/")
         return [registration for (owner, _), registration in self._registrations.items() if owner == issuer]
 
-    def delete(self, issuer: str, name: str) -> bool:
+    async def delete(self, issuer: str, name: str) -> bool:
         """Removes a registration; whether there was one."""
         return self._registrations.pop((issuer.rstrip("/"), name), None) is not None

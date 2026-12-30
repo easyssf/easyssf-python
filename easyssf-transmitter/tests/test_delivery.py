@@ -28,8 +28,8 @@ CREDENTIAL_CHANGE = caep.Event.of("CaepCredentialChange", {"change_type": "updat
 assert SESSION_REVOKED is not None and CREDENTIAL_CHANGE is not None
 
 
-def statuses(fixture: Fixture, stream_id: str) -> list[EntryStatus]:
-    return [entry.status for entry in fixture.transmitter.outbox.of_stream(ISSUER, stream_id)]
+async def statuses(fixture: Fixture, stream_id: str) -> list[EntryStatus]:
+    return [entry.status for entry in await fixture.transmitter.outbox.of_stream(ISSUER, stream_id)]
 
 
 def set_of(encoded_set: str) -> EventToken:
@@ -45,37 +45,37 @@ def types_of(sets: dict[str, str]) -> list[str]:
 
 async def test_event_of_a_type_or_a_subject_the_stream_does_not_get_is_not_queued(fixture: Fixture):
     stream_id = await fixture.poll_stream(["CaepSessionRevoked"])
-    assert fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE).queued == ()
+    assert (await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)).queued == ()
     # an event type of the application that the transmitter does not support
-    assert fixture.transmitter.publish(GenericEvent("https://events.example/thing"), ALICE).queued == ()
+    assert (await fixture.transmitter.publish(GenericEvent("https://events.example/thing"), ALICE)).queued == ()
     # a subject the receiver removed (default_subjects ALL)
     # SSF 1.0, section 8.1.3.3: 204 for a subject that was removed
     await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE}, status=204)
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
-    assert fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1"))).queued == ()
-    assert len(fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com")).queued) == 1
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued == ()
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1")))).queued == ()
+    assert len((await fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com"))).queued) == 1
 
 
 async def test_stream_gets_the_events_of_the_subjects_its_receiver_added_where_none_is_the_default():
     fixture = new_fixture(default_subjects="NONE")
     stream_id = await fixture.poll_stream()
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued == ()
     await fixture.json("POST", "/subjects/add", {"stream_id": stream_id, "subject": ALICE, "verified": True})
-    assert len(fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued) == 1
+    assert len((await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued) == 1
     # a member of a complex subject counts
-    assert len(fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1"))).queued) == 1
-    assert fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com")).queued == ()
+    assert len((await fixture.transmitter.publish(SESSION_REVOKED, complex_subject(ALICE, opaque("s1")))).queued) == 1
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, email("bob@example.com"))).queued == ()
     await fixture.json("POST", "/subjects/remove", {"stream_id": stream_id, "subject": ALICE}, status=204)
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued == ()
 
 
 async def test_disabled_stream_drops_what_waits_and_what_comes(fixture: Fixture):
     # SSF 1.0, section 8.1.2
     stream_id = await fixture.poll_stream()
-    fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "disabled"})
-    assert statuses(fixture, stream_id) == []
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued == ()
+    assert await statuses(fixture, stream_id) == []
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued == ()
     # a verification request for a disabled stream does nothing
     assert (await fixture.call("POST", "/verify", {"stream_id": stream_id, "state": "s"})).status == 204
     assert (await fixture.poll(stream_id)) == {"sets": {}, "moreAvailable": False}
@@ -83,11 +83,11 @@ async def test_disabled_stream_drops_what_waits_and_what_comes(fixture: Fixture)
 
 async def test_paused_stream_holds_its_events_and_delivers_them_when_it_is_enabled_again(fixture: Fixture):
     stream_id = await fixture.poll_stream()
-    fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "paused"})
-    fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)
+    await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)
     await fixture.call("POST", "/verify", {"stream_id": stream_id, "state": "s"})
-    assert statuses(fixture, stream_id) == [EntryStatus.HELD] * 3
+    assert await statuses(fixture, stream_id) == [EntryStatus.HELD] * 3
     assert (await fixture.poll(stream_id))["sets"] == {}
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "enabled"})
     sets = (await fixture.poll(stream_id))["sets"]
@@ -104,19 +104,19 @@ async def test_set_queued_before_a_stream_was_disabled_is_not_delivered_after_it
     # a publisher that read the stream before it was disabled queues its SET afterwards: the SET
     # carries the generation of the stream it read, and is dropped at the push
     stream_id = await fixture.push_stream()
-    before = fixture.transmitter.stream_store.find(ISSUER, stream_id)
+    before = await fixture.transmitter.stream_store.find(ISSUER, stream_id)
     assert before is not None and before.generation == 0
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "disabled"})
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "enabled"})
-    now = fixture.transmitter.stream_store.find(ISSUER, stream_id)
+    now = await fixture.transmitter.stream_store.find(ISSUER, stream_id)
     assert now is not None and now.generation == 1
     late = OutboxEntry(ISSUER, stream_id, "late", "e30.e30.sig", True, fixture.clock(), generation=0)
-    assert fixture.transmitter.outbox.add(late)
-    fresh = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    assert await fixture.transmitter.outbox.add(late)
+    fresh = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
 
     assert await fixture.transmitter.drain() == 1
     assert [claims_of(pushed)["jti"] for _, _, pushed in fixture.pusher.pushed] == [fresh]
-    assert fixture.transmitter.outbox.find(ISSUER, stream_id, "late") is None, "dropped, not kept for later"
+    assert await fixture.transmitter.outbox.find(ISSUER, stream_id, "late") is None, "dropped, not kept for later"
 
 
 async def test_poll_drops_sets_of_an_earlier_generation_and_reads_again_for_the_places_they_took(fixture: Fixture):
@@ -124,15 +124,15 @@ async def test_poll_drops_sets_of_an_earlier_generation_and_reads_again_for_the_
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "disabled"})
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "enabled"})
     for index in range(3):
-        fixture.transmitter.outbox.add(
+        await fixture.transmitter.outbox.add(
             OutboxEntry(ISSUER, stream_id, f"late-{index}", "e30.e30.sig", False, fixture.clock(), generation=0)
         )
-    fresh = [fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1] for _ in range(3)]
+    fresh = [(await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1] for _ in range(3)]
 
     # the first read finds the two late SETs: the answer is built from a read without them
     answer = await fixture.poll(stream_id, {"maxEvents": 2})
     assert list(answer["sets"]) == fresh[:2] and answer["moreAvailable"] is True
-    assert [entry.jti for entry in fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == fresh
+    assert [entry.jti for entry in await fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == fresh
     answer = await fixture.poll(stream_id, {"maxEvents": 2, "ack": fresh[:2]})
     assert list(answer["sets"]) == fresh[2:] and answer["moreAvailable"] is False
 
@@ -144,43 +144,43 @@ async def test_poll_that_keeps_finding_sets_of_an_earlier_generation_gives_up_re
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "disabled"})
     await fixture.json("POST", "/status", {"stream_id": stream_id, "status": "enabled"})
     for index in range(10):
-        fixture.transmitter.outbox.add(
+        await fixture.transmitter.outbox.add(
             OutboxEntry(ISSUER, stream_id, f"late-{index:02}", "e30.e30.sig", False, fixture.clock(), generation=0)
         )
-    fresh = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    fresh = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     # three reads of two places each drop six, four late SETs are left before the fresh one: the
     # answer carries none of them, and says that there is more
     answer = await fixture.poll(stream_id, {"maxEvents": 2})
     assert answer == {"sets": {}, "moreAvailable": True}
-    waiting = [entry.jti for entry in fixture.transmitter.outbox.of_stream(ISSUER, stream_id)]
+    waiting = [entry.jti for entry in await fixture.transmitter.outbox.of_stream(ISSUER, stream_id)]
     assert len(waiting) == 5 and waiting[-1] == fresh
     # the next poll drops the four that are left and hands out what is not late
     assert list((await fixture.poll(stream_id, {"maxEvents": 2}))["sets"]) == [fresh]
-    assert [entry.jti for entry in fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == [fresh]
+    assert [entry.jti for entry in await fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == [fresh]
 
 
 async def test_set_the_receiver_reports_an_error_for_is_not_sent_again(fixture: Fixture):
     stream_id = await fixture.poll_stream()
-    refused = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
-    accepted = fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE).queued[0][1]
+    refused = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
+    accepted = (await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)).queued[0][1]
     assert list((await fixture.poll(stream_id))["sets"]) == [refused, accepted]
     # neither acknowledged nor reported: handed out again (RFC 8936, section 2.4)
     assert list((await fixture.poll(stream_id))["sets"]) == [refused, accepted]
     errors = {refused: {"err": "invalid_audience", "description": "not for me"}}
     assert (await fixture.poll(stream_id, {"ack": [accepted], "setErrs": errors}))["sets"] == {}
-    given_up = fixture.transmitter.outbox.find(ISSUER, stream_id, refused)
+    given_up = await fixture.transmitter.outbox.find(ISSUER, stream_id, refused)
     assert given_up is not None and given_up.status is EntryStatus.DEAD_LETTER
     assert given_up.cause is DeadLetterCause.RECEIVER_ERROR and "invalid_audience: not for me" in given_up.last_error
-    delivered = fixture.transmitter.outbox.find(ISSUER, stream_id, accepted)
+    delivered = await fixture.transmitter.outbox.find(ISSUER, stream_id, accepted)
     assert delivered is not None and delivered.status is EntryStatus.DELIVERED
 
 
 async def test_set_the_receiver_refuses_with_400_is_given_up_and_not_pushed_again(fixture: Fixture):
     stream_id = await fixture.push_stream()
-    jti = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    jti = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     fixture.pusher.answer(PushOutcome.REFUSED, error='400 {"err":"invalid_key"}')
     assert await fixture.transmitter.drain() == 0
-    entry = fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
     assert entry is not None and entry.status is EntryStatus.DEAD_LETTER and entry.cause is DeadLetterCause.HANDLER
     assert "invalid_key" in entry.last_error
     fixture.clock.advance(timedelta(days=1))
@@ -197,11 +197,11 @@ async def test_set_is_not_pushed_to_an_endpoint_that_is_no_longer_allowed(fixtur
         push_endpoint_policy=lambda url, receiver: "" if allowed[0] else "the host is not one of this receiver",
     )
     delivery = {"method": "urn:ietf:rfc:8935", "endpoint_url": PUSH_URL}
-    stream_id = transmitter.create_stream("receiver", {"delivery": delivery}).stream_id
-    jti = transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    stream_id = (await transmitter.create_stream("receiver", {"delivery": delivery})).stream_id
+    jti = (await transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     allowed[0] = False
     assert await transmitter.drain() == 0 and fixture.pusher.pushed == []
-    entry = transmitter.outbox.find(ISSUER, stream_id, jti)
+    entry = await transmitter.outbox.find(ISSUER, stream_id, jti)
     assert entry is not None and entry.status is EntryStatus.DEAD_LETTER
     assert "the push endpoint is not allowed" in entry.last_error
 
@@ -211,7 +211,7 @@ async def test_set_is_not_pushed_to_an_endpoint_that_is_no_longer_allowed(fixtur
 
 async def test_published_event_is_signed_as_a_set_and_pushed_with_the_header_of_the_receiver(fixture: Fixture):
     stream_id = await fixture.push_stream(header="Bearer push-secret")
-    publication = fixture.transmitter.publish(SESSION_REVOKED, ALICE, txn="txn-1")
+    publication = await fixture.transmitter.publish(SESSION_REVOKED, ALICE, txn="txn-1")
     assert publication.txn == "txn-1" and [stream for stream, _ in publication.queued] == [stream_id]
     assert await fixture.transmitter.drain() == 1
     ((url, header, encoded_set),) = fixture.pusher.pushed
@@ -222,20 +222,20 @@ async def test_published_event_is_signed_as_a_set_and_pushed_with_the_header_of_
     assert token.issuer == ISSUER and token.audience == ["receiver"] and token.txn == "txn-1"
     assert token.subject_id == ALICE
     assert token.events == {EventTypes.CAEP_SESSION_REVOKED: {"reason_admin": {"en": "Logged out"}}}
-    assert statuses(fixture, stream_id) == [EntryStatus.DELIVERED]
+    assert await statuses(fixture, stream_id) == [EntryStatus.DELIVERED]
     assert await fixture.transmitter.drain() == 0 and len(fixture.pusher.pushed) == 1, "pushed once"
 
 
 async def test_failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_attempt(fixture: Fixture):
     stream_id = await fixture.push_stream()
-    jti = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    jti = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     waits = [1, 5, 30, 120, 600, 3600, 21600, 86400]
     # an attempt more than there are delays, or the last delay is never waited: about 31 hours
     assert OutboxSettings().max_attempts == len(waits) + 1 and 31 * 3600 < sum(waits) < 32 * 3600
     for attempt, wait in enumerate(waits, start=1):
         fixture.pusher.answer(PushOutcome.FAILED, error="503 down")
         assert await fixture.transmitter.drain() == 0
-        entry = fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+        entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
         assert entry is not None and entry.status is EntryStatus.PENDING and entry.attempts == attempt
         # not before its backoff is over
         fixture.clock.advance(timedelta(seconds=wait - 1))
@@ -244,20 +244,20 @@ async def test_failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_
         fixture.clock.advance(timedelta(seconds=1))
     fixture.pusher.answer(PushOutcome.FAILED, error="503 still down")
     await fixture.transmitter.drain()
-    entry = fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
     assert entry is not None and entry.status is EntryStatus.DEAD_LETTER and entry.attempts == 9
     assert entry.cause is DeadLetterCause.ATTEMPTS_EXHAUSTED and entry.last_error == "503 still down"
 
 
 async def test_receiver_that_asks_to_wait_is_waited_for_and_no_attempt_is_counted(fixture: Fixture):
     stream_id = await fixture.push_stream()
-    first = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
-    second = fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE).queued[0][1]
+    first = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
+    second = (await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)).queued[0][1]
     fixture.pusher.answer(PushOutcome.RETRY_AFTER, retry_after=timedelta(seconds=30))
     assert await fixture.transmitter.drain() == 0
     # after a failure the other SETs of that stream are left for the next tick
     assert len(fixture.pusher.pushed) == 1
-    entry = fixture.transmitter.outbox.find(ISSUER, stream_id, first)
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, first)
     assert entry is not None and entry.attempts == 0 and entry.status is EntryStatus.PENDING
     fixture.clock.advance(timedelta(seconds=31))
     assert await fixture.transmitter.drain() == 2
@@ -268,32 +268,32 @@ async def test_sets_of_a_stream_that_is_gone_or_no_longer_pushed_to_are_given_up
     fixture: Fixture,
 ):
     stream_id = await fixture.push_stream()
-    jti = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    jti = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     # the receiver changes the delivery: what waits is fetched now
     await fixture.json("PATCH", "/streams", {"stream_id": stream_id, "delivery": {"method": "urn:ietf:rfc:8936"}})
     assert await fixture.transmitter.drain() == 0 and fixture.pusher.pushed == []
     assert list((await fixture.poll(stream_id))["sets"]) == [jti]
     # a stream that is deleted takes what waits with it
     assert (await fixture.call("DELETE", f"/streams?stream_id={stream_id}")).status == 204
-    assert fixture.transmitter.outbox.of_stream(ISSUER, stream_id) == []
+    assert await fixture.transmitter.outbox.of_stream(ISSUER, stream_id) == []
 
 
 async def test_delivered_and_given_up_entries_are_kept_for_a_while_and_then_removed(fixture: Fixture):
     stream_id = await fixture.poll_stream()
-    delivered = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+    delivered = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
     await fixture.poll(stream_id, {"maxEvents": 0, "ack": [delivered]})
-    never_fetched = fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE).queued[0][1]
+    never_fetched = (await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE)).queued[0][1]
     fixture.clock.advance(timedelta(minutes=61))
     await fixture.transmitter.drain()
-    assert [entry.jti for entry in fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == [never_fetched]
+    assert [entry.jti for entry in await fixture.transmitter.outbox.of_stream(ISSUER, stream_id)] == [never_fetched]
     # a SET nobody fetched is given up after a week, and removed a week after that
     fixture.clock.advance(timedelta(days=7))
     await fixture.transmitter.drain()
-    entry = fixture.transmitter.outbox.find(ISSUER, stream_id, never_fetched)
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, never_fetched)
     assert entry is not None and entry.cause is DeadLetterCause.PENDING_MAX_AGE
     fixture.clock.advance(timedelta(days=7, seconds=1))
     await fixture.transmitter.drain()
-    assert fixture.transmitter.outbox.of_stream(ISSUER, stream_id) == []
+    assert await fixture.transmitter.outbox.of_stream(ISSUER, stream_id) == []
 
 
 # publishing
@@ -303,26 +303,28 @@ async def test_event_published_under_an_idempotency_key_is_the_same_set_however_
     fixture: Fixture,
 ):
     stream_id = await fixture.poll_stream()
-    first = fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1")
-    again = fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1")
+    first = await fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1")
+    again = await fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1")
     assert len(first.queued) == 1 and again.queued == () and again.duplicates == (stream_id,)
     jti = first.queued[0][1]
     assert len(jti) == 64 and "logout" not in jti, "the jti tells nothing of the key"
     assert list((await fixture.poll(stream_id))["sets"]) == [jti]
     # also after it was delivered, for as long as the entry is kept
     await fixture.poll(stream_id, {"maxEvents": 0, "ack": [jti]})
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1").queued == ()
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s1")).queued == ()
     # another event type, another key and no key are other SETs
-    assert fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE, idempotency_key="logout-s1").queued[0][1] != jti
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s2").queued[0][1] != jti
-    assert fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1] != jti
+    assert (await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE, idempotency_key="logout-s1")).queued[0][
+        1
+    ] != jti
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE, idempotency_key="logout-s2")).queued[0][1] != jti
+    assert (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1] != jti
 
 
 async def test_sets_of_one_occurrence_carry_one_transaction_id_and_each_publication_has_one(fixture: Fixture):
     stream_id = await fixture.poll_stream()
-    one = fixture.transmitter.publish(SESSION_REVOKED, ALICE)
-    other = fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE, txn=one.txn)
-    apart = fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    one = await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    other = await fixture.transmitter.publish(CREDENTIAL_CHANGE, ALICE, txn=one.txn)
+    apart = await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
     assert one.txn and other.txn == one.txn and apart.txn != one.txn
     sets = (await fixture.poll(stream_id))["sets"]
     assert [set_of(encoded).txn for encoded in sets.values()] == [one.txn, one.txn, apart.txn]
@@ -339,12 +341,12 @@ async def test_set_published_in_a_transaction_is_queued_with_it_and_pushed_after
         clock=fixture.clock,
     )
     delivery = {"method": "urn:ietf:rfc:8935", "endpoint_url": PUSH_URL}
-    stream_id = transmitter.create_stream("receiver", {"delivery": delivery}).stream_id
+    stream_id = (await transmitter.create_stream("receiver", {"delivery": delivery})).stream_id
     await transmitter.start()
     try:
-        jti = transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
+        jti = (await transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
         # queued with the transaction, and not pushed before its commit, also not by a tick
-        entry = transmitter.outbox.find(ISSUER, stream_id, jti)
+        entry = await transmitter.outbox.find(ISSUER, stream_id, jti)
         assert entry is not None and entry.status is EntryStatus.PENDING
         await asyncio.sleep(0.02)
         assert await transmitter.drain() == 0
@@ -354,7 +356,7 @@ async def test_set_published_in_a_transaction_is_queued_with_it_and_pushed_after
         for task in after_commit:
             task()
         await eventually(lambda: len(fixture.pusher.pushed) == 1, what="the push after the commit")
-        entry = transmitter.outbox.find(ISSUER, stream_id, jti)
+        entry = await transmitter.outbox.find(ISSUER, stream_id, jti)
         assert entry is not None and entry.status is EntryStatus.PENDING and entry.attempts == 1
         fixture.clock.advance(timedelta(seconds=2))
         assert await transmitter.drain() == 1
@@ -372,18 +374,18 @@ async def test_set_of_a_transaction_that_has_not_committed_is_not_handed_out_to_
         pusher=fixture.pusher,
         after_commit=after_commit.append,
     )
-    stream_id = transmitter.create_stream("receiver", {}).stream_id
-    jti = transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
-    assert transmitter.poll("receiver", stream_id, {}) == {"sets": {}, "moreAvailable": False}
+    stream_id = (await transmitter.create_stream("receiver", {})).stream_id
+    jti = (await transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
+    assert await transmitter.poll("receiver", stream_id, {}) == {"sets": {}, "moreAvailable": False}
     after_commit[0]()
-    assert list(transmitter.poll("receiver", stream_id, {})["sets"]) == [jti]
+    assert list((await transmitter.poll("receiver", stream_id, {}))["sets"]) == [jti]
 
 
 async def test_application_sets_the_status_and_the_receiver_is_told_with_a_stream_updated_event(fixture: Fixture):
     # SSF 1.0, section 8.1.5: the event is about the stream itself and goes out whatever the status
     stream_id = await fixture.poll_stream()
-    fixture.transmitter.publish(SESSION_REVOKED, ALICE)
-    status = fixture.transmitter.set_status(stream_id, StreamState.PAUSED, "maintenance")
+    await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    status = await fixture.transmitter.set_status(stream_id, StreamState.PAUSED, "maintenance")
     assert status.is_paused and status.reason == "maintenance"
     sets = (await fixture.poll(stream_id))["sets"]
     (updated,) = [StreamEvent.in_token(set_of(encoded))[0] for encoded in sets.values()]
@@ -391,7 +393,7 @@ async def test_application_sets_the_status_and_the_receiver_is_told_with_a_strea
     assert set_of(next(iter(sets.values()))).subject_id == {"format": "opaque", "id": stream_id}
     await fixture.poll(stream_id, {"maxEvents": 0, "ack": list(sets)})
     # disabled: what waits is dropped, the event about the status still goes out
-    fixture.transmitter.set_status(stream_id, StreamState.DISABLED)
+    await fixture.transmitter.set_status(stream_id, StreamState.DISABLED)
     sets = (await fixture.poll(stream_id))["sets"]
     assert types_of(sets) == [EventTypes.SSF_STREAM_UPDATED]
 
@@ -400,10 +402,10 @@ async def test_transmitter_that_starts_puts_right_what_waits_for_its_streams(fix
     stream_id = await fixture.poll_stream()
     held = OutboxEntry(ISSUER, stream_id, "held", "e30.e30.sig", False, fixture.clock(), status=EntryStatus.HELD)
     orphan = OutboxEntry(ISSUER, "gone", "orphan", "e30.e30.sig", True, fixture.clock())
-    fixture.transmitter.outbox.add(held)
-    fixture.transmitter.outbox.add(orphan)
-    fixture.transmitter.reconcile_streams()
+    await fixture.transmitter.outbox.add(held)
+    await fixture.transmitter.outbox.add(orphan)
+    await fixture.transmitter.reconcile_streams()
     # held though the stream is enabled: due again
-    assert statuses(fixture, stream_id) == [EntryStatus.PENDING]
-    gone = fixture.transmitter.outbox.find(ISSUER, "gone", "orphan")
+    assert await statuses(fixture, stream_id) == [EntryStatus.PENDING]
+    gone = await fixture.transmitter.outbox.find(ISSUER, "gone", "orphan")
     assert gone is not None and gone.cause is DeadLetterCause.ORPHANED

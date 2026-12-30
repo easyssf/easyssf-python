@@ -95,7 +95,7 @@ def create_app(
         )
         assert event is not None
         subject = complex_subject(iss_sub(transmitter.issuer, user), opaque(session))
-        publication = transmitter.publish(event, subject, idempotency_key=f"logout-{session}")
+        publication = await transmitter.publish(event, subject, idempotency_key=f"logout-{session}")
         _log.info("Published the logout of %s to %d stream(s)", user, len(publication.queued))
         return {"txn": publication.txn, "streams": len(publication.queued), "duplicates": len(publication.duplicates)}
 

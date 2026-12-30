@@ -60,6 +60,9 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 120
 filterwarnings = [
     "error::DeprecationWarning:easyssf.*",
+    # a coroutine nobody awaited is a call that did not happen
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
     "ignore:EdDSA is deprecated:joserfc.errors.SecurityWarning",
     "ignore:Key size should be:joserfc.errors.SecurityWarning",
 ]
@@ -87,6 +90,7 @@ ignore = [
 # the statements of the stores are built with the names of tables, which are checked to be names
 "easyssf-core/src/easyssf/core/sql/*" = ["S608"]
 "easyssf-receiver-sqlalchemy/src/**" = ["S608"]
+"easyssf-transmitter/src/easyssf/transmitter/sql/*" = ["S608"]
 "conformance/**" = ["S"]
 "examples-receiver/**" = ["S"]
 "examples-transmitter/**" = ["S"]

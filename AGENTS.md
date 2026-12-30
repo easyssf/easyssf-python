@@ -34,7 +34,7 @@ Distributions, in dependency order:
 | `easyssf-receiver-sqlalchemy` | `easyssf.sqlalchemy` | The three tables shared with Java, Go, .NET and Rust, on SQLAlchemy 2 (sync and async engines): `SqlJtiDedupStore`, `SqlTokenRevocationStore`, `SqlPollAckStore`, `Stores` (the three from a `ReceiverConfig`, `prepare_tables`, `cleanup`), the schema with its migrations and the check that identifiers are compared exactly; the shared part (`Operations`, `Migrator`, `key`) is `easyssf.core.sql`, behind the extra `easyssf-core[sql]` | Go `receiver/sqlstore`, `sqlcore` | core[sql], receiver, sqlalchemy |
 | `easyssf-receiver-fastapi` | `easyssf.fastapi` | `push_router` / `push_router_for` (the push endpoint as an `APIRouter`), `revocation_dependency` for `Depends` and the ASGI `RevocationMiddleware`, `receiver_lifespan` for `FastAPI(lifespan=...)`, `health_router` | Rust `easyssf-receiver-axum` | receiver, fastapi |
 | `easyssf-receiver-flask`, `-litestar` (later) | `easyssf.flask`, `easyssf.litestar` | The push route, the revocation middleware / guard, the lifecycle hooks of each framework | Rust `easyssf-receiver-axum` / `-actix-web` | receiver, the framework |
-| `easyssf-transmitter` (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory, a proof of concept as in Java: `TransmitterSettings`, `Transmitter` (stream management, `publish`, the outbox with its drainer, poll), `TransmitterEndpoints` and `transmitter_app` (ASGI), receiver authentication (`FixedTokenAuthenticator`, `JwtAccessTokenAuthenticator`); see its README for what it leaves out | Java `easyssf-transmitter` | core[signing], joserfc, cryptography, httpx |
+| `easyssf-transmitter` (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory, a proof of concept as in Java: `TransmitterSettings`, `Transmitter` (stream management, `publish`, the outbox with its drainer, poll; its stores are async protocols, in memory by default and in the tables of the Java library with `easyssf.transmitter.sql`, extra `easyssf-transmitter[sql]`), `TransmitterEndpoints` and `transmitter_app` (ASGI), receiver authentication (`FixedTokenAuthenticator`, `JwtAccessTokenAuthenticator`); see its README for what it leaves out | Java `easyssf-transmitter` | core[signing], joserfc, cryptography, httpx |
 | `conformance/` (`easyssf-conformance`, not published) | `easyssf.conformance` | The OpenID conformance suite started with testcontainers-python, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and the `cts` script for manual runs | Go `conformance` | receiver, test, testcontainers, uvicorn |
 | `examples-receiver/*` (`example-fastapi-resource-server`, not published) | `resource_server` | `examples-receiver/fastapi/resource-server`: the OAuth2 resource server on FastAPI that rejects access tokens once their Keycloak session was revoked (`config.py` the receiver configuration, `auth.py` the access token validation, `main.py` the app and the `resource-server` script); `examples-receiver/keycloak` the compose setup with the `ssf-demo` realm shared with the other repositories; the OIDC client and SCIM provisioning examples are not ported yet | Go `examples/resource-server` | receiver, fastapi, uvicorn |
 | `examples-transmitter/*` (`example-fastapi-transmitter`, not published) | `example_transmitter` | `examples-transmitter/fastapi/transmitter`: an application on FastAPI that is a transmitter and nothing else, with the endpoints of `easyssf-transmitter` mounted and one endpoint of its own that publishes a session revoked event | Java `example-transmitter` | transmitter, fastapi, uvicorn |
@@ -52,7 +52,7 @@ uv run ruff check . && uv run ruff format --check .   # CI fails on either
 uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.py -v   # the suite in Docker, minutes per plan
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transmitter_plans.py -v   # the transmitter plans
-EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy   # the stores on PostgreSQL, MySQL and MariaDB in containers
+EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy easyssf-transmitter   # the stores on PostgreSQL, MySQL and MariaDB in containers
 ```
 
 - The tests need no network and no Docker: `TestTransmitter` answers in-process through the
@@ -75,7 +75,9 @@ EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy   # the st
 - The tests of `easyssf-receiver-sqlalchemy` run on SQLite, on a sync and on an async engine,
   with every `uv run pytest`; with `EASYSSF_DATABASE_TESTS=true` they run on PostgreSQL (psycopg,
   sync and async), MySQL and MariaDB (PyMySQL) as well, in containers testcontainers starts. Run
-  those when a change touches `easyssf.core.sql` or the stores, and say so.
+  those when a change touches `easyssf.core.sql` or the stores, and say so. The tests of
+  `easyssf-transmitter` run once with the state in memory and once on its database stores, on
+  the same databases.
 - `scratch/` is ignored by git: put plans, notes and throwaway scripts there, not into the tree.
 - Do not commit, push, tag or publish unless asked.
 

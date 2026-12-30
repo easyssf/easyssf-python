@@ -44,7 +44,7 @@ app = transmitter_app(endpoints)  # any ASGI server, or mounted in a framework
 await transmitter.start()  # the drainer of the outbox
 
 # when a session ends
-transmitter.publish(
+await transmitter.publish(
     caep.Event.of("CaepSessionRevoked", {"reason_admin": {"en": "Logged out"}}), iss_sub("https://idp.example", user_id)
 )
 ```
@@ -190,6 +190,42 @@ server are fetched over `https` only as well, and an issuer without a host, or w
 fragment, is refused before any URL is built from it (RFC 8414, section 2). Redirects are not
 followed.
 
+## In a database
+
+`easyssf.transmitter.sql` keeps the streams, their subjects, the receiver registrations and the
+outbox in the database of the application, on SQLAlchemy 2 with a sync or an async engine
+(`easyssf-transmitter[sql]`):
+
+```python
+from easyssf.core.sql import Operations
+from easyssf.transmitter.sql import migrate, stores
+
+operations = Operations(engine)
+await migrate(operations)  # or require_tables(operations), which only checks
+transmitter = Transmitter(settings, signer, **stores(operations))
+```
+
+The tables are the ones of `easyssf-transmitter-jdbc` of the Java library (`EASYSSF_OUTBOX`,
+`EASYSSF_STREAM`, `EASYSSF_STREAM_SUBJECT`, `EASYSSF_RECEIVER`, `EASYSSF_LOCK`), from copies of its
+scripts: `schema.sql` for a new database, the numbered scripts of `migration/` otherwise, which
+`migrate` applies once each and notes in `EASYSSF_SCHEMA_VERSION` as the component `transmitter`,
+next to the rows of a receiver in the same database. Everything is looked up by the SHA-256 of
+what it stands for, so the default collations of MySQL and MariaDB do not take one receiver or
+`jti` for another.
+
+Streams and what waits for them survive a restart, and several nodes of an application deliver
+from one outbox: a node claims a SET before it pushes it, with one `UPDATE` only one node wins,
+and a claim a node left behind when it died ends after `OutboxSettings.claim_lease` (5 minutes).
+The same event published by two nodes under one idempotency key is one SET. The `Authorization`
+header of a push stream is in the table `EASYSSF_STREAM`: protect it like a secret.
+
+What it does not do: the nodes do not agree on one of them for a stream, so SETs of one stream
+may be pushed by two nodes at once and arrive out of order; the Java library orders them with
+its claims. `EASYSSF_LOCK` is created and not used. The rows are written the way the Java library
+writes them, but a Java and a Python transmitter on the same rows were not tried. SQLite,
+PostgreSQL, MySQL and MariaDB are tested; the tables for Oracle Database and Microsoft SQL Server
+are not ported yet.
+
 ## Publishing an event more than once
 
 `publish(event, subject)` makes a new SET every time. `publish(event, subject,
@@ -200,9 +236,10 @@ occurrence one transaction id (RFC 8417, section 2.2).
 
 ## Limits
 
-- **Everything is in memory**: streams and undelivered SETs are gone with the process, and an
-  event is tied to the transaction that caused it only through `after_commit`. There is no
-  database store; easyssf-python has none for the receiver yet either.
+- **In memory by default**: streams and undelivered SETs are gone with the process unless the
+  transmitter is given the database stores, see [In a database](#in-a-database). An event is
+  tied to the transaction that caused it only through `after_commit`: the stores write with
+  transactions of their own, not with the one of the application.
 - **One stream per receiver**, a second `POST` is answered with 409; or, with
   `stream_per_delivery_method`, one stream that is pushed to and one that is polled, which deliver
   different event types. Unlike the Java transmitter, an event type does not move from one stream
@@ -218,13 +255,16 @@ occurrence one transaction id (RFC 8417, section 2.2).
   the event or one of the members of a complex subject. With `default_subjects` `NONE` a stream
   gets the events of the subjects its receiver added; with `ALL` all but the ones it removed.
 - The `verified` member of an add-subject request is ignored.
-- Not ported from the Java proof of concept: the legacy profile (SSE), access tokens bound to a
+- Not ported from the Java proof of concept: the tables for Oracle Database and Microsoft SQL
+  Server, the lock of the work only one node does, the legacy profile (SSE), access tokens bound to a
   certificate or a key (RFC 8705, DPoP), token introspection, subject and event mappers, metrics,
   tracing, signing key rotation, and the administration of the outbox beyond reading it.
 
 ## Tests
 
-`uv run pytest easyssf-transmitter` runs in-process and needs neither network nor Docker; the
+`uv run pytest easyssf-transmitter` runs in-process and needs neither network nor Docker. Every
+test runs twice, with the state in memory and in the tables of `easyssf.transmitter.sql` on
+SQLite; with `EASYSSF_DATABASE_TESTS=true` also on PostgreSQL, MySQL and MariaDB in containers. The
 end-to-end tests run the receiver of easyssf against the transmitter, polled and pushed. The
 transmitter plans of the OpenID conformance suite, in which the suite plays the receiver, are in
 [`conformance/tests/test_transmitter_plans.py`](../conformance/tests/test_transmitter_plans.py):

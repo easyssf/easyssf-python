@@ -2,7 +2,7 @@
 
 Every operation names the issuer, and a stream identifier is unique for its issuer only: several
 transmitters may share one store. The port of ``SsfStreamStore`` and ``SsfStreamSubjectStore`` of
-the Java proof of concept; a database store is a later step.
+the Java proof of concept; the database stores are in ``easyssf.transmitter.sql``.
 """
 
 from __future__ import annotations
@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from typing import Protocol
 
 from easyssf.core import Claims, StreamRequest, StreamState
 
-__all__ = ["InMemoryStreamStore", "InMemorySubjectStore", "Stream", "subject_key"]
+__all__ = ["InMemoryStreamStore", "InMemorySubjectStore", "Stream", "StreamStore", "SubjectStore", "subject_key"]
 
 
 @dataclass(frozen=True)
@@ -62,29 +63,87 @@ class Stream:
         return replace(self, **changes)  # type: ignore[arg-type]
 
 
+class StreamStore(Protocol):
+    """Keeps the streams of transmitters. Every operation names the issuer, and a stream
+    identifier is unique for its issuer only. :class:`InMemoryStreamStore` keeps them for one
+    process, ``easyssf.transmitter.sql.SqlStreamStore`` in a database."""
+
+    async def save(self, stream: Stream) -> None:
+        """Keeps the stream, in place of the one with its identifier."""
+        ...
+
+    async def find(self, issuer: str, stream_id: str) -> Stream | None:
+        """The stream with that identifier, ``None`` if the issuer has none."""
+        ...
+
+    async def of_receiver(self, issuer: str, receiver: str) -> list[Stream]:
+        """The streams of a receiver, in the order they were created."""
+        ...
+
+    async def all(self, issuer: str) -> list[Stream]:
+        """The streams of a transmitter, in the order they were created."""
+        ...
+
+    async def delete(self, issuer: str, stream_id: str) -> bool:
+        """Removes the stream; whether there was one."""
+        ...
+
+
+class SubjectStore(Protocol):
+    """Keeps which stream follows or leaves out which subject (SSF 1.0, section 8.1.3)."""
+
+    async def add(self, issuer: str, stream_id: str, subject: Claims) -> None:
+        """The receiver wants the events of the subject (section 8.1.3.2)."""
+        ...
+
+    async def remove(self, issuer: str, stream_id: str, subject: Claims) -> None:
+        """The receiver wants no events of the subject (section 8.1.3.3)."""
+        ...
+
+    async def added(self, issuer: str, stream_id: str) -> list[Claims]:
+        """The subjects the receiver added."""
+        ...
+
+    async def removed(self, issuer: str, stream_id: str) -> list[Claims]:
+        """The subjects the receiver removed."""
+        ...
+
+    async def has_added(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
+        """Whether one of the subjects with these keys (:func:`subject_key`) was added."""
+        ...
+
+    async def has_removed(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
+        """Whether one of the subjects with these keys was removed."""
+        ...
+
+    async def delete(self, issuer: str, stream_id: str) -> None:
+        """Forgets the subjects of a stream."""
+        ...
+
+
 class InMemoryStreamStore:
     """Streams by issuer and identifier, in the order they were created."""
 
     def __init__(self) -> None:
         self._streams: dict[tuple[str, str], Stream] = {}
 
-    def save(self, stream: Stream) -> None:
+    async def save(self, stream: Stream) -> None:
         """Keeps the stream, in place of the one with its identifier."""
         self._streams[(stream.issuer, stream.stream_id)] = stream
 
-    def find(self, issuer: str, stream_id: str) -> Stream | None:
+    async def find(self, issuer: str, stream_id: str) -> Stream | None:
         """The stream with that identifier, ``None`` if the issuer has none."""
         return self._streams.get((issuer, stream_id))
 
-    def of_receiver(self, issuer: str, receiver: str) -> list[Stream]:
+    async def of_receiver(self, issuer: str, receiver: str) -> list[Stream]:
         """The streams of a receiver."""
         return [s for (owner, _), s in self._streams.items() if owner == issuer and s.receiver == receiver]
 
-    def all(self, issuer: str) -> list[Stream]:
+    async def all(self, issuer: str) -> list[Stream]:
         """The streams of a transmitter."""
         return [stream for (owner, _), stream in self._streams.items() if owner == issuer]
 
-    def delete(self, issuer: str, stream_id: str) -> bool:
+    async def delete(self, issuer: str, stream_id: str) -> bool:
         """Removes the stream; whether there was one."""
         return self._streams.pop((issuer, stream_id), None) is not None
 
@@ -92,7 +151,7 @@ class InMemoryStreamStore:
 def subject_key(subject: Claims) -> str:
     """What a subject is compared by: its JSON with the members in order, so that two subjects
     with the same members are the same subject whatever order they were written in."""
-    return json.dumps(subject, sort_keys=True, separators=(",", ":"))
+    return json.dumps(subject, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 class InMemorySubjectStore:
@@ -102,35 +161,35 @@ class InMemorySubjectStore:
         self._added: dict[tuple[str, str], dict[str, Claims]] = {}
         self._removed: dict[tuple[str, str], dict[str, Claims]] = {}
 
-    def add(self, issuer: str, stream_id: str, subject: Claims) -> None:
+    async def add(self, issuer: str, stream_id: str, subject: Claims) -> None:
         """The receiver wants the events of the subject (SSF 1.0, section 8.1.3.2)."""
         key = subject_key(subject)
         self._added.setdefault((issuer, stream_id), {})[key] = subject
         self._removed.get((issuer, stream_id), {}).pop(key, None)
 
-    def remove(self, issuer: str, stream_id: str, subject: Claims) -> None:
+    async def remove(self, issuer: str, stream_id: str, subject: Claims) -> None:
         """The receiver wants no events of the subject (section 8.1.3.3)."""
         key = subject_key(subject)
         self._removed.setdefault((issuer, stream_id), {})[key] = subject
         self._added.get((issuer, stream_id), {}).pop(key, None)
 
-    def added(self, issuer: str, stream_id: str) -> list[Claims]:
+    async def added(self, issuer: str, stream_id: str) -> list[Claims]:
         """The subjects the receiver added."""
         return list(self._added.get((issuer, stream_id), {}).values())
 
-    def removed(self, issuer: str, stream_id: str) -> list[Claims]:
+    async def removed(self, issuer: str, stream_id: str) -> list[Claims]:
         """The subjects the receiver removed."""
         return list(self._removed.get((issuer, stream_id), {}).values())
 
-    def has_added(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
+    async def has_added(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
         """Whether one of the subjects with these keys was added."""
         return not keys.isdisjoint(self._added.get((issuer, stream_id), {}))
 
-    def has_removed(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
+    async def has_removed(self, issuer: str, stream_id: str, keys: set[str]) -> bool:
         """Whether one of the subjects with these keys was removed."""
         return not keys.isdisjoint(self._removed.get((issuer, stream_id), {}))
 
-    def delete(self, issuer: str, stream_id: str) -> None:
+    async def delete(self, issuer: str, stream_id: str) -> None:
         """Forgets the subjects of a stream."""
         self._added.pop((issuer, stream_id), None)
         self._removed.pop((issuer, stream_id), None)
