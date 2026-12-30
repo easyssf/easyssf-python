@@ -42,7 +42,7 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           echo "tag: $GITHUB_REF_NAME"
           status=0
-          for pyproject in pyproject.toml */pyproject.toml examples-receiver/*/*/pyproject.toml; do
+          for pyproject in pyproject.toml */pyproject.toml examples-receiver/*/*/pyproject.toml examples-transmitter/*/*/pyproject.toml; do
             member=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$pyproject")
             echo "$pyproject: $member"
             if [ "$member" != "$version" ]; then

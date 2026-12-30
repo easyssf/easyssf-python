@@ -12,6 +12,7 @@ dependencies = [
     "easyssf-conformance",
     "easyssf-transmitter",
     "example-fastapi-resource-server",
+    "example-fastapi-transmitter",
 ]
 
 [tool.uv]
@@ -26,6 +27,7 @@ members = [
     "easyssf-transmitter",
     "conformance",
     "examples-receiver/fastapi/resource-server",
+    "examples-transmitter/fastapi/transmitter",
 ]
 
 [tool.uv.sources]
@@ -36,6 +38,7 @@ easyssf-receiver-fastapi = { workspace = true }
 easyssf-conformance = { workspace = true }
 easyssf-transmitter = { workspace = true }
 example-fastapi-resource-server = { workspace = true }
+example-fastapi-transmitter = { workspace = true }
 
 [dependency-groups]
 dev = [
@@ -47,7 +50,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "easyssf-transmitter/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests"]
+testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "easyssf-transmitter/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests", "examples-transmitter/fastapi/transmitter/tests"]
 addopts = "--import-mode=importlib"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -61,7 +64,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-src = ["easyssf-core/src", "easyssf-receiver/src", "easyssf-test/src", "easyssf-receiver-fastapi/src", "easyssf-transmitter/src", "conformance/src", "examples-receiver/fastapi/resource-server/src"]
+src = ["easyssf-core/src", "easyssf-receiver/src", "easyssf-test/src", "easyssf-receiver-fastapi/src", "easyssf-transmitter/src", "conformance/src", "examples-receiver/fastapi/resource-server/src", "examples-transmitter/fastapi/transmitter/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ASYNC", "S", "N", "PL", "D"]
@@ -80,6 +83,7 @@ ignore = [
 "*/tests/*" = ["D", "S", "PLR", "ASYNC", "SIM117", "E501"]
 "conformance/**" = ["S"]
 "examples-receiver/**" = ["S"]
+"examples-transmitter/**" = ["S"]
 
 [tool.ruff.lint.isort]
 # easyssf is a namespace package: without this, ruff takes "fastapi" of easyssf/fastapi for the
@@ -92,7 +96,7 @@ convention = "google"
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:easyssf-transmitter/src:conformance/src:examples-receiver/fastapi/resource-server/src"
+mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:easyssf-transmitter/src:conformance/src:examples-receiver/fastapi/resource-server/src:examples-transmitter/fastapi/transmitter/src"
 namespace_packages = true
 explicit_package_bases = true
 warn_unreachable = true
