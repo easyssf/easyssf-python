@@ -151,7 +151,7 @@ runs when a SET is queued and every five seconds.
 | accepts the SET | is delivered |
 | refuses it with 400 (RFC 8935, section 2.3) | is given up, as it would be refused again |
 | answers 429 or 503 with `Retry-After` | is put off until then; no attempt is counted |
-| fails in another way, or cannot be reached | is tried again after 1 s, 5 s, 30 s, 2 min, 10 min, 1 h and 6 h, and given up after the eighth attempt |
+| fails in another way, or cannot be reached | is tried again after 1 s, 5 s, 30 s, 2 min, 10 min, 1 h, 6 h and 24 h, and given up after the ninth attempt, about 31 hours later |
 
 After a failure the other SETs of that stream are left for the next tick. A polled SET is handed
 out until its receiver acknowledges it; one the receiver reports an error for (`setErrs`) is given

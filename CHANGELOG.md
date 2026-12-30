@@ -184,7 +184,9 @@ All notable changes to this project are documented in this file. The format foll
   paused, disabled or deleted. It passes the transmitter plans of the OpenID conformance suite,
   in which the suite plays the receiver (`conformance/tests/test_transmitter_plans.py`).
   [`examples-transmitter/fastapi/transmitter`](examples-transmitter/fastapi/transmitter) is an
-  application on FastAPI that is a transmitter and nothing else.
+  application on FastAPI that is a transmitter and nothing else. A push endpoint whose path names another
+  place than it looks like, with a dot segment or a backslash, is refused, and a failed push is
+  tried nine times within about 31 hours.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

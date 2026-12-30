@@ -57,9 +57,12 @@ class OutboxSettings:
         timedelta(minutes=10),
         timedelta(hours=1),
         timedelta(hours=6),
+        timedelta(hours=24),
     )
     """How long a failed push waits for its next attempt, attempt by attempt. A push is given up
-    after one attempt more than there are waits, the eighth by default."""
+    after one attempt more than there are waits, so that the last one is waited as well: nine
+    attempts within about 31 hours by default. An outage of a receiver over a night and a working
+    day is waited out, a receiver that is gone is given up after that."""
     interval: timedelta = timedelta(seconds=5)
     """How often the drainer looks for entries that are due, besides when a SET is queued: what
     picks up a SET whose push after the commit of a transaction did not happen."""

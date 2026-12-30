@@ -16,6 +16,7 @@ from easyssf.transmitter import (
     DeadLetterCause,
     EntryStatus,
     OutboxEntry,
+    OutboxSettings,
     PushOutcome,
     Transmitter,
     TransmitterSettings,
@@ -228,7 +229,9 @@ async def test_published_event_is_signed_as_a_set_and_pushed_with_the_header_of_
 async def test_failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_last_attempt(fixture: Fixture):
     stream_id = await fixture.push_stream()
     jti = fixture.transmitter.publish(SESSION_REVOKED, ALICE).queued[0][1]
-    waits = [1, 5, 30, 120, 600, 3600, 21600]
+    waits = [1, 5, 30, 120, 600, 3600, 21600, 86400]
+    # an attempt more than there are delays, or the last delay is never waited: about 31 hours
+    assert OutboxSettings().max_attempts == len(waits) + 1 and 31 * 3600 < sum(waits) < 32 * 3600
     for attempt, wait in enumerate(waits, start=1):
         fixture.pusher.answer(PushOutcome.FAILED, error="503 down")
         assert await fixture.transmitter.drain() == 0
@@ -242,7 +245,7 @@ async def test_failed_push_is_tried_again_with_a_backoff_and_given_up_after_the_
     fixture.pusher.answer(PushOutcome.FAILED, error="503 still down")
     await fixture.transmitter.drain()
     entry = fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
-    assert entry is not None and entry.status is EntryStatus.DEAD_LETTER and entry.attempts == 8
+    assert entry is not None and entry.status is EntryStatus.DEAD_LETTER and entry.attempts == 9
     assert entry.cause is DeadLetterCause.ATTEMPTS_EXHAUSTED and entry.last_error == "503 still down"
 
 
