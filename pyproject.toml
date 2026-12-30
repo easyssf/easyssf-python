@@ -9,6 +9,7 @@ dependencies = [
     "easyssf-receiver",
     "easyssf-test",
     "easyssf-receiver-fastapi",
+    "easyssf-receiver-sqlalchemy",
     "easyssf-conformance",
     "easyssf-transmitter",
     "example-fastapi-resource-server",
@@ -24,6 +25,7 @@ members = [
     "easyssf-receiver",
     "easyssf-test",
     "easyssf-receiver-fastapi",
+    "easyssf-receiver-sqlalchemy",
     "easyssf-transmitter",
     "conformance",
     "examples-receiver/fastapi/resource-server",
@@ -35,6 +37,7 @@ easyssf-core = { workspace = true }
 easyssf-receiver = { workspace = true }
 easyssf-test = { workspace = true }
 easyssf-receiver-fastapi = { workspace = true }
+easyssf-receiver-sqlalchemy = { workspace = true }
 easyssf-conformance = { workspace = true }
 easyssf-transmitter = { workspace = true }
 example-fastapi-resource-server = { workspace = true }
@@ -50,7 +53,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "easyssf-transmitter/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests", "examples-transmitter/fastapi/transmitter/tests"]
+testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "easyssf-receiver-sqlalchemy/tests", "easyssf-transmitter/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests", "examples-transmitter/fastapi/transmitter/tests"]
 addopts = "--import-mode=importlib"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -81,6 +84,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "*/tests/*" = ["D", "S", "PLR", "ASYNC", "SIM117", "E501"]
+# the statements of the stores are built with the names of tables, which are checked to be names
+"easyssf-core/src/easyssf/core/sql/*" = ["S608"]
+"easyssf-receiver-sqlalchemy/src/**" = ["S608"]
 "conformance/**" = ["S"]
 "examples-receiver/**" = ["S"]
 "examples-transmitter/**" = ["S"]
@@ -88,7 +94,7 @@ ignore = [
 [tool.ruff.lint.isort]
 # easyssf is a namespace package: without this, ruff takes "fastapi" of easyssf/fastapi for the
 # first-party package and sorts the framework's imports with ours
-known-third-party = ["fastapi", "starlette"]
+known-third-party = ["fastapi", "starlette", "sqlalchemy"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -96,7 +102,7 @@ convention = "google"
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:easyssf-transmitter/src:conformance/src:examples-receiver/fastapi/resource-server/src:examples-transmitter/fastapi/transmitter/src"
+mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:easyssf-receiver-sqlalchemy/src:easyssf-transmitter/src:conformance/src:examples-receiver/fastapi/resource-server/src:examples-transmitter/fastapi/transmitter/src"
 namespace_packages = true
 explicit_package_bases = true
 warn_unreachable = true

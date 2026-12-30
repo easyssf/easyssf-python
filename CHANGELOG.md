@@ -51,6 +51,30 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 
+- **`easyssf-receiver-sqlalchemy`** (`easyssf.sqlalchemy`) keeps the state of the receiver in the
+  database of the application, shared by all its instances: `SqlJtiDedupStore`,
+  `SqlTokenRevocationStore` and `SqlPollAckStore` on SQLAlchemy 2, with a sync or an async engine,
+  in the three tables of easyssf for Java (`EASYSSF_PROCESSED_SET`, `EASYSSF_REVOCATION`,
+  `EASYSSF_POLL_ACK`), so that applications of the Java, Go, .NET, Rust and Python libraries can
+  share one database. `Stores(engine, config)` builds them from `data`, `dedup` and `revocation`
+  of the configuration, `prepare_tables()` creates and migrates the tables or only checks them,
+  per `data.initialize-schema`, and `cleanup()` purges expired rows every
+  `data.cleanup-interval`. The schema has versions: numbered migrations are applied once each and
+  noted in `EASYSSF_SCHEMA_VERSION`, and of several instances that start together one applies a
+  migration while the others wait. The scripts ship with the package, copies of the Java ones,
+  for an application with a migration tool of its own. A table that takes two identifiers for
+  one, as the default collations of MySQL and MariaDB do, is refused with the statements to run;
+  the second migration gives the tables a binary collation there. An issuer longer than the
+  column is refused when the receiver starts, and the id of a session or subject a column cannot
+  keep is kept as its SHA-256, as Java does. Tested on SQLite, PostgreSQL, MySQL and MariaDB;
+  the tables for Oracle Database and Microsoft SQL Server are not ported yet.
+- `easyssf.core.sql`, behind the extra `easyssf-core[sql]`, is the database code a receiver and a
+  transmitter share, the port of `org.easyssf.core.jdbc`: `Operations` runs plain SQL on an
+  engine of SQLAlchemy, `Migrator` applies numbered migrations by component, `key` makes the key
+  of a row as `SsfJdbcKeys` does, and `Database` names the databases the stores know.
+- `StorableIssuerChecker` in `easyssf.receiver`: a dedup or poll acknowledgement store that
+  cannot keep every issuer is asked about the issuer of every transmitter when the receiver
+  starts, and the start fails with a `ConfigurationError` that does not quote the issuer.
 - `SetPolicy` (`easyssf.receiver.policy`) is what a receiver demands of a SET beyond what makes it
   a valid SET of its transmitter, by event type, event family or transmitter. A `JwtVerifier`
   asks its policies (`VerifierOptions.policies`, `add_policy`, `remove_policy`, `policies`) about

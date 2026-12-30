@@ -36,7 +36,21 @@ jobs:
       - run: uv sync --all-packages
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
+      - run: uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
+
+  databases:
+    name: Database stores on PostgreSQL, MySQL and MariaDB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --all-packages
+      # the databases run in containers that testcontainers starts
+      - run: uv run pytest -q easyssf-receiver-sqlalchemy
+        env:
+          EASYSSF_DATABASE_TESTS: "true"
 
   build:
     name: Build the distributions
@@ -64,7 +78,10 @@ jobs:
       # their dependencies from the index and the wheels alone
       - run: uv venv --python 3.11 clean
       - run: uv pip install --python clean --find-links dist --no-build "easyssf-receiver-fastapi==0.10.0.dev0" "easyssf-test==0.10.0.dev0"
+      - run: uv pip install --python clean --find-links dist --no-build "easyssf-receiver-sqlalchemy==0.10.0.dev0"
       - run: uv pip list --python clean | grep easyssf
+      # the scripts of the schema are in the wheel
+      - run: clean/bin/python -c "from easyssf.sqlalchemy import MIGRATION_SCRIPTS, SCHEMA_SQL; assert SCHEMA_SQL and len(MIGRATION_SCRIPTS) == 7"
       - run: |
           clean/bin/python - <<'EOF'
           from fastapi import FastAPI

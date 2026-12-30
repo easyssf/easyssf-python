@@ -4,8 +4,8 @@ Building blocks for the
 [OpenID Shared Signals Framework (SSF)](https://openid.net/specs/openid-sharedsignals-framework-1_0.html)
 in Python, for applications that receive security events: a **receiver** library on asyncio that
 mounts on any web framework through ASGI or WSGI, and an in-process **test transmitter**.
-A FastAPI integration and an example resource server against Keycloak are included; Litestar, Flask and
-database stores on SQLAlchemy are next. A port of
+A FastAPI integration, database stores on SQLAlchemy and an example resource server against
+Keycloak are included; Litestar and Flask are next. A port of
 [easyssf for Java](https://github.com/easyssf/easyssf), following the layout of
 [easyssf-go](https://github.com/easyssf/easyssf-go), [easyssf-dotnet](https://github.com/easyssf/easyssf-dotnet)
 and [easyssf-rust](https://github.com/easyssf/easyssf-rust); the five share their test suites, their
@@ -117,8 +117,8 @@ One `uv` workspace, one `easyssf` namespace:
   responsible for**, see [The issuers of a transmitter](#the-issuers-of-a-transmitter).
 - **Shares its state between instances** through the store protocols `JtiDedupStore`,
   `TokenRevocationStore` and `PollAckStore`: in memory by default, in the tables of the Java
-  library once `easyssf-receiver-sqlalchemy` lands, so that a SET pushed to one instance is
-  handled once and acknowledged by whichever instance polls next.
+  library with [`easyssf-receiver-sqlalchemy`](easyssf-receiver-sqlalchemy), so that a SET pushed
+  to one instance is handled once and acknowledged by whichever instance polls next.
 - Records **metrics** through the `Metrics` protocol under the Java names and reports its
   **health** per transmitter: metadata resolved, stream registered, last poll.
 
@@ -420,8 +420,8 @@ ports. `ReceiverConfig.validate()` reports every failure at once with its key.
 | `session-termination.session-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. Events that terminate the session (or user sessions) of their subject; if set, it replaces the events mapped to `terminate-session`. An event that logs the user out, by `user-event-types` or by its default (`CaepCredentialChange`), keeps doing that. |
 | `session-termination.user-event-types` | | Deprecated, removed in 0.11.0: use `event-actions`. Events that terminate all sessions of their subject's user; if set, it replaces the events mapped to `logout-user`. |
 | `session-termination.scim-attribute-claims.<attribute>` | `externalId: sub`, `id: sub`, `userName: preferred_username` | Attributes of the `scim` subject of a SCIM Event and the claim of the logged-in user each is compared with. |
-| `data.enabled` | `true` | Keep the state in the database once the database stores are in use (`easyssf-receiver-sqlalchemy`, planned). |
-| `data.initialize-schema` | `embedded` | When to create missing tables: `embedded` (SQLite), `always` or `never`. |
+| `data.enabled` | `true` | Keep the state in the database where the application uses the database stores ([`easyssf-receiver-sqlalchemy`](easyssf-receiver-sqlalchemy)); `false` keeps it in memory although they were added. |
+| `data.initialize-schema` | `embedded` | When the tables are created and brought to the schema of the release by its numbered migrations: `embedded` for an embedded database (SQLite) only, `always` or `never`. With `never` the start fails if a table is missing or behind. |
 | `data.table-prefix` | `EASYSSF_` | Prefix of the table names. |
 | `data.cleanup-interval` | `15m` | How often expired rows are purged; `0s` turns it off. |
 | `data.ack-retention` | `168h` | How long the database store keeps a poll acknowledgement no request managed to deliver. |
@@ -565,10 +565,25 @@ receiver = Receiver(config, event_actions=[LockAccount()])  # event-actions: {Ri
 A SET is pushed to one instance of an application. The receiver keeps the processed SETs, the
 revocations and the acknowledgements a poller owes in the `JtiDedupStore`, `TokenRevocationStore`
 and `PollAckStore` it is given (`dedup_store=`, `revocation_store=`, `poll_ack_store=`), in memory
-by default. `easyssf-receiver-sqlalchemy` will keep them in the database of the application, in
-the tables of the Java library (`EASYSSF_PROCESSED_SET`, `EASYSSF_REVOCATION`, `EASYSSF_POLL_ACK`),
-so that a SET pushed to one instance is handled once and acknowledged by whichever instance polls
-next; until then, implement the three protocols over your own data access.
+by default. [`easyssf-receiver-sqlalchemy`](easyssf-receiver-sqlalchemy) keeps them in the
+database of the application, in the tables of the Java library (`EASYSSF_PROCESSED_SET`,
+`EASYSSF_REVOCATION`, `EASYSSF_POLL_ACK`), so that a SET pushed to one instance is handled once
+and acknowledged by whichever instance polls next:
+
+```python
+from easyssf.sqlalchemy import Stores
+
+stores = Stores(engine, config)  # an Engine or AsyncEngine of SQLAlchemy 2
+await stores.prepare_tables()  # checks or migrates the tables, per data.*
+receiver = Receiver(config, **stores.receiver_arguments())
+async with stores.cleanup(), receiver:
+    ...
+```
+
+SQLite, PostgreSQL, MySQL and MariaDB are tested; see its
+[README](easyssf-receiver-sqlalchemy/README.md) for the tables, their migrations and why
+identifiers have to be compared exactly. A store that cannot keep every issuer says so when the
+receiver starts (`StorableIssuerChecker`).
 
 Several Uvicorn or Gunicorn workers (`uvicorn --workers 4`, `gunicorn -k uvicorn.workers.UvicornWorker`)
 are several instances: each process builds its own `Receiver`, and the in-memory stores are not
@@ -702,8 +717,9 @@ manual runs against a suite of your own.
   here.
 - An OpenTelemetry or Prometheus implementation of `Metrics`; it is a small protocol, implement
   it over your meter.
-- The SQLAlchemy stores and the Litestar and Flask integrations, and the ports of the OIDC client
-  and SCIM provisioning examples: next.
+- The tables of the Java library for Oracle Database and Microsoft SQL Server, database stores
+  for the transmitter, the Litestar and Flask integrations, and the ports of the OIDC client and
+  SCIM provisioning examples: next.
 
 ## Build
 

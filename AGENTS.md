@@ -31,7 +31,7 @@ Distributions, in dependency order:
 | `easyssf-core` | `easyssf.core` | The vocabulary: claims helpers, SETs (`EventToken`, `SetBuilder`), subjects, `DeliveryMethod`, `StreamRequest` (what a receiver asks of a stream) and `StreamConfiguration` (what a transmitter answers), `TransmitterMetadata`, event types with aliases, the typed CAEP, RISC and SCIM events; `easyssf.core.signing` signs SETs (extra `easyssf-core[signing]`, joserfc) | Go `ssf`, `ssf/eventtypes`, `ssf/{caep,risc,scim}`, `ssf/signing` | stdlib |
 | `easyssf-receiver` | `easyssf.receiver` | The receiver: verification, de-duplication, push and poll, stream management, typed handlers, revocation, session termination, metrics, `ReceiverConfig`, `Transmitter`, `Receiver`; `easyssf.receiver.clientauth` authenticates at the token endpoint without a secret; `easyssf.receiver.asgi` and `.wsgi` mount the push endpoint on any framework | Go `receiver` | core, joserfc, cryptography, httpx |
 | `easyssf-test` | `easyssf.testing` | `TestTransmitter`: signs SETs, serves metadata and JWK Set, issues tokens (to a client with a secret, `private_key_jwt`, a client assertion or a certificate), emulates stream management and the poll endpoint, in-process through an `httpx` transport, over TLS on a loopback port for mutual TLS (`start_tls`, `new_tls_identity`); `eventually`, `during`, `ManualClock`, signing helpers | Go `ssftest` | core, joserfc, cryptography, httpx |
-| `easyssf-receiver-sqlalchemy` (later) | `easyssf.sqlalchemy` | The three tables shared with Java, Go, .NET and Rust, on SQLAlchemy 2 (sync and async engines) | Go `receiver/sqlstore` | receiver, sqlalchemy |
+| `easyssf-receiver-sqlalchemy` | `easyssf.sqlalchemy` | The three tables shared with Java, Go, .NET and Rust, on SQLAlchemy 2 (sync and async engines): `SqlJtiDedupStore`, `SqlTokenRevocationStore`, `SqlPollAckStore`, `Stores` (the three from a `ReceiverConfig`, `prepare_tables`, `cleanup`), the schema with its migrations and the check that identifiers are compared exactly; the shared part (`Operations`, `Migrator`, `key`) is `easyssf.core.sql`, behind the extra `easyssf-core[sql]` | Go `receiver/sqlstore`, `sqlcore` | core[sql], receiver, sqlalchemy |
 | `easyssf-receiver-fastapi` | `easyssf.fastapi` | `push_router` / `push_router_for` (the push endpoint as an `APIRouter`), `revocation_dependency` for `Depends` and the ASGI `RevocationMiddleware`, `receiver_lifespan` for `FastAPI(lifespan=...)`, `health_router` | Rust `easyssf-receiver-axum` | receiver, fastapi |
 | `easyssf-receiver-flask`, `-litestar` (later) | `easyssf.flask`, `easyssf.litestar` | The push route, the revocation middleware / guard, the lifecycle hooks of each framework | Rust `easyssf-receiver-axum` / `-actix-web` | receiver, the framework |
 | `easyssf-transmitter` (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory, a proof of concept as in Java: `TransmitterSettings`, `Transmitter` (stream management, `publish`, the outbox with its drainer, poll), `TransmitterEndpoints` and `transmitter_app` (ASGI), receiver authentication (`FixedTokenAuthenticator`, `JwtAccessTokenAuthenticator`); see its README for what it leaves out | Java `easyssf-transmitter` | core[signing], joserfc, cryptography, httpx |
@@ -49,9 +49,10 @@ uv sync --all-packages                        # the workspace with every member 
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run pytest easyssf-receiver/tests/test_verifier.py -k rejects   # one file, the negative tests
 uv run ruff check . && uv run ruff format --check .   # CI fails on either
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.py -v   # the suite in Docker, minutes per plan
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transmitter_plans.py -v   # the transmitter plans
+EASYSSF_DATABASE_TESTS=true uv run pytest easyssf-receiver-sqlalchemy   # the stores on PostgreSQL, MySQL and MariaDB in containers
 ```
 
 - The tests need no network and no Docker: `TestTransmitter` answers in-process through the
@@ -71,6 +72,10 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transm
   management, polling, verification or the harness, and say so; the transmitter plans
   (`tests/test_transmitter_plans.py`) when it touches `easyssf-transmitter`; the suite images are pinned by
   digest in `conformance/src/easyssf/conformance/settings.py`, the same as in the other repositories.
+- The tests of `easyssf-receiver-sqlalchemy` run on SQLite, on a sync and on an async engine,
+  with every `uv run pytest`; with `EASYSSF_DATABASE_TESTS=true` they run on PostgreSQL (psycopg,
+  sync and async), MySQL and MariaDB (PyMySQL) as well, in containers testcontainers starts. Run
+  those when a change touches `easyssf.core.sql` or the stores, and say so.
 - `scratch/` is ignored by git: put plans, notes and throwaway scripts there, not into the tree.
 - Do not commit, push, tag or publish unless asked.
 
@@ -91,8 +96,10 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transm
   words: `JwkSetSource`, `HttpJwkSetSource`, `jti`, `set_id`. Go getters are properties
   (`token.issuer`), predicates are `is_` properties (`subject.is_complex`), builders keep their
   chainable methods.
-- `schema.sql` and `migration/*.sql` of `easyssf-receiver-sqlalchemy` will be copies of the Java
-  files, byte for byte; CI compares them. Change them in the Java repository first.
+- `schema*.sql` and `migration/*.sql` of `easyssf-receiver-sqlalchemy` are copies of the Java
+  files, byte for byte; `test_scripts_are_the_ones_of_the_java_library_byte_for_byte` compares
+  them where the checkout of easyssf for Java is next to this one. Change them in the Java
+  repository first. The ones for Oracle Database and Microsoft SQL Server are not ported yet.
 
 ## Code conventions
 
@@ -127,7 +134,7 @@ cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_transm
 - **Interfaces are `typing.Protocol`s with async methods**: `Verifier`, `JwkSetSource`,
   `JtiDedupStore`, `TokenRevocationStore`, `PollAckStore`, `SessionTerminator`, `TokenProvider`,
   `Authorizer`, `Handler`. Every protocol has an in-memory implementation and, where it holds state
-  that must survive a restart, a SQLAlchemy one (later). The HTTP client is `httpx.AsyncClient`;
+  that must survive a restart, a SQLAlchemy one. The HTTP client is `httpx.AsyncClient`;
   tests give one with an in-process transport.
 - **Options are dataclasses** (`VerifierOptions`, `ProcessorOptions`, `PollerOptions`, with
   defaults), read when the work is done. `Receiver` takes its parts as keyword arguments
@@ -207,7 +214,7 @@ The Java test classes and their Python files, so that the five suites can be com
 | `PerTransmitterPushEndpointIntegrationTests` of the Spring Boot starter | `receiver/receiver_test.go` | `test_receiver.py`, `easyssf-receiver-fastapi/tests/test_fastapi.py` |
 | `SsfSessionTerminationEventHandlerTests`, `SsfSubjectClaimsMatcherTests` | `receiver/session_test.go` | `test_session.py` |
 | `SsfCaepEventHandlerTests`, `SsfRiscEventHandlerTests`, `SsfScimEventHandlerTests` | `receiver/typed_handlers_test.go`, `ssf/{caep,risc,scim}/*_test.go` | `test_typed_handlers.py`, `easyssf-core/tests/test_{caep,risc,scim}.py` |
-| `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/*_test.go` | `easyssf-receiver-sqlalchemy/tests/` (later) |
+| `AbstractJdbcSsfStoresTests`, `AbstractJdbcSharedReceiversTests` | `receiver/sqlstore/*_test.go` | `easyssf-receiver-sqlalchemy/tests/test_stores.py`, `test_schema.py`, `test_keys.py`, `test_shared_receivers.py` |
 | `ConformanceSuiteModulesTests`, `ConformanceRunLocalTransmitterTests`, the four plan tests | `conformance/modules_test.go`, `run_test.go`, `plans_test.go` | `conformance/tests/test_modules.py`, `test_run.py`, `test_plans.py` |
 
 Client authentication without a secret is in `easyssf/receiver/clientauth.py` (Go

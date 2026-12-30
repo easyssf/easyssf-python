@@ -19,6 +19,7 @@ dependencies = []
 
 [project.optional-dependencies]
 signing = ["joserfc>=1.7,<2"]
+sql = ["sqlalchemy>=2.0.30,<3"]
 
 [project.urls]
 Homepage = "https://easyssf.org"
