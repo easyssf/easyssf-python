@@ -28,7 +28,7 @@ stream in the admin console, the application creates a new one on its next start
 ## 1. Start Keycloak
 
 ```sh
-cd examples/keycloak
+cd examples-receiver/keycloak
 docker compose up
 ```
 
@@ -108,6 +108,6 @@ the application rejects in this profile (`Rejecting SET code=invalid_audience`).
 
 ### Tests
 
-`uv run pytest examples` runs the application against the in-process `TestTransmitter` of
+`uv run pytest examples-receiver` runs the application against the in-process `TestTransmitter` of
 `easyssf-test`, no Keycloak needed: the stream registration, a pushed and a polled
 session-revoked event, and the `401` challenges of RFC 6750.

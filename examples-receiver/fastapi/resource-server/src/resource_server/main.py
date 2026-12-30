@@ -2,7 +2,7 @@
 The SSF receiver adds the push endpoint and rejects the access tokens of sessions the identity
 provider revoked. The identity provider is both the issuer of the access tokens and the SSF
 transmitter: any transmitter that supports CAEP session-revoked events does; the defaults fit
-the Keycloak of ``examples/keycloak``. The port of the Spring Boot ``example-resource-server``
+the Keycloak of ``examples-receiver/keycloak``. The port of the Spring Boot ``example-resource-server``
 after the Go example.
 
     uv run resource-server          # PUSH stream of the client example-resource-server

@@ -1,6 +1,6 @@
 """The receiver configuration of the example: the application registers its own stream on
 startup with the client credentials of its OAuth2 client, the transmitter assigns the audience.
-The defaults are the clients of the realm in ``examples/keycloak``; the ``receiverConfig`` of the
+The defaults are the clients of the realm in ``examples-receiver/keycloak``; the ``receiverConfig`` of the
 Go example."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from easyssf.receiver.config import STREAM_MANAGEMENT_RECEIVER, OAuth2Config, Re
 __all__ = ["DEFAULT_ISSUER", "DEFAULT_PUSH_URL", "PUSH_AUTHORIZATION_HEADER", "receiver_config"]
 
 DEFAULT_ISSUER = "http://localhost:8080/realms/ssf-demo"
-"""The Keycloak realm of ``examples/keycloak``, the issuer of the access tokens and the SSF transmitter."""
+"""The Keycloak realm of ``examples-receiver/keycloak``, the issuer of the access tokens and the SSF transmitter."""
 DEFAULT_PUSH_URL = "http://host.docker.internal:8081/ssf/push"
 """How Keycloak in Docker reaches the push endpoint of this application on the Docker host."""
 PUSH_AUTHORIZATION_HEADER = "Bearer example-resource-server-push-secret"

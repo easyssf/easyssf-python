@@ -112,7 +112,7 @@ app.include_router(health_router(receiver))  # or health_router(receiver, path="
 
 ## Example
 
-[`examples/fastapi/resource-server`](../examples/fastapi/resource-server) is an OAuth2 resource
-server on FastAPI against the Keycloak of [`examples/keycloak`](../examples/keycloak): it
+[`examples-receiver/fastapi/resource-server`](../examples-receiver/fastapi/resource-server) is an OAuth2 resource
+server on FastAPI against the Keycloak of [`examples-receiver/keycloak`](../examples-receiver/keycloak): it
 registers its stream, validates access tokens with the keys of the transmitter and rejects them
-once their session was revoked; see [`examples/README.md`](../examples/README.md).
+once their session was revoked; see [`examples-receiver/README.md`](../examples-receiver/README.md).

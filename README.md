@@ -635,8 +635,8 @@ encoded_set = signer.sign(claims)  # typ secevent+jwt, kid key-1
 
 ## Examples
 
-[`examples/`](examples/README.md) holds the ports of the Spring Boot examples: a Keycloak compose
-setup with the `ssf-demo` realm of the other repositories, and `examples/fastapi/resource-server`,
+[`examples-receiver/`](examples-receiver/README.md) holds the ports of the Spring Boot examples: a Keycloak compose
+setup with the `ssf-demo` realm of the other repositories, and `examples-receiver/fastapi/resource-server`,
 an OAuth2 resource server on FastAPI that registers its stream at Keycloak (push, or `--poll`),
 validates access tokens with the transmitter's keys and rejects them once their session was
 revoked, with a `curl` walk-through. The OIDC client and SCIM provisioning examples are not
@@ -674,7 +674,7 @@ manual runs against a suite of your own.
 uv sync --all-packages                        # the workspace, every member, the dev tools
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run ruff check . && uv run ruff format --check .
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src conformance/src examples/fastapi/resource-server/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src conformance/src examples-receiver/fastapi/resource-server/src
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout, the porting rules and the conventions of the code.

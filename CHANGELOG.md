@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file. The format foll
 ### Changed
 
 - The Keycloak of the examples is 26.8.4-0 (was 26.8.2-3).
+- The examples moved from `examples/` to `examples-receiver/`, to make room for the examples of
+  the transmitter: `examples-receiver/keycloak` and `examples-receiver/fastapi/resource-server`.
 
 ### Fixed
 

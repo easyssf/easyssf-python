@@ -15,7 +15,7 @@ example.
 
 ## Run
 
-Start the Keycloak of [`examples/keycloak`](../../keycloak) first (`docker compose up`, realm
+Start the Keycloak of [`examples-receiver/keycloak`](../../keycloak) first (`docker compose up`, realm
 `ssf-demo`, users `tester` / `test` and `bob` / `bob`). Then, from this folder or the workspace
 root:
 
@@ -40,12 +40,12 @@ Docker) and must be allowed by `ssf.validPushUrls` of the client. `--listen` cha
 [`resource-server.http`](resource-server.http) runs the walk-through from the HTTP client of
 IntelliJ IDEA or VS Code's REST Client (hosts in `http-client.env.json`, environment `local`): log
 in, call the API, end the session in Keycloak, call the API again and see the token rejected
-within a few seconds. The same steps with `curl` are in [`examples/README.md`](../../README.md).
+within a few seconds. The same steps with `curl` are in [`examples-receiver/README.md`](../../README.md).
 
 ## Test
 
 ```sh
-uv run pytest examples/fastapi/resource-server      # from the workspace root, in-process, no Keycloak
+uv run pytest examples-receiver/fastapi/resource-server      # from the workspace root, in-process, no Keycloak
 ```
 
 The tests run the application against the in-process `easyssf.testing.TestTransmitter`: the

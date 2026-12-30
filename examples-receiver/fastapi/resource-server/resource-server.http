@@ -1,9 +1,9 @@
-# The curl walk-through of examples/README.md as requests for the HTTP client of IntelliJ IDEA
+# The curl walk-through of examples-receiver/README.md as requests for the HTTP client of IntelliJ IDEA
 # (and VS Code's REST Client): log in at Keycloak, call the API, end the session in Keycloak,
 # call the API again and watch the access token being rejected within seconds. Run them in order;
 # the response handlers keep the tokens in client.global.
 #
-# Needs the Keycloak of examples/keycloak (docker compose up) and `uv run resource-server`
+# Needs the Keycloak of examples-receiver/keycloak (docker compose up) and `uv run resource-server`
 # (or `uv run resource-server --poll`). The hosts come from http-client.env.json, environment
 # "local".
 
