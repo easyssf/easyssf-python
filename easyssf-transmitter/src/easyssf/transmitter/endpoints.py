@@ -1,0 +1,266 @@
+"""Maps HTTP requests onto the transmitters, and serves them as an ASGI application.
+
+:meth:`TransmitterEndpoints.handle` takes a request (method, URL, headers, body) and returns
+status, headers and body; whatever serves HTTP hands it every request below an issuer and the one
+for ``/.well-known/ssf-configuration``. :func:`transmitter_app` does that for any ASGI server. The
+port of ``SsfTransmitterEndpoints`` of the Java proof of concept.
+
+| Endpoint, below the issuer | |
+|---|---|
+| ``/.well-known/ssf-configuration`` (before the path of the issuer) | transmitter metadata |
+| ``/jwks`` | JWK Set |
+| ``/streams`` | stream configuration: ``POST``, ``GET``, ``PATCH``, ``PUT``, ``DELETE`` |
+| ``/status`` | stream status: ``GET``, ``POST`` |
+| ``/subjects/add``, ``/subjects/remove`` | subjects of a stream |
+| ``/verify`` | verification request |
+| ``/poll/{stream_id}`` | poll delivery |
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import math
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Final
+from urllib.parse import parse_qs, urlsplit
+
+from easyssf.core import ErrorCode
+
+from .auth import AuthenticatedReceiver, EndpointRequest, InvalidTokenError, ReceiverAccess, ReceiverAuthenticator
+from .transmitter import StreamManagementError, Transmitter
+
+__all__ = ["MAX_REQUEST_SIZE", "EndpointResponse", "TransmitterEndpoints", "transmitter_app"]
+
+MAX_REQUEST_SIZE: Final = 256 * 1024
+"""The largest request body, in bytes; a larger one is answered with 413."""
+
+_log: Final = logging.getLogger("easyssf.transmitter")
+_WELL_KNOWN: Final = "/.well-known/ssf-configuration"
+_JSON: Final = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointResponse:
+    """The answer to a request."""
+
+    status: int
+    headers: Mapping[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+    @classmethod
+    def json(cls, status: int, body: Any) -> EndpointResponse:
+        """A response with a JSON body."""
+        return cls(status, dict(_JSON), json.dumps(body, separators=(",", ":")).encode())
+
+    @classmethod
+    def error(cls, status: int, code: str, description: str) -> EndpointResponse:
+        """A response that says what is wrong."""
+        return cls.json(status, {"err": code, "description": description})
+
+
+class TransmitterEndpoints:
+    """The endpoints of one or several transmitters. A request goes to the transmitter whose
+    issuer its URL is below; with several transmitters under one path, the host decides.
+
+    Args:
+        transmitters: the transmitters to serve.
+        authenticator: tells which receiver is calling and what it may do.
+    """
+
+    def __init__(self, transmitters: Transmitter | Sequence[Transmitter], authenticator: ReceiverAuthenticator) -> None:
+        served = [transmitters] if isinstance(transmitters, Transmitter) else list(transmitters)
+        # the longest path first, so that /t1/sub is not taken for a path below /t1
+        self._transmitters = sorted(served, key=lambda t: -len(urlsplit(t.issuer).path))
+        self._authenticator = authenticator
+
+    def _resolve(self, url: str) -> tuple[Transmitter, str] | None:
+        """The transmitter a URL is for and the path of its endpoint, ``None`` if it is for none."""
+        parts = urlsplit(url)
+        path = parts.path
+        candidates: list[tuple[Transmitter, str]] = []
+        for transmitter in self._transmitters:
+            issuer = urlsplit(transmitter.issuer)
+            if path == _WELL_KNOWN + issuer.path:
+                candidates.append((transmitter, _WELL_KNOWN))
+            elif not path.startswith(_WELL_KNOWN) and (issuer.path in ("", path) or path.startswith(issuer.path + "/")):
+                candidates.append((transmitter, path[len(issuer.path) :]))
+        if not candidates:
+            return None
+        depth = max(len(urlsplit(transmitter.issuer).path) for transmitter, _ in candidates)
+        candidates = [c for c in candidates if len(urlsplit(c[0].issuer).path) == depth or c[1] == _WELL_KNOWN]
+        for candidate in candidates:
+            if urlsplit(candidate[0].issuer).netloc.lower() == parts.netloc.lower():
+                return candidate
+        # one transmitter behind a proxy is reached under a host of the proxy's
+        return candidates[0] if len(candidates) == 1 else None
+
+    def handles(self, url: str) -> bool:
+        """Whether a request to the URL is one for a transmitter."""
+        return self._resolve(url) is not None
+
+    async def handle(self, request: EndpointRequest) -> EndpointResponse:
+        """Answers a request."""
+        resolved = self._resolve(request.url)
+        if resolved is None:
+            return EndpointResponse.error(404, "not_found", "There is no such endpoint")
+        transmitter, path = resolved
+        if len(request.body) > MAX_REQUEST_SIZE:
+            return EndpointResponse.error(413, ErrorCode.INVALID_REQUEST, "The request is too large")
+        method = request.method.upper()
+        if path == _WELL_KNOWN:
+            return _get(method, lambda: EndpointResponse.json(200, transmitter.metadata))
+        if path == "/jwks":
+            return _get(method, lambda: EndpointResponse.json(200, transmitter.jwks))
+        try:
+            receiver = self._authenticator.authenticate(transmitter.issuer, request)
+            if inspect.isawaitable(receiver):
+                receiver = await receiver
+        except InvalidTokenError as error:
+            _log.info("Refused a request to %s: %s", transmitter.issuer, error)
+            return EndpointResponse(401, {"WWW-Authenticate": 'Bearer error="invalid_token"'})
+        if receiver is None:
+            return EndpointResponse(401, {"WWW-Authenticate": "Bearer"})
+        try:
+            return self._dispatch(transmitter, receiver, method, path, request)
+        except StreamManagementError as error:
+            response = EndpointResponse.error(error.status, error.code, error.description)
+            if error.retry_after is not None:
+                seconds = max(1, math.ceil(error.retry_after.total_seconds()))
+                return EndpointResponse(
+                    response.status, {**response.headers, "Retry-After": str(seconds)}, response.body
+                )
+            return response
+
+    def _dispatch(
+        self,
+        transmitter: Transmitter,
+        receiver: AuthenticatedReceiver,
+        method: str,
+        path: str,
+        request: EndpointRequest,
+    ) -> EndpointResponse:
+        name = receiver.name
+        query = {key: values[0] for key, values in parse_qs(urlsplit(request.url).query).items()}
+
+        def allowed(needed: ReceiverAccess) -> bool:
+            return receiver.access is not None and receiver.access.allows(needed)
+
+        forbidden = EndpointResponse(403, {"WWW-Authenticate": 'Bearer error="insufficient_scope"'})
+        manage = allowed(ReceiverAccess.MANAGE)
+        read = allowed(ReceiverAccess.READ)
+        if path == "/streams":
+            if method == "GET":
+                if not read:
+                    return forbidden
+                if "stream_id" in query:
+                    return EndpointResponse.json(200, transmitter.stream(name, query["stream_id"]).claims)
+                return EndpointResponse.json(200, [stream.claims for stream in transmitter.streams(name)])
+            if method not in ("POST", "PATCH", "PUT", "DELETE"):
+                return _not_allowed("GET, POST, PATCH, PUT, DELETE")
+            if not manage:
+                return forbidden
+            if method == "DELETE":
+                transmitter.delete_stream(name, query.get("stream_id", ""))
+                return EndpointResponse(204)
+            body = _body(request)
+            if method == "POST":
+                return EndpointResponse.json(201, transmitter.create_stream(name, body).claims)
+            if method == "PATCH":
+                return EndpointResponse.json(200, transmitter.update_stream(name, body).claims)
+            return EndpointResponse.json(200, transmitter.replace_stream(name, body).claims)
+        if path == "/status":
+            if method == "GET":
+                if not read:
+                    return forbidden
+                return EndpointResponse.json(200, transmitter.status(name, query.get("stream_id", "")).claims)
+            if method != "POST":
+                return _not_allowed("GET, POST")
+            if not manage:
+                return forbidden
+            return EndpointResponse.json(200, transmitter.update_status(name, _body(request)).claims)
+        if path in ("/subjects/add", "/subjects/remove", "/verify"):
+            if method != "POST":
+                return _not_allowed("POST")
+            if not manage:
+                return forbidden
+            body = _body(request)
+            if path == "/verify":
+                transmitter.request_verification(name, body)
+                return EndpointResponse(204)
+            if path == "/subjects/add":
+                transmitter.add_subject(name, body)
+            else:
+                transmitter.remove_subject(name, body)
+            return EndpointResponse(200)
+        if path.startswith("/poll/") and "/" not in path[len("/poll/") :]:
+            if method != "POST":
+                return _not_allowed("POST")
+            # the profile does not name the poll endpoint: it is open to READ
+            if not read:
+                return forbidden
+            return EndpointResponse.json(
+                200, transmitter.poll(name, path[len("/poll/") :], _body(request, empty_ok=True))
+            )
+        return EndpointResponse.error(404, "not_found", "There is no such endpoint")
+
+
+def _get(method: str, answer: Callable[[], EndpointResponse]) -> EndpointResponse:
+    return answer() if method in ("GET", "HEAD") else _not_allowed("GET")
+
+
+def _not_allowed(allow: str) -> EndpointResponse:
+    return EndpointResponse(405, {"Allow": allow})
+
+
+def _body(request: EndpointRequest, empty_ok: bool = False) -> dict[str, Any]:
+    if empty_ok and not request.body.strip():
+        return {}
+    try:
+        body = json.loads(request.body)
+    except ValueError:
+        raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "The request is not JSON") from None
+    if not isinstance(body, dict):
+        raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "The request must be a JSON object")
+    return body
+
+
+_Scope = dict[str, Any]
+_Receive = Callable[[], Awaitable[dict[str, Any]]]
+_Send = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def transmitter_app(endpoints: TransmitterEndpoints) -> Callable[[_Scope, _Receive, _Send], Awaitable[None]]:
+    """The endpoints as an ASGI application, to run with any ASGI server or to mount in an
+    application of a framework. A request that is for no transmitter is answered with 404."""
+
+    async def app(scope: _Scope, receive: _Receive, send: _Send) -> None:
+        if scope["type"] != "http":
+            return
+        headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in scope.get("headers", [])}
+        host = headers.get("host", "")
+        if not host and scope.get("server"):
+            host = f"{scope['server'][0]}:{scope['server'][1]}"
+        query = scope.get("query_string", b"").decode("latin-1")
+        url = f"{scope.get('scheme', 'http')}://{host}{scope.get('root_path', '')}{scope['path']}"
+        if query:
+            url += "?" + query
+        body = b""
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            # one byte more than the limit is enough to know that it is too large
+            if len(body) <= MAX_REQUEST_SIZE:
+                body += message.get("body", b"")
+            if not message.get("more_body"):
+                break
+        response = await endpoints.handle(EndpointRequest(scope["method"], url, headers, body))
+        out = [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in response.headers.items()]
+        out.append((b"content-length", str(len(response.body)).encode()))
+        await send({"type": "http.response.start", "status": response.status, "headers": out})
+        await send({"type": "http.response.body", "body": b"" if scope["method"] == "HEAD" else response.body})
+
+    return app

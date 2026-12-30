@@ -10,8 +10,8 @@ Python building blocks for the OpenID Shared Signals Framework (SSF 1.0) with CA
 Events (RFC 9967): a framework independent, asyncio based **receiver** library, integrations for
 Flask, FastAPI, Litestar and SQLAlchemy, and an in-process test transmitter. The code sits in the
 authentication path of its users, so correctness of verification beats convenience everywhere.
-Receiver only, no transmitter. Apache-2.0. Status: pre-1.0, version 0.9.0, at parity with easyssf
-0.9.0 for Java. The version follows the Java library, breaking changes are acceptable when the
+A receiver, and a transmitter that is a proof of concept and not published. Apache-2.0. Status:
+pre-1.0, version 0.10.0 in development, following what easyssf for Java ships as 0.10.0. The version follows the Java library, breaking changes are acceptable when the
 CHANGELOG says so.
 
 This is a port of [easyssf for Java](https://github.com/easyssf/easyssf), following the playbook
@@ -34,6 +34,7 @@ Distributions, in dependency order:
 | `easyssf-receiver-sqlalchemy` (later) | `easyssf.sqlalchemy` | The three tables shared with Java, Go, .NET and Rust, on SQLAlchemy 2 (sync and async engines) | Go `receiver/sqlstore` | receiver, sqlalchemy |
 | `easyssf-receiver-fastapi` | `easyssf.fastapi` | `push_router` / `push_router_for` (the push endpoint as an `APIRouter`), `revocation_dependency` for `Depends` and the ASGI `RevocationMiddleware`, `receiver_lifespan` for `FastAPI(lifespan=...)`, `health_router` | Rust `easyssf-receiver-axum` | receiver, fastapi |
 | `easyssf-receiver-flask`, `-litestar` (later) | `easyssf.flask`, `easyssf.litestar` | The push route, the revocation middleware / guard, the lifecycle hooks of each framework | Rust `easyssf-receiver-axum` / `-actix-web` | receiver, the framework |
+| `easyssf-transmitter` (not published, experimental) | `easyssf.transmitter` | A minimal transmitter, in memory, a proof of concept as in Java: `TransmitterSettings`, `Transmitter` (stream management, `publish`, the outbox with its drainer, poll), `TransmitterEndpoints` and `transmitter_app` (ASGI), receiver authentication (`FixedTokenAuthenticator`, `JwtAccessTokenAuthenticator`); see its README for what it leaves out | Java `easyssf-transmitter` | core[signing], joserfc, cryptography, httpx |
 | `conformance/` (`easyssf-conformance`, not published) | `easyssf.conformance` | The OpenID conformance suite started with testcontainers-python, the receiver under test that plays the scenarios, the four plan tests (`EASYSSF_CONFORMANCE_TESTS=true`) and the `cts` script for manual runs | Go `conformance` | receiver, test, testcontainers, uvicorn |
 | `examples-receiver/*` (`example-fastapi-resource-server`, not published) | `resource_server` | `examples-receiver/fastapi/resource-server`: the OAuth2 resource server on FastAPI that rejects access tokens once their Keycloak session was revoked (`config.py` the receiver configuration, `auth.py` the access token validation, `main.py` the app and the `resource-server` script); `examples-receiver/keycloak` the compose setup with the `ssf-demo` realm shared with the other repositories; the OIDC client and SCIM provisioning examples are not ported yet | Go `examples/resource-server` | receiver, fastapi, uvicorn |
 
@@ -47,7 +48,7 @@ uv sync --all-packages                        # the workspace with every member 
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run pytest easyssf-receiver/tests/test_verifier.py -k rejects   # one file, the negative tests
 uv run ruff check . && uv run ruff format --check .   # CI fails on either
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src conformance/src examples-receiver/fastapi/resource-server/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src
 cd conformance && EASYSSF_CONFORMANCE_TESTS=true uv run pytest tests/test_plans.py -v   # the suite in Docker, minutes per plan
 ```
 
@@ -213,8 +214,9 @@ names of the Java `with...` factories. Unlike Go, `oauth2.private-key-jwt.privat
 exists, as `cryptography` decrypts PKCS #8; like Go, there is no `http.ssl.bundle`: the client
 certificate of mutual TLS is the one of the `httpx.AsyncClient` given as `http_client=`.
 
-Not included, on purpose, as in the other ports: a transmitter, an OpenTelemetry `Metrics`
-implementation, session store integrations beyond `SessionTerminator` and
+Not included, on purpose, as in the other ports: a published transmitter (`easyssf-transmitter` is
+experimental, carries `Private :: Do Not Upload` and is in no release job; `easyssf-core` and
+`easyssf-receiver` must not depend on it), an OpenTelemetry `Metrics` implementation, session store integrations beyond `SessionTerminator` and
 `subject_matches_within`.
 Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not supported.
 
@@ -222,7 +224,7 @@ Subject formats that RFC 9493 dropped (`jwt_id`, `saml_assertion_id`) are not su
 
 Releases go to [PyPI](https://pypi.org): the four libraries `easyssf-core`, `easyssf-receiver`,
 `easyssf-test` and `easyssf-receiver-fastapi`, always together and at one version.
-`easyssf-conformance` and `example-fastapi-resource-server` carry the classifier
+`easyssf-conformance`, `easyssf-transmitter` and `example-fastapi-resource-server` carry the classifier
 `Private :: Do Not Upload`, so PyPI refuses them even if uploaded by mistake. `release.yml` runs on
 a pushed tag `v<version>`. It checks that the tag matches the version of every member of the
 workspace and takes the release notes from the `CHANGELOG.md` section of that version. It then

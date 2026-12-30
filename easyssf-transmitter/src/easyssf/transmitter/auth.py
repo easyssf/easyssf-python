@@ -1,0 +1,391 @@
+"""Who is calling the transmitter, and what it may do there.
+
+An authenticator says which receiver a request comes from and with what access (CAEP
+Interoperability Profile 1.0, section 2.7): ``READ`` (``ssf.read``) for reading the configuration
+and the status of its streams and for polling them, ``MANAGE`` (``ssf.manage``) for everything.
+The port of ``SsfReceiverAuthenticator`` of the Java proof of concept, with its two first
+implementations: a fixed bearer token and a JWT access token (RFC 9068).
+"""
+
+from __future__ import annotations
+
+import hmac
+import inspect
+import json
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Final, Protocol, runtime_checkable
+from urllib.parse import urlsplit
+
+import httpx
+from joserfc import jws
+from joserfc.errors import JoseError
+from joserfc.jwk import KeySet
+
+from easyssf.core import Claims, as_int, audiences, parse_claims, string_member
+
+from .settings import check_issuer
+
+__all__ = [
+    "SCOPE_MANAGE",
+    "SCOPE_READ",
+    "AuthenticatedReceiver",
+    "AuthorizationServerKeys",
+    "EndpointRequest",
+    "FixedTokenAuthenticator",
+    "InvalidTokenError",
+    "JwtAccessTokenAuthenticator",
+    "ReceiverAccess",
+    "ReceiverAuthenticator",
+    "any_of",
+    "bearer_token",
+]
+
+SCOPE_READ: Final = "ssf.read"
+"""The scope of a receiver that reads its streams (CAEP Interoperability Profile 1.0, section 2.7)."""
+SCOPE_MANAGE: Final = "ssf.manage"
+"""The scope of a receiver that manages its streams."""
+
+_ACCESS_TOKEN_TYPES: Final = ("at+jwt", "application/at+jwt")
+_ALGORITHMS: Final = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512")
+_MAX_TOKEN_SIZE: Final = 16 * 1024
+_KEY_REFRESH_SECONDS: Final = 30.0
+
+
+class ReceiverAccess(Enum):
+    """What a receiver may do at a transmitter."""
+
+    READ = "read"
+    """Read the configuration and the status of its streams, and poll them."""
+    MANAGE = "manage"
+    """Everything: create, change and delete streams, their status and subjects, ask for a
+    verification."""
+
+    def allows(self, needed: ReceiverAccess) -> bool:
+        """Whether this access is enough for what needs ``needed``."""
+        return self is ReceiverAccess.MANAGE or needed is ReceiverAccess.READ
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedReceiver:
+    """The receiver a request comes from."""
+
+    name: str
+    """The name of the receiver, unique for one transmitter: what its streams belong to."""
+    access: ReceiverAccess | None = ReceiverAccess.MANAGE
+    """What it may do; ``None`` for a receiver that is known and may do nothing, which is
+    answered with 403."""
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointRequest:
+    """A request to the transmitter, as whatever serves HTTP hands it over."""
+
+    method: str
+    """The HTTP method, in upper case."""
+    url: str
+    """The URL as the receiver called it, with scheme, host and query."""
+    headers: Mapping[str, str]
+    """The headers, by their names in lower case."""
+    body: bytes = b""
+    """The body."""
+
+    def header(self, name: str) -> str:
+        """A header by its name in any case, ``""`` if absent."""
+        return self.headers.get(name.lower(), "")
+
+
+class InvalidTokenError(Exception):
+    """The request carries credentials that are not valid: answered with 401 and
+    ``invalid_token`` (RFC 6750, section 3.1). The message is for the log, not for the caller."""
+
+
+@runtime_checkable
+class ReceiverAuthenticator(Protocol):
+    """Tells which receiver is calling which transmitter and what it may do there, from the
+    request. It is asked with the issuer that is called: a token for one tenant is not a token
+    for another."""
+
+    def authenticate(
+        self, issuer: str, request: EndpointRequest
+    ) -> AuthenticatedReceiver | Awaitable[AuthenticatedReceiver | None] | None:
+        """The receiver of the request, ``None`` for credentials this authenticator does not
+        know, which is answered with 401 unless another one knows them. Sync or async.
+
+        Raises:
+            InvalidTokenError: the credentials are of this authenticator's kind and not valid.
+        """
+        ...
+
+
+def bearer_token(request: EndpointRequest) -> str:
+    """The token of the ``Authorization: Bearer`` header (RFC 6750, section 2.1), ``""`` if the
+    request has none."""
+    scheme, _, token = request.header("authorization").strip().partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+class FixedTokenAuthenticator:
+    """Knows one receiver by one fixed bearer token, compared in constant time.
+
+    Args:
+        name: the name of the receiver.
+        token: its access token.
+        access: what it may do, everything by default.
+        issuer: the transmitter the token is for; ``""`` for any, where there is one transmitter.
+
+    Raises:
+        ValueError: the name or the token is empty.
+    """
+
+    def __init__(self, name: str, token: str, access: ReceiverAccess = ReceiverAccess.MANAGE, issuer: str = "") -> None:
+        if not name.strip() or not token.strip():
+            raise ValueError("a receiver with a fixed token needs a name and a token")
+        self._receiver = AuthenticatedReceiver(name, access)
+        self._token = token.encode()
+        self._issuer = issuer.rstrip("/")
+
+    def authenticate(self, issuer: str, request: EndpointRequest) -> AuthenticatedReceiver | None:
+        """Implements :class:`ReceiverAuthenticator`."""
+        if self._issuer and issuer.rstrip("/") != self._issuer:
+            return None
+        token = bearer_token(request).encode()
+        return self._receiver if token and hmac.compare_digest(token, self._token) else None
+
+    def __repr__(self) -> str:
+        # never the token
+        return f"FixedTokenAuthenticator({self._receiver.name!r}, access={self._receiver.access})"
+
+
+class _AnyOf:
+    def __init__(self, authenticators: Sequence[ReceiverAuthenticator]) -> None:
+        self._authenticators = tuple(authenticators)
+
+    async def authenticate(self, issuer: str, request: EndpointRequest) -> AuthenticatedReceiver | None:
+        invalid: InvalidTokenError | None = None
+        for authenticator in self._authenticators:
+            try:
+                receiver = authenticator.authenticate(issuer, request)
+                if inspect.isawaitable(receiver):
+                    receiver = await receiver
+            except InvalidTokenError as error:
+                # another one may know the credentials: a fixed token is no JWT
+                invalid = invalid or error
+                continue
+            if receiver is not None:
+                return receiver
+        if invalid is not None:
+            raise invalid
+        return None
+
+    def __repr__(self) -> str:
+        return f"any_of({', '.join(repr(authenticator) for authenticator in self._authenticators)})"
+
+
+def any_of(*authenticators: ReceiverAuthenticator) -> ReceiverAuthenticator:
+    """An authenticator that asks the given ones in order and answers with the first receiver
+    one of them knows."""
+    return _AnyOf(authenticators)
+
+
+JwkSetProvider = Callable[[bool], "KeySet | Awaitable[KeySet]"]
+"""Supplies the keys access tokens are verified with; called with whether to fetch them anew."""
+
+
+class AuthorizationServerKeys:
+    """The keys of an authorization server, from the ``jwks_uri`` of its metadata (RFC 8414,
+    section 3) or from a given ``jwks_uri``, fetched when first needed and again for a ``kid``
+    that is not among them, at most every 30 seconds.
+
+    The metadata and the keys are fetched over ``https`` only, unless the URL is one of
+    ``insecure_urls``, for development; and an issuer without a host, or with a query or a
+    fragment, is refused before any URL is built from it (RFC 8414, section 2). The metadata has
+    to name the issuer it was asked for (section 3.3).
+
+    Args:
+        issuer: the issuer of the authorization server.
+        client: the HTTP client; redirects are not followed.
+        jwks_uri: where the keys are, to skip the metadata.
+        insecure_urls: the ``http`` URLs that may be called.
+
+    Raises:
+        ValueError: the issuer or the ``jwks_uri`` is refused.
+    """
+
+    def __init__(
+        self, issuer: str, client: httpx.AsyncClient, *, jwks_uri: str = "", insecure_urls: Sequence[str] = ()
+    ) -> None:
+        self._insecure = tuple(insecure_urls)
+        if issuer not in self._insecure:
+            check_issuer(issuer, "the issuer of the authorization server")
+        else:
+            parts = urlsplit(issuer)
+            if not parts.hostname or parts.query or parts.fragment:
+                raise ValueError("the issuer of the authorization server must have a host and no query or fragment")
+        self._issuer = issuer
+        self._client = client
+        self._jwks_uri = jwks_uri
+        if jwks_uri:
+            self._check_url(jwks_uri, "jwks_uri")
+        self._keys: KeySet | None = None
+        self._fetched_at = 0.0
+
+    @property
+    def metadata_url(self) -> str:
+        """``/.well-known/oauth-authorization-server`` between the host and the path of the
+        issuer (RFC 8414, section 3)."""
+        parts = urlsplit(self._issuer)
+        return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-authorization-server{parts.path.rstrip('/')}"
+
+    def _check_url(self, url: str, what: str) -> None:
+        if url in self._insecure:
+            return
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            raise ValueError(f"{what} of the authorization server must be an https URL")
+
+    async def __call__(self, refresh: bool) -> KeySet:
+        """Implements :data:`JwkSetProvider`."""
+        fresh = time.monotonic() - self._fetched_at < _KEY_REFRESH_SECONDS
+        if self._keys is not None and (not refresh or fresh):
+            return self._keys
+        if not self._jwks_uri:
+            metadata = await self._get(self.metadata_url)
+            if metadata.get("issuer") != self._issuer:
+                raise InvalidTokenError("the metadata of the authorization server names another issuer")
+            jwks_uri = metadata.get("jwks_uri")
+            if not isinstance(jwks_uri, str):
+                raise InvalidTokenError("the metadata of the authorization server has no jwks_uri")
+            try:
+                self._check_url(jwks_uri, "jwks_uri")
+            except ValueError as error:
+                raise InvalidTokenError(str(error)) from None
+            self._jwks_uri = jwks_uri
+        self._keys = KeySet.import_key_set(await self._get(self._jwks_uri))  # type: ignore[arg-type]
+        self._fetched_at = time.monotonic()
+        return self._keys
+
+    async def _get(self, url: str) -> dict[str, Any]:
+        try:
+            response = await self._client.get(url, follow_redirects=False, headers={"Accept": "application/json"})
+            if response.status_code != 200:
+                raise InvalidTokenError(f"the authorization server answered {response.status_code} at {url}")
+            return parse_claims(response.content)
+        except (httpx.HTTPError, ValueError, JoseError) as error:
+            raise InvalidTokenError(f"could not read {url}: {error}") from error
+
+
+class JwtAccessTokenAuthenticator:
+    """Knows receivers by a JWT access token of an authorization server (RFC 9068): typed
+    ``at+jwt``, signed with a key of the server, issued by it, for this transmitter as audience,
+    and not expired, with ``exp`` required. The receiver is the client the token was issued to
+    (``client_id``), under the name ``receivers`` gives it, and its access follows the scopes
+    ``ssf.manage`` and ``ssf.read`` (CAEP Interoperability Profile 1.0, section 2.7); a token with
+    neither may do nothing, which is answered with 403.
+
+    Args:
+        issuer: the issuer of the authorization server, the ``iss`` of its tokens.
+        keys: its keys, a JWK Set as a mapping or a :data:`JwkSetProvider` such as
+            :class:`AuthorizationServerKeys`.
+        audience: the ``aud`` a token must have; the issuer of the transmitter that is called if
+            ``""``.
+        receivers: the name of the receiver of each client id; the client id is the name of a
+            client that is not listed if ``None``, and such a client is unknown if a mapping is
+            given.
+        clock_skew: how far the clocks may differ, in seconds.
+    """
+
+    def __init__(
+        self,
+        issuer: str,
+        keys: Mapping[str, Any] | JwkSetProvider,
+        *,
+        audience: str = "",
+        receivers: Mapping[str, str] | None = None,
+        clock_skew: int = 60,
+    ) -> None:
+        self._issuer = issuer
+        self._static = KeySet.import_key_set(dict(keys)) if isinstance(keys, Mapping) else None  # type: ignore[arg-type]
+        self._provider = None if isinstance(keys, Mapping) else keys
+        self._audience = audience
+        self._receivers = dict(receivers) if receivers is not None else None
+        self._clock_skew = clock_skew
+
+    async def _keys(self, refresh: bool) -> KeySet:
+        if self._static is not None:
+            return self._static
+        assert self._provider is not None
+        keys = self._provider(refresh)
+        return await keys if inspect.isawaitable(keys) else keys
+
+    async def authenticate(self, issuer: str, request: EndpointRequest) -> AuthenticatedReceiver | None:
+        """Implements :class:`ReceiverAuthenticator`."""
+        token = bearer_token(request)
+        if not token or token.count(".") != 2 or len(token) > _MAX_TOKEN_SIZE:
+            return None
+        try:
+            header = jws.extract_compact(token.encode()).protected
+        except (JoseError, ValueError):
+            return None
+        # RFC 9068, section 2.1: the type tells an access token from an ID token or a SET
+        if str(header.get("typ", "")).lower() not in _ACCESS_TOKEN_TYPES:
+            raise InvalidTokenError("the token is not typed at+jwt")
+        algorithm = header.get("alg")
+        if algorithm not in _ALGORITHMS:
+            raise InvalidTokenError("the token is signed with an algorithm that is not accepted")
+        claims = await self._verified(token, str(algorithm), header.get("kid"))
+        if claims.get("iss") != self._issuer:
+            raise InvalidTokenError("the token is of another issuer")
+        expected_audience = self._audience or issuer
+        if expected_audience not in audiences(claims.get("aud")):
+            raise InvalidTokenError("the token is for another audience")
+        now = int(time.time())
+        expires_at = as_int(claims.get("exp"))
+        # RFC 9068, section 2.2: exp is required
+        if expires_at is None or expires_at + self._clock_skew <= now:
+            raise InvalidTokenError("the token is expired or has no exp")
+        not_before = as_int(claims.get("nbf"))
+        if not_before is not None and not_before - self._clock_skew > now:
+            raise InvalidTokenError("the token is not yet valid")
+        client_id = string_member(claims, "client_id")
+        if not client_id:
+            raise InvalidTokenError("the token names no client")
+        if self._receivers is None:
+            name = client_id
+        elif client_id in self._receivers:
+            name = self._receivers[client_id]
+        else:
+            return None
+        return AuthenticatedReceiver(name, _access_of(claims))
+
+    async def _verified(self, token: str, algorithm: str, kid: object) -> Claims:
+        for refresh in (False, True):
+            keys = await self._keys(refresh)
+            candidates = [key for key in keys.keys if not kid or key.kid == kid]
+            for key in candidates:
+                try:
+                    return parse_claims(jws.deserialize_compact(token, key, algorithms=[algorithm]).payload)
+                except (JoseError, ValueError, TypeError):
+                    continue
+            if candidates or self._static is not None:
+                break
+        raise InvalidTokenError("the token is not signed with a key of the authorization server")
+
+    def __repr__(self) -> str:
+        return f"JwtAccessTokenAuthenticator(issuer={self._issuer!r})"
+
+
+def _access_of(claims: Claims) -> ReceiverAccess | None:
+    scope = claims.get("scope")
+    scopes = scope.split() if isinstance(scope, str) else [s for s in scope or [] if isinstance(s, str)]
+    if SCOPE_MANAGE in scopes:
+        return ReceiverAccess.MANAGE
+    if SCOPE_READ in scopes:
+        return ReceiverAccess.READ
+    return None
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"))

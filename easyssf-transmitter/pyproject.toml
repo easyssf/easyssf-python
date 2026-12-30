@@ -1,0 +1,29 @@
+[project]
+name = "easyssf-transmitter"
+version = "0.10.0.dev0"
+description = "A minimal SSF transmitter for Python, in memory: a proof of concept that is built and tested with easyssf and not published"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+classifiers = ["Private :: Do Not Upload", "Development Status :: 3 - Alpha"]
+dependencies = [
+    "easyssf-core[signing]>=0.10.0.dev0,<0.11",
+    "joserfc>=1.7,<2",
+    "cryptography>=43",
+    "httpx>=0.28,<1",
+]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/easyssf"]
+
+[tool.uv.sources]
+easyssf-core = { workspace = true }
+easyssf-receiver = { workspace = true }
+easyssf-test = { workspace = true }
+
+[dependency-groups]
+dev = ["easyssf-receiver", "easyssf-test"]

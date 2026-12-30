@@ -10,6 +10,7 @@ dependencies = [
     "easyssf-test",
     "easyssf-receiver-fastapi",
     "easyssf-conformance",
+    "easyssf-transmitter",
     "example-fastapi-resource-server",
 ]
 
@@ -22,6 +23,7 @@ members = [
     "easyssf-receiver",
     "easyssf-test",
     "easyssf-receiver-fastapi",
+    "easyssf-transmitter",
     "conformance",
     "examples-receiver/fastapi/resource-server",
 ]
@@ -32,6 +34,7 @@ easyssf-receiver = { workspace = true }
 easyssf-test = { workspace = true }
 easyssf-receiver-fastapi = { workspace = true }
 easyssf-conformance = { workspace = true }
+easyssf-transmitter = { workspace = true }
 example-fastapi-resource-server = { workspace = true }
 
 [dependency-groups]
@@ -44,7 +47,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests"]
+testpaths = ["easyssf-core/tests", "easyssf-receiver/tests", "easyssf-test/tests", "easyssf-receiver-fastapi/tests", "easyssf-transmitter/tests", "conformance/tests", "examples-receiver/fastapi/resource-server/tests"]
 addopts = "--import-mode=importlib"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
@@ -58,7 +61,7 @@ filterwarnings = [
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-src = ["easyssf-core/src", "easyssf-receiver/src", "easyssf-test/src", "easyssf-receiver-fastapi/src", "conformance/src", "examples-receiver/fastapi/resource-server/src"]
+src = ["easyssf-core/src", "easyssf-receiver/src", "easyssf-test/src", "easyssf-receiver-fastapi/src", "easyssf-transmitter/src", "conformance/src", "examples-receiver/fastapi/resource-server/src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ASYNC", "S", "N", "PL", "D"]
@@ -89,7 +92,7 @@ convention = "google"
 [tool.mypy]
 python_version = "3.11"
 strict = true
-mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:conformance/src:examples-receiver/fastapi/resource-server/src"
+mypy_path = "easyssf-core/src:easyssf-receiver/src:easyssf-test/src:easyssf-receiver-fastapi/src:easyssf-transmitter/src:conformance/src:examples-receiver/fastapi/resource-server/src"
 namespace_packages = true
 explicit_package_bases = true
 warn_unreachable = true

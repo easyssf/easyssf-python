@@ -148,6 +148,17 @@ All notable changes to this project are documented in this file. The format foll
   the events it lacks, where `from_claims` answers `None`. It verifies nothing.
 - `easyssf.core.uris.is_loopback`: the loopback check of the receiver's `UriPolicy`, which still
   has it, for a transmitter as well.
+- **A minimal transmitter, not published.** The package
+  [`easyssf-transmitter`](easyssf-transmitter) (`easyssf.transmitter`) is a proof of concept, the
+  port of the one of the Java library on the same terms: transmitter metadata for an issuer with
+  and without a path, stream management read with the strict parser of the core, receivers
+  authenticated with a fixed token or a JWT access token (RFC 9068) with read or manage access,
+  and signed SETs delivered through an outbox by push (RFC 8935) and poll (RFC 8936), with
+  retries and backoff, `Retry-After`, idempotency keys and transaction ids; everything in memory.
+  It exists to use the types of `easyssf-core` from the producing side before 1.0 and to test
+  the receiver against something real. It is built and tested with the project and not released
+  to PyPI (`Private :: Do Not Upload`, in no release job); nothing published depends on it or
+  changes. The transmitter plans of the OpenID conformance suite were not run against it.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

@@ -15,6 +15,7 @@ members = [
     "easyssf-receiver",
     "easyssf-receiver-fastapi",
     "easyssf-test",
+    "easyssf-transmitter",
     "example-fastapi-resource-server",
 ]
 
@@ -518,6 +519,7 @@ dependencies = [
     { name = "easyssf-receiver" },
     { name = "easyssf-receiver-fastapi" },
     { name = "easyssf-test" },
+    { name = "easyssf-transmitter" },
     { name = "example-fastapi-resource-server" },
 ]
 
@@ -537,6 +539,7 @@ requires-dist = [
     { name = "easyssf-receiver", editable = "easyssf-receiver" },
     { name = "easyssf-receiver-fastapi", editable = "easyssf-receiver-fastapi" },
     { name = "easyssf-test", editable = "easyssf-test" },
+    { name = "easyssf-transmitter", editable = "easyssf-transmitter" },
     { name = "example-fastapi-resource-server", editable = "examples-receiver/fastapi/resource-server" },
 ]
 
@@ -620,6 +623,37 @@ requires-dist = [
     { name = "easyssf-core", extras = ["signing"], editable = "easyssf-core" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "joserfc", specifier = ">=1.7,<2" },
+]
+
+[[package]]
+name = "easyssf-transmitter"
+version = "0.10.0.dev0"
+source = { editable = "easyssf-transmitter" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "easyssf-core", extra = ["signing"] },
+    { name = "httpx" },
+    { name = "joserfc" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "easyssf-receiver" },
+    { name = "easyssf-test" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=43" },
+    { name = "easyssf-core", extras = ["signing"], editable = "easyssf-core" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "joserfc", specifier = ">=1.7,<2" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "easyssf-receiver", editable = "easyssf-receiver" },
+    { name = "easyssf-test", editable = "easyssf-test" },
 ]
 
 [[package]]

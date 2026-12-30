@@ -1,0 +1,106 @@
+"""One RFC 8935 request: a SET pushed to the endpoint of its receiver."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import timedelta
+from enum import Enum
+from typing import Final, Protocol
+
+import httpx
+
+__all__ = ["HttpSetPusher", "PushOutcome", "PushResult", "SetPusher"]
+
+SECEVENT_MEDIA_TYPE: Final = "application/secevent+jwt"
+"""The content type of a pushed SET (RFC 8935, section 2.1)."""
+
+_MAX_ERROR_LENGTH: Final = 300
+_MAX_RETRY_AFTER: Final = timedelta(hours=1)
+
+
+class PushOutcome(Enum):
+    """What became of a push."""
+
+    DELIVERED = "delivered"
+    """The receiver accepted the SET."""
+    REFUSED = "refused"
+    """The receiver refused the SET with 400 (RFC 8935, section 2.3): it would be refused again."""
+    RETRY_AFTER = "retry_after"
+    """The receiver asked to wait (429 or 503 with ``Retry-After``): no attempt is counted."""
+    FAILED = "failed"
+    """Anything else: tried again with a backoff."""
+
+
+@dataclass(frozen=True, slots=True)
+class PushResult:
+    """The result of a push."""
+
+    outcome: PushOutcome
+    error: str = ""
+    """What the receiver answered or what went wrong, for whoever operates the transmitter."""
+    retry_after: timedelta | None = None
+    """How long the receiver asked to wait."""
+
+
+class SetPusher(Protocol):
+    """Pushes one SET."""
+
+    async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+        """Pushes the SET to the endpoint, with the ``Authorization`` header its receiver asked
+        for (``""`` for none). It does not raise for what the receiver or the network does."""
+        ...
+
+
+class HttpSetPusher:
+    """A :class:`SetPusher` over an ``httpx.AsyncClient``. Redirects are not followed: the
+    endpoint is the one its receiver named and the policy allowed.
+
+    Args:
+        client: the HTTP client.
+        timeout: the most a push takes.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, timeout: timedelta = timedelta(seconds=10)) -> None:
+        self._client = client
+        self._timeout = timeout.total_seconds()
+
+    async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+        """Implements :class:`SetPusher`."""
+        headers = {"Content-Type": SECEVENT_MEDIA_TYPE, "Accept": "application/json"}
+        if authorization_header:
+            headers["Authorization"] = authorization_header
+        try:
+            response = await self._client.post(
+                endpoint_url,
+                content=encoded_set.encode(),
+                headers=headers,
+                timeout=self._timeout,
+                follow_redirects=False,
+            )
+        except (httpx.HTTPError, OSError) as error:
+            # never the header: it is a secret of the receiver
+            return PushResult(PushOutcome.FAILED, f"{type(error).__name__}: {error}"[:_MAX_ERROR_LENGTH])
+        status = response.status_code
+        if 200 <= status < 300:
+            # RFC 8935, section 2.2 has 202; a receiver that answers 200 or 204 took the SET too
+            return PushResult(PushOutcome.DELIVERED)
+        answer = f"{status} {response.text[:_MAX_ERROR_LENGTH]}".strip()
+        if status == 400:
+            return PushResult(PushOutcome.REFUSED, answer)
+        if status in (429, 503):
+            retry_after = _retry_after(response.headers.get("Retry-After", ""))
+            if retry_after is not None:
+                return PushResult(PushOutcome.RETRY_AFTER, answer, retry_after)
+        return PushResult(PushOutcome.FAILED, answer)
+
+
+def _retry_after(value: str) -> timedelta | None:
+    """``Retry-After`` in seconds (RFC 9110, section 10.2.3), capped at an hour; a date is
+    treated like no header."""
+    try:
+        seconds = int(value.strip())
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    return min(timedelta(seconds=seconds), _MAX_RETRY_AFTER)
