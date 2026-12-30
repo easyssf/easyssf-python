@@ -248,7 +248,9 @@ All notable changes to this project are documented in this file. The format foll
 
 - `Signer` of `easyssf.core.signing` refuses a key that says it is for something else than
   signing: a `use` other than `sig` (RFC 7517, section 4.2) or `key_ops` without `sign`
-  (section 4.3).
+  (section 4.3). The key it publishes says `verify` where the key that signs says `sign`, as a
+  receiver that goes by `key_ops`, Web Crypto for instance, does not verify with a key that
+  says `sign`.
 - The client assertion of `private_key_jwt` has the claim `nbf`, the time it was issued at, next
   to the `typ` header `JWT` it already had. Both are optional in RFC 7523 and listed by Microsoft
   Entra ID. An authorization server that validates `nbf` and whose clock is behind the receiver's

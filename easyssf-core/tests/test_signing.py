@@ -78,3 +78,14 @@ def test_refuses_a_key_that_is_for_encryption_or_whose_operations_exclude_signin
                 Signer(key, "", "k")
     for parameters in ({"use": "sig"}, {"key_ops": ["sign", "verify"]}, {"use": "sig", "key_ops": ["sign"]}):
         assert Signer(ECKey.generate_key("P-256", parameters), "", "k").algorithm == "ES256"
+
+
+def test_published_key_says_verify_where_the_key_that_signs_says_sign():
+    # RFC 7517, section 4.3: a receiver that goes by key_ops does not verify with a key that says sign
+    for operations, published in ((["sign"], ["verify"]), (["sign", "verify", "deriveKey"], ["verify"])):
+        key = ECKey.generate_key("P-256", {"key_ops": operations})
+        jwk = Signer(key, "", "k").public_jwk()
+        assert jwk["key_ops"] == published and "d" not in jwk
+        assert key.as_dict()["key_ops"] == operations, "the key itself is left as it is"
+    # a key that says nothing still says nothing
+    assert "key_ops" not in Signer(ECKey.generate_key("P-256"), "", "k").public_jwk()

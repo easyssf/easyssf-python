@@ -24,6 +24,16 @@ JWT_TYPE: Final = "JWT"
 _RSA_ALGORITHMS: Final[tuple[str, ...]] = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")
 _EC_ALGORITHM_BY_CURVE: Final = {"P-256": "ES256", "P-384": "ES384", "P-521": "ES512"}
 _MIN_RSA_BITS: Final = 2048
+_PUBLIC_OPERATION: Final = {
+    "sign": "verify",
+    "verify": "verify",
+    "decrypt": "encrypt",
+    "encrypt": "encrypt",
+    "unwrapKey": "wrapKey",
+    "wrapKey": "wrapKey",
+}
+"""What the public part of a key does for an operation of the key; what is derived with both
+parts of a key is nothing its public part does."""
 
 
 def _require_joserfc() -> None:
@@ -111,8 +121,16 @@ class Signer:
         return self._key
 
     def public_jwk(self) -> Claims:
-        """The public key as a JWK with the ``kid``, ``alg`` and ``use`` the receiver matches on."""
+        """The public key as a JWK with the ``kid``, ``alg`` and ``use`` the receiver matches on.
+        What a private key is for, its public part is not: a key that says ``sign`` in its
+        ``key_ops`` (RFC 7517, section 4.3) is published as one that says ``verify``, as a
+        receiver that goes by them, Web Crypto for instance, refuses to verify with a key that
+        says ``sign``."""
         jwk = self._key.as_dict(private=False)
+        operations = jwk.get("key_ops")
+        if operations is not None:
+            # also a list that is empty: a key without key_ops is one for anything
+            jwk["key_ops"] = list(dict.fromkeys(_PUBLIC_OPERATION[o] for o in operations if o in _PUBLIC_OPERATION))
         jwk["kid"] = self._key_id
         jwk["alg"] = self._algorithm
         jwk["use"] = "sig"
