@@ -3,8 +3,9 @@ section 7.1)."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Final
+from typing import Any, Final
 
 from .claims import Claims, string_member, strings
 from .delivery import DeliveryMethod
@@ -69,6 +70,91 @@ class TransmitterMetadata:
         self._issuer = issuer
         self._jwks_uri = jwks_uri or None
         self._claims: Claims = {} if claims is None else claims
+
+    @classmethod
+    def of(
+        cls,
+        issuer: str,
+        *,
+        spec_version: SpecVersion | None = SpecVersion.SSF_1_0,
+        jwks_uri: str = "",
+        delivery_methods_supported: Sequence[DeliveryMethod] | None = None,
+        configuration_endpoint: str = "",
+        status_endpoint: str = "",
+        add_subject_endpoint: str = "",
+        remove_subject_endpoint: str = "",
+        verification_endpoint: str = "",
+        critical_subject_members: Sequence[str] | None = None,
+        authorization_schemes: Sequence[str] | None = None,
+        default_subjects: str = "",
+        claims: Mapping[str, Any] | None = None,
+    ) -> TransmitterMetadata:
+        """Writes the metadata of a transmitter: an argument for each member of SSF 1.0, section
+        7.1, in the order of the specification, and ``claims`` for any other. A member that is
+        ``""`` or ``None`` is left out; ``authorization_schemes`` are the ``spec_urn`` of each
+        scheme.
+
+        Raises:
+            ValueError: the issuer is empty.
+        """
+        if not issuer.strip():
+            raise ValueError("the issuer must not be empty")
+        members: Claims = {}
+        if spec_version is not None:
+            members["spec_version"] = spec_version.value
+        members["issuer"] = issuer
+        if delivery_methods_supported is not None:
+            delivery_methods = [method.uri for method in delivery_methods_supported]
+        else:
+            delivery_methods = None
+        for name, value in (
+            ("jwks_uri", jwks_uri),
+            ("delivery_methods_supported", delivery_methods),
+            ("configuration_endpoint", configuration_endpoint),
+            ("status_endpoint", status_endpoint),
+            ("add_subject_endpoint", add_subject_endpoint),
+            ("remove_subject_endpoint", remove_subject_endpoint),
+            ("verification_endpoint", verification_endpoint),
+            ("critical_subject_members", None if critical_subject_members is None else list(critical_subject_members)),
+            (
+                "authorization_schemes",
+                None if authorization_schemes is None else [{"spec_urn": urn} for urn in authorization_schemes],
+            ),
+            ("default_subjects", default_subjects),
+        ):
+            if value is not None and value != "":
+                members[name] = value
+        for name, value in (claims or {}).items():
+            if not name.strip():
+                raise ValueError("the name of a claim must not be empty")
+            if value is not None:
+                members[name] = value
+        return cls(issuer, jwks_uri or None, members)
+
+    @classmethod
+    def parse(cls, claims: Mapping[str, Any]) -> TransmitterMetadata:
+        """Reads the metadata a transmitter published (SSF 1.0, section 7.1).
+
+        Raises:
+            ValueError: the ``issuer`` is no string, without which the document is not the
+                metadata of anybody.
+        """
+        members = dict(claims)
+        issuer = members.get("issuer")
+        if not isinstance(issuer, str) or not issuer.strip():
+            raise ValueError("issuer must be a string")
+        return cls(issuer, string_member(members, "jwks_uri") or None, members)
+
+    @classmethod
+    def from_claims(cls, claims: Mapping[str, Any] | None) -> TransmitterMetadata | None:
+        """Reads the metadata a transmitter published, leniently: ``None`` where :meth:`parse`
+        refuses, and for no claims."""
+        if claims is None:
+            return None
+        try:
+            return cls.parse(claims)
+        except ValueError:
+            return None
 
     @property
     def issuer(self) -> str:

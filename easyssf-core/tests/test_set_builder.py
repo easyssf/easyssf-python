@@ -61,3 +61,14 @@ def test_removes_claims_set_to_nothing():
     builder = new_set("i").event("CaepSessionRevoked").audience("a").subject(email("a@b")).txn("t").claim("x", 1)
     claims = builder.audience().subject(None).txn("").claim("x", None).claims()
     assert "aud" not in claims and "sub_id" not in claims and "txn" not in claims and "x" not in claims
+
+
+def test_strict_parser_names_the_claim_a_set_lacks():
+    claims = new_set("https://transmitter.example").event(EventTypes.CAEP_SESSION_REVOKED, {}).claims()
+    token = EventToken.parse(claims)
+    assert token.issuer == "https://transmitter.example" and token.jti == claims["jti"]
+    for name in ("iss", "jti", "iat", "events"):
+        with pytest.raises(ValueError, match=f"no {name}"):
+            EventToken.parse({member: value for member, value in claims.items() if member != name})
+    with pytest.raises(ValueError, match="no events"):
+        EventToken.parse({**claims, "events": {}})

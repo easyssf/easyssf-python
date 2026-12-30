@@ -1,13 +1,17 @@
+import pytest
+
 from easyssf.core import (
     POLL_URI,
     PUSH_URI,
     DeliveryMethod,
     EventTypes,
+    SpecVersion,
     StreamConfiguration,
     StreamRequest,
     StreamStatus,
     StreamStatusValue,
     TransmitterMetadata,
+    uris,
 )
 
 
@@ -102,3 +106,57 @@ def test_transmitter_metadata_without_statements_supports_everything():
     assert metadata.configuration_endpoint == ""
     assert metadata.authorization_schemes == []
     assert TransmitterMetadata("i", "").jwks_uri is None
+
+
+def test_transmitter_metadata_is_written_in_the_order_of_the_specification():
+    metadata = TransmitterMetadata.of(
+        "https://transmitter.example/t1",
+        jwks_uri="https://transmitter.example/t1/jwks",
+        delivery_methods_supported=[DeliveryMethod.PUSH, DeliveryMethod.POLL],
+        configuration_endpoint="https://transmitter.example/t1/streams",
+        status_endpoint="https://transmitter.example/t1/status",
+        add_subject_endpoint="https://transmitter.example/t1/subjects/add",
+        authorization_schemes=["urn:ietf:rfc:6749"],
+        default_subjects="NONE",
+        claims={"https://vendor.example/region": "eu", "left_out": None},
+    )
+    assert list(metadata.claims) == [
+        "spec_version",
+        "issuer",
+        "jwks_uri",
+        "delivery_methods_supported",
+        "configuration_endpoint",
+        "status_endpoint",
+        "add_subject_endpoint",
+        "authorization_schemes",
+        "default_subjects",
+        "https://vendor.example/region",
+    ]
+    assert metadata.issuer == "https://transmitter.example/t1" and metadata.jwks_uri is not None
+    assert metadata.version is SpecVersion.SSF_1_0
+    assert metadata.delivery_methods_supported == [PUSH_URI, POLL_URI]
+    assert metadata.authorization_schemes == [{"spec_urn": "urn:ietf:rfc:6749"}]
+    assert metadata.remove_subject_endpoint == "" and metadata.verification_endpoint == ""
+    # what was written is read back
+    assert TransmitterMetadata.parse(metadata.claims).claims == metadata.claims
+    with pytest.raises(ValueError, match="issuer"):
+        TransmitterMetadata.of(" ")
+    assert "spec_version" not in TransmitterMetadata.of("https://t.example", spec_version=None).claims
+
+
+def test_transmitter_metadata_without_an_issuer_is_refused_or_left_out():
+    with pytest.raises(ValueError, match="issuer must be a string"):
+        TransmitterMetadata.parse({"jwks_uri": "https://transmitter.example/jwks"})
+    with pytest.raises(ValueError, match="issuer"):
+        TransmitterMetadata.parse({"issuer": ["https://transmitter.example"]})
+    assert TransmitterMetadata.from_claims({"issuer": 1}) is None
+    assert TransmitterMetadata.from_claims(None) is None
+    read = TransmitterMetadata.from_claims({"issuer": "https://transmitter.example", "jwks_uri": 7})
+    assert read is not None and read.jwks_uri is None
+
+
+def test_loopback_hosts_are_told_from_names_that_look_like_them():
+    assert uris.is_loopback("http://localhost:8080/x") and uris.is_loopback("http://app.localhost")
+    assert uris.is_loopback("http://127.0.0.1:9") and uris.is_loopback("http://[::1]/")
+    assert not uris.is_loopback("http://127.attacker.example") and not uris.is_loopback("http://10.0.0.1")
+    assert not uris.is_loopback("not a url") and not uris.is_loopback("http://[")

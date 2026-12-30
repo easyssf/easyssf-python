@@ -140,6 +140,14 @@ All notable changes to this project are documented in this file. The format foll
   (`new_tls_identity`) next to keys and then authenticates a client like such a server: the
   assertion has to name one of the certificates in `x5t#S256` and to be signed with its key, a
   `kid` does not find a certificate. `easyssf.testing.certificate_jwk` makes the JWK of one.
+- `TransmitterMetadata.of(issuer, ...)` writes the metadata of a transmitter: an argument for each
+  member of SSF 1.0, section 7.1, and `claims` for any other. `TransmitterMetadata.parse(claims)`
+  reads what a transmitter published and refuses a document without an issuer, the lenient
+  `from_claims` answers `None` for it.
+- `EventToken.parse(claims)` reads a SET from its claims and says which of `iss`, `jti`, `iat` or
+  the events it lacks, where `from_claims` answers `None`. It verifies nothing.
+- `easyssf.core.uris.is_loopback`: the loopback check of the receiver's `UriPolicy`, which still
+  has it, for a transmitter as well.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

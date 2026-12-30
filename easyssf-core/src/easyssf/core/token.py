@@ -80,6 +80,26 @@ class EventToken:
             claims=claims,
         )
 
+    @classmethod
+    def parse(cls, claims: Claims) -> EventToken:
+        """Reads a SET from its claims, for code that made them or verified them: ``iat`` from the
+        NumericDate, ``aud`` from a string or an array. It verifies nothing.
+
+        Raises:
+            ValueError: the claims have no ``iss``, ``jti``, ``iat`` or event (RFC 8417, section
+                2.2), with the claim that is missing.
+        """
+        for name in ("iss", "jti"):
+            if not string_member(claims, name):
+                raise ValueError(f"the SET has no {name}")
+        if as_int(claims.get("iat")) is None:
+            raise ValueError("the SET has no iat")
+        if not object_member(claims, "events"):
+            raise ValueError("the SET has no events")
+        token = cls.from_claims(claims)
+        assert token is not None  # checked above
+        return token
+
     @property
     def jti(self) -> str:
         """The ``jti`` claim, the identifier of the SET, unique per issuer."""

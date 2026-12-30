@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
-import ipaddress
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -24,6 +23,7 @@ from urllib.parse import SplitResult, quote_plus, urlencode, urlsplit
 import httpx
 
 from easyssf.core import TransmitterMetadata, as_int, parse_claims, string_member
+from easyssf.core.uris import is_loopback
 
 from .authorizer import (
     Authorizer,
@@ -156,13 +156,7 @@ class UriPolicy:
         (RFC 6761, section 6.3), or a loopback IP address (``127.0.0.0/8``, ``::1``). A host name
         that merely starts with ``127.``, such as ``127.attacker.example``, is not one: it resolves
         wherever its owner points it, so it does not earn the exemption from https."""
-        host = (urlsplit(url).hostname or "").lower()
-        if host == "localhost" or host.endswith(".localhost"):
-            return True
-        try:
-            return ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            return False
+        return is_loopback(url)
 
     @staticmethod
     def same_origin(a: str, b: str) -> bool:
