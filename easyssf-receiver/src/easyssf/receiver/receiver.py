@@ -15,7 +15,7 @@ from typing import Any, Final
 
 import httpx
 
-from easyssf.core import MEMBERS, DeliveryMethod, EventToken, StreamRequest, event_types
+from easyssf.core import MEMBERS, DeliveryMethod, EventToken, SettingsError, StreamRequest, event_types
 
 from .action import (
     LOG,
@@ -227,11 +227,12 @@ class Receiver:
         config.validate()
         # the aliases take effect only now, after the whole configuration passed: validate itself
         # changes nothing
-        for alias, uri in config.event_aliases.items():
-            try:
-                event_types.register_alias(alias, uri)
-            except ValueError as error:
-                raise ConfigurationError([f"{CONFIGURATION_SECTION}.event-aliases.{alias}: {error}"]) from error
+        try:
+            config.settings.apply()
+        except SettingsError as error:
+            raise ConfigurationError(
+                [f"{CONFIGURATION_SECTION}.{error.setting.value}.{error.name}: {error}"]
+            ) from error
         self._config = config
         self._log = logger if logger is not None else _log
         self._clock: Clock = clock if clock is not None else system_clock

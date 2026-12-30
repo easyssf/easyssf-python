@@ -17,6 +17,7 @@ from easyssf.core import (
     POLL_URI,
     Claims,
     Event,
+    EventFamily,
     EventToken,
     Subject,
     audiences,
@@ -251,6 +252,39 @@ async def test_set_older_than_the_configuration_allows_is_refused_whoever_made_t
 
     receiver = Receiver(config, http_client=transmitter.client, transmitter_customizers=[wrap])
     assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 400
+
+
+async def test_family_of_the_configuration_is_registered_and_named_where_a_setting_names_one():
+    transmitter = TestTransmitter()
+    namespace = "https://events.configured.example/"
+    config = push_config(transmitter)
+    config.event_families = {"configured": namespace}
+    config.event_aliases = {"ConfiguredThing": namespace + "thing"}
+    config.set_validation.event_max_age = {"CONFIGURED": timedelta(minutes=30)}
+    receiver = Receiver(config, http_client=transmitter.client)
+    family = EventFamily.named("configured")
+    assert family is not None and family.namespace == namespace
+    claims = transmitter.set_claims_with_payload("ConfiguredThing", alice(transmitter), {})
+    hour_old = transmitter.sign_set({**claims, "iat": int(time.time()) - 3600})
+    assert (await receiver.push_handler.handle(SECRET, hour_old)).status == 400
+    assert (await receiver.push_handler.handle(SECRET, transmitter.sign_set({**claims, "jti": "fresh"}))).status == 202
+
+
+def test_family_or_alias_that_is_refused_fails_the_start_and_registers_nothing():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_families = {"refused-one": EventFamily.CAEP.namespace, "refused-two": "no-namespace"}
+    config.event_aliases = {"caep": "https://events.refused.example/x", "Refused-One": "urn:refused:one"}
+    with pytest.raises(ConfigurationError) as refused:
+        Receiver(config, http_client=transmitter.client)
+    failures = refused.value.failures
+    assert [failure.split(":")[0] for failure in failures] == [
+        "easyssf.receiver.event-families.refused-one",
+        "easyssf.receiver.event-families.refused-two",
+        "easyssf.receiver.event-aliases.caep",
+        "easyssf.receiver.event-aliases.Refused-One",
+    ], failures
+    assert EventFamily.named("refused-two") is None and not event_types.is_alias("Refused-One")
 
 
 def test_limit_for_a_name_that_is_no_event_type_fails_the_start():

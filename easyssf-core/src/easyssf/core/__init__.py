@@ -17,6 +17,7 @@ from .delivery import LEGACY_POLL_URI, LEGACY_PUSH_URI, POLL_URI, PUSH_URI, Deli
 from .event import Event, GenericEvent, InitiatingEntity, StreamEvent, events_of
 from .event_types import EventFamily, EventTypes
 from .metadata import SPEC_VERSION_1_0, SpecVersion, TransmitterMetadata
+from .settings import Setting, Settings, SettingsError
 from .stream import (
     StreamConfiguration,
     StreamDelivery,
@@ -50,6 +51,9 @@ __all__ = [
     "Member",
     "Profile",
     "SetBuilder",
+    "Setting",
+    "Settings",
+    "SettingsError",
     "SpecVersion",
     "StreamConfiguration",
     "StreamDelivery",

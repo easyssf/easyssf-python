@@ -12,20 +12,19 @@ from __future__ import annotations
 
 import re
 import threading
-from enum import Enum
-from typing import Final
+from typing import ClassVar, Final
 
 __all__ = [
     "CAEP_NAMESPACE",
     "RISC_NAMESPACE",
     "SCIM_NAMESPACE",
     "SSF_NAMESPACE",
-    "WISE_NAMESPACE",
     "EventFamily",
     "EventTypes",
     "alias_of",
     "aliases",
     "check_alias",
+    "check_family",
     "deliverable",
     "family_of",
     "is_alias",
@@ -43,47 +42,163 @@ SSF_NAMESPACE: Final = "https://schemas.openid.net/secevent/ssf/event-type/"
 CAEP_NAMESPACE: Final = "https://schemas.openid.net/secevent/caep/event-type/"
 RISC_NAMESPACE: Final = "https://schemas.openid.net/secevent/risc/event-type/"
 SCIM_NAMESPACE: Final = "urn:ietf:params:scim:event:"
-WISE_NAMESPACE: Final = "https://schemas.openid.net/secevent/wise/event-type/"
+_ABSOLUTE_URI: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:[^\s]*")
+
+_lock = threading.RLock()
+"""Families and aliases are registered under one lock, so that a name cannot become both at once."""
 
 
-class EventFamily(Enum):
-    """The specifications event types come from. A family is known by the namespace of its event
-    types, so a later event type of a specification is of its family before easyssf has a constant
-    for it."""
+def _fold(name: str) -> str:
+    """A name as it is compared whatever its case is, of a family and of an alias alike: the two
+    must not differ for any letter, or a name could be registered as both."""
+    return name.casefold()
 
-    SSF = SSF_NAMESPACE
+
+class EventFamily:
+    """The event types of a specification, or of an application, by what their URIs begin with. A
+    family is known by the namespace of its event types, so a later event type of a specification
+    is of its family before easyssf has a constant for it.
+
+    :attr:`SSF`, :attr:`CAEP`, :attr:`RISC` and :attr:`SCIM` are the families of the
+    specifications that are final. :meth:`register` adds one: of an application, or of a profile
+    that is still a draft, the Workload Identity Shared Events profile (OpenID WISE) for
+    instance, whose namespace may still change and which easyssf therefore has no constant for.
+    A registered family is found and named like the others. Not an enumeration: use
+    :meth:`values` for all of them.
+    """
+
+    __slots__ = ("_built_in", "_name", "_namespace")
+
+    SSF: ClassVar[EventFamily]
     """The events about a stream itself (SSF 1.0, section 8.1.4 and 8.1.5): verification and stream
     updated. A receiver does not ask for them and a transmitter does not list them as supported."""
-    CAEP = CAEP_NAMESPACE
+    CAEP: ClassVar[EventFamily]
     """The events of the Continuous Access Evaluation Profile (CAEP 1.0)."""
-    RISC = RISC_NAMESPACE
+    RISC: ClassVar[EventFamily]
     """The events of the Risk Incident Sharing and Coordination Profile (RISC 1.0)."""
-    SCIM = SCIM_NAMESPACE
+    SCIM: ClassVar[EventFamily]
     """SCIM Events (RFC 9967)."""
-    WISE = WISE_NAMESPACE
-    """The events of the Workload Identity Shared Events profile (OpenID WISE 1.0, section "Event
-    Types"), which is a draft: workload credentials, workloads, trust anchors and federations,
-    policies and posture. easyssf has no constants and no aliases for them yet, as their names may
-    change; an application registers the ones it uses with :func:`register_alias`."""
+
+    def __init__(self, name: str, namespace: str, built_in: bool) -> None:
+        self._name = name
+        self._namespace = namespace
+        self._built_in = built_in
+
+    @classmethod
+    def register(cls, name: str, namespace: str) -> EventFamily:
+        """Registers a family of event types under a name a configuration can refer to it by,
+        ``set-validation.event-max-age.<name>`` for instance, with what the URIs of its event
+        types begin with. Registering a family that exists with that namespace returns it.
+
+        Raises:
+            ValueError: the name holds whitespace, a ``:`` or a ``/`` (it could be taken for a
+                URI), the namespace is no absolute URI that ends with ``/`` or ``:``, the name or
+                the namespace is the one of another family, or the name is an alias of an event
+                type in any case: a name is a family or an alias, never both.
+        """
+        with _lock:
+            existing = check_family(name, namespace)
+            if existing is not None:
+                return existing
+            family = cls(name, namespace, False)
+            _families[_fold(name)] = family
+            return family
+
+    @classmethod
+    def values(cls) -> list[EventFamily]:
+        """All families, those of the specifications first, then the registered ones in the
+        order they were registered."""
+        with _lock:
+            return list(_families.values())
+
+    @classmethod
+    def named(cls, name: str) -> EventFamily | None:
+        """The family of that name, whatever its case is; ``None`` if there is none."""
+        with _lock:
+            return _families.get(_fold(name))
+
+    @classmethod
+    def names(cls) -> list[str]:
+        """The names of all families, in lower case."""
+        return [family.name.lower() for family in cls.values()]
+
+    @classmethod
+    def of(cls, event_type_uri: str) -> EventFamily | None:
+        """The family whose namespace the URI is in, ``None`` if it is in none. Of two namespaces
+        of which one begins with the other, the longer one is the family of an event type."""
+        found: EventFamily | None = None
+        for family in cls.values():
+            if event_type_uri.startswith(family._namespace) and (
+                found is None or len(family._namespace) > len(found._namespace)
+            ):
+                found = family
+        return found
+
+    @property
+    def name(self) -> str:
+        """The name a configuration refers to the family by."""
+        return self._name
 
     @property
     def namespace(self) -> str:
         """What the event type URIs of the family begin with."""
-        return self.value
+        return self._namespace
 
-    @classmethod
-    def of(cls, event_type_uri: str) -> EventFamily | None:
-        """The family whose namespace the URI is in, ``None`` if it is in none."""
-        for family in cls:
-            if event_type_uri.startswith(family.value):
-                return family
-        return None
+    @property
+    def is_built_in(self) -> bool:
+        """Whether the family is one of a specification that is final, and no registered one."""
+        return self._built_in
 
-    @classmethod
-    def of_name(cls, name: str) -> EventFamily | None:
-        """The family by its name as a configuration has it, in upper or lower case: ``caep``,
-        ``risc``, ``scim``, ``wise``, ``ssf``. ``None`` for any other name."""
-        return cls.__members__.get(name.upper())
+    def __repr__(self) -> str:
+        return f"EventFamily({self._name})"
+
+    def __str__(self) -> str:
+        return self._name
+
+
+_families: dict[str, EventFamily] = {}
+for _name, _namespace in (
+    ("SSF", SSF_NAMESPACE),
+    ("CAEP", CAEP_NAMESPACE),
+    ("RISC", RISC_NAMESPACE),
+    ("SCIM", SCIM_NAMESPACE),
+):
+    _families[_fold(_name)] = EventFamily(_name, _namespace, True)
+    setattr(EventFamily, _name, _families[_fold(_name)])
+
+
+def check_family(name: str, namespace: str) -> EventFamily | None:
+    """Checks whether :meth:`EventFamily.register` would accept the family, without registering
+    it, for validating a configuration before anything of it takes effect. Returns the family if
+    it exists with that namespace already. Raises ``ValueError`` if it would be refused."""
+    if not name.strip() or any(character.isspace() for character in name):
+        raise ValueError(f"the name of an event family must not be empty or hold whitespace: {name!r}")
+    if ":" in name or "/" in name:
+        raise ValueError(f"the name of an event family must be a name without ':' or '/' and no URI: {name!r}")
+    if not _ABSOLUTE_URI.fullmatch(namespace) or not namespace.endswith(("/", ":")):
+        raise ValueError(
+            f"the namespace of an event family must be an absolute URI that ends with / or :, not {namespace!r}"
+        )
+    with _lock:
+        named = _families.get(_fold(name))
+        if named is not None:
+            if named.namespace != namespace:
+                raise ValueError(
+                    f"the event family {named.name} has the namespace {named.namespace} and cannot have "
+                    f"{namespace} as well"
+                )
+            return named
+        if _is_alias_in_any_case(name):
+            raise ValueError(
+                f"the name {name!r} is an alias of an event type and cannot be the name of an event family as well"
+            )
+        for family in _families.values():
+            if family.namespace == namespace:
+                raise ValueError(
+                    f"the namespace {namespace} is the one of the event family {family.name} and cannot be the "
+                    f"one of {name}"
+                )
+    return None
 
 
 class EventTypes:
@@ -176,7 +291,6 @@ _BUILT_IN: Final[tuple[tuple[str, str], ...]] = (
     ("ScimMiscAsyncResponse", EventTypes.SCIM_MISC_ASYNC_RESPONSE),
 )
 
-_lock = threading.Lock()
 _uri_by_alias: dict[str, str] = {alias: uri for alias, uri in _BUILT_IN}
 _alias_by_uri: dict[str, str] = {uri: alias for alias, uri in _BUILT_IN}
 
@@ -212,9 +326,18 @@ def _check_alias(alias: str, uri: str) -> None:
         raise ValueError(f"an event type alias must be a name without ':' or '/' and surrounding whitespace: {alias!r}")
     if not uri.strip() or ":" not in uri or uri != uri.strip():
         raise ValueError(f"an event type must be an absolute URI: {uri!r}")
+    if _fold(alias) in _families:
+        raise ValueError(
+            f"the name {alias!r} is the one of an event family and cannot be an alias of an event type as well"
+        )
     existing = _uri_by_alias.get(alias)
     if existing is not None and existing != uri:
         raise ValueError(f"the event type alias {alias!r} is already mapped to {existing}, not to {uri}")
+
+
+def _is_alias_in_any_case(name: str) -> bool:
+    folded = _fold(name)
+    return any(_fold(alias) == folded for alias in _uri_by_alias)
 
 
 def aliases() -> list[tuple[str, str]]:
@@ -242,9 +365,6 @@ def alias_of(event_type_uri: str) -> str:
         return _alias_by_uri.get(event_type_uri, event_type_uri)
 
 
-_ABSOLUTE_URI: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:[^\s]*")
-
-
 def resolve_name(name: str) -> str | None:
     """The event type a configuration names: its URI, its alias, or its alias in another case than
     it is written in, if only one alias is written that way. A configuration does not always keep
@@ -257,9 +377,9 @@ def resolve_name(name: str) -> str | None:
         if _ABSOLUTE_URI.fullmatch(resolved):
             return resolved
         found: str | None = None
-        lowered = name.lower()
+        folded = _fold(name)
         for alias, uri in _uri_by_alias.items():
-            if alias.lower() == lowered:
+            if _fold(alias) == folded:
                 if found is not None and found != uri:
                     return None
                 found = uri
@@ -272,9 +392,13 @@ def family_of(alias_or_uri: str) -> EventFamily | None:
 
 
 def of_family(family: EventFamily) -> list[str]:
-    """The event types of a specification that easyssf has a constant for, as URIs in the order of
-    the specification."""
-    return [uri for _, uri in _BUILT_IN if uri.startswith(family.value)]
+    """The event types of a family: of a specification the ones easyssf has a constant for, as
+    URIs in the order of the specification; of a registered family the ones an alias was
+    registered for, sorted."""
+    if family.is_built_in:
+        return [uri for _, uri in _BUILT_IN if EventFamily.of(uri) is family]
+    with _lock:
+        return sorted({uri for uri in _uri_by_alias.values() if EventFamily.of(uri) is family})
 
 
 def deliverable() -> list[str]:

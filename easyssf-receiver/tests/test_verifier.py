@@ -654,6 +654,8 @@ def test_set_is_held_to_the_age_of_its_event_type_then_of_its_family_then_of_all
 
 def test_max_age_policy_reads_the_names_a_configuration_has():
     wise = "https://schemas.openid.net/secevent/wise/event-type/"
+    # a family an application registered is named like the ones of the specifications
+    EventFamily.register("wise", wise)
     by_name = MaxAgePolicy.of_names(
         None,
         {
@@ -785,3 +787,18 @@ def test_verifier_is_left_as_it_is_when_nothing_is_demanded():
     assert apply_policies(other, []) is other
     v = verifier(TestTransmitter())
     assert apply_policies(v, []) is v and v.policies == ()
+
+
+def test_event_type_is_held_to_the_limit_of_the_family_with_the_longest_namespace_that_has_one():
+    # an application may have registered a family inside another
+    outer = EventFamily.register("limit-outer", "https://limits.example/events/")
+    inner = EventFamily.register("limit-inner", "https://limits.example/events/billing/")
+    both = MaxAgePolicy(by_family={outer: timedelta(hours=2), inner: timedelta(minutes=10)})
+    assert both.max_age_of("https://limits.example/events/billing/paid") == timedelta(minutes=10)
+    assert both.max_age_of("https://limits.example/events/other") == timedelta(hours=2)
+    # the family of an event type has no limit, the one around it has
+    outer_only = MaxAgePolicy(timedelta(days=1), by_family={outer: timedelta(hours=2)})
+    assert outer_only.max_age_of("https://limits.example/events/billing/paid") == timedelta(hours=2)
+    assert outer_only.max_age_of("CaepSessionRevoked") == timedelta(days=1)
+    with pytest.raises(ValueError, match="limit-outer"):
+        MaxAgePolicy.of_names(None, {"no-such-family": timedelta(minutes=5)})

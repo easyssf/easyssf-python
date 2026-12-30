@@ -6,6 +6,7 @@ from easyssf.core.event_types import (
     alias_of,
     aliases,
     check_alias,
+    check_family,
     deliverable,
     family_of,
     is_alias,
@@ -98,16 +99,11 @@ def test_event_type_is_of_the_family_whose_namespace_it_is_in():
     # a later event of a specification, before there is a constant for it
     assert family_of(EventFamily.CAEP.namespace + "something-new") is EventFamily.CAEP
     assert is_caep_event(EventFamily.CAEP.namespace + "something-new")
-    # a profile that is a draft: its family is known, its event types are the application's to name
-    wise = "https://schemas.openid.net/secevent/wise/event-type/credential-revoked"
-    assert family_of(wise) is EventFamily.WISE
-    assert of_family(EventFamily.WISE) == []
-    assert not any(EventFamily.of(event_type) is EventFamily.WISE for event_type in deliverable())
     # and what is of no specification
     assert family_of("https://vendor.example/events/thing") is None
     assert family_of("NoSuchAlias") is None
-    assert EventFamily.of_name("wise") is EventFamily.WISE and EventFamily.of_name("CAEP") is EventFamily.CAEP
-    assert EventFamily.of_name("oidc") is None
+    assert EventFamily.named("CAEP") is EventFamily.CAEP and EventFamily.named("caep") is EventFamily.CAEP
+    assert EventFamily.named("oidc") is None
 
 
 def test_event_types_are_listed_by_family_in_the_order_of_their_specifications():
@@ -148,3 +144,92 @@ def test_name_of_a_configuration_is_found_whatever_its_case_is():
     register_alias("vendorcaseone", "https://vendor.example/events/case-two")
     assert resolve_name("VENDORCASEONE") is None
     assert resolve_name("VendorCaseOne") == "https://vendor.example/events/case-one"
+
+
+WISE = "https://schemas.openid.net/secevent/wise/event-type/"
+
+
+def test_family_of_an_application_is_registered_and_found_like_the_ones_of_the_specifications():
+    # a profile that is still a draft has no constant: its namespace may change
+    wise = EventFamily.register("wise", WISE)
+    assert wise.name == "wise" and wise.namespace == WISE
+    assert not wise.is_built_in and EventFamily.CAEP.is_built_in
+    # once more is the same family
+    assert EventFamily.register("wise", WISE) is wise
+    assert EventFamily.named("WISE") is wise
+    assert EventFamily.named("no-such-family") is None
+    assert EventFamily.values()[:4] == [EventFamily.SSF, EventFamily.CAEP, EventFamily.RISC, EventFamily.SCIM]
+    assert wise in EventFamily.values()
+    assert "caep" in EventFamily.names() and "wise" in EventFamily.names()
+    assert family_of(WISE + "credential-revoked") is wise
+    # its event types are the ones the application has an alias for
+    assert of_family(wise) == []
+    register_alias("WiseCredentialRevoked", WISE + "credential-revoked")
+    assert of_family(wise) == [WISE + "credential-revoked"]
+    # and none of what a stream delivers by default
+    assert WISE + "credential-revoked" not in deliverable()
+    assert check_family("wise", WISE) is wise and check_family("not-yet", "urn:not-yet:") is None
+    assert EventFamily.named("not-yet") is None, "checked, not registered"
+
+
+@pytest.mark.parametrize(
+    ("name", "namespace"),
+    [
+        ("vendor-one", "https://elsewhere.example/events/"),  # the name of another family
+        ("vendor-two", "https://vendor-one.example/events/"),  # the namespace of another
+        ("caep", "https://vendor.example/caep/"),  # of a specification
+        ("mine", "https://schemas.openid.net/secevent/caep/event-type/"),
+        ("open", "https://vendor.example/events"),  # no namespace: it ends where an event type begins
+        ("relative", "events/"),
+        ("two words", "urn:x:"),
+        ("", "urn:x:"),
+        # a family is not named like a URI
+        ("https://schemas.openid.net/secevent/caep/event-type/session-revoked", "urn:example:other:"),
+        ("urn:x", "urn:example:x:"),
+    ],
+)
+def test_family_that_would_take_the_name_or_the_namespace_of_another_is_refused(name: str, namespace: str):
+    EventFamily.register("vendor-one", "https://vendor-one.example/events/")
+    with pytest.raises(ValueError):
+        EventFamily.register(name, namespace)
+    with pytest.raises(ValueError):
+        check_family(name, namespace)
+
+
+def test_event_type_is_of_the_family_with_the_longer_namespace():
+    outer = EventFamily.register("nested-outer", "https://nested.example/events/")
+    inner = EventFamily.register("nested-inner", "https://nested.example/events/billing/")
+    assert EventFamily.of("https://nested.example/events/billing/paid") is inner
+    assert EventFamily.of("https://nested.example/events/other") is outer
+
+
+def test_a_name_is_a_family_or_an_alias_and_never_both():
+    # where a configuration names a family or an event type, a family of the name of an event
+    # type would take what is said of the event type
+    with pytest.raises(ValueError, match="alias of an event type"):
+        EventFamily.register("caepsessionrevoked", "urn:example:unrelated:")
+    assert EventFamily.named("CaepSessionRevoked") is None
+    register_alias("AcmeTaken", "https://taken.example/events/taken")
+    with pytest.raises(ValueError):
+        EventFamily.register("ACMETAKEN", "https://taken.example/other/")
+
+    EventFamily.register("acme-first", "https://first.example/events/")
+    with pytest.raises(ValueError, match="event family"):
+        register_alias("Acme-First", "https://first.example/events/one")
+    with pytest.raises(ValueError, match="event family"):
+        check_alias("caep", "https://first.example/events/two")
+    assert not is_alias("Acme-First")
+
+
+def test_a_name_is_the_same_name_for_families_and_aliases_whatever_letters_it_has():
+    # the two are compared in one way, so that no name is a family for one and an alias for the
+    # other: the sharp s folds to ss for both
+    EventFamily.register("strasse", "urn:family:strasse:")
+    assert EventFamily.named("STRA\u00dfE") is EventFamily.named("strasse")
+    with pytest.raises(ValueError, match="event family"):
+        register_alias("Stra\u00dfe", "urn:vendor:street-closed")
+    # and the other way round
+    register_alias("Ma\u00dfe", "urn:vendor:measured")
+    with pytest.raises(ValueError, match="alias"):
+        EventFamily.register("MASSE", "urn:family:masse:")
+    assert resolve_name("masse") == "urn:vendor:measured"

@@ -104,7 +104,7 @@ class MaxAgePolicy:
         cls, max_age: timedelta | None, by_name: Mapping[str, timedelta], *, clock: Clock | None = None
     ) -> MaxAgePolicy:
         """A policy from the names a configuration has: the name of a family (``caep``, ``risc``,
-        ``scim``, ``wise``, ``ssf``, in upper or lower case), what the URIs of some event types
+        ``scim``, ``ssf`` or a registered one, in any case), what the URIs of some event types
         start with if it ends with ``/`` or ``:``, and an event type otherwise, by URI or by
         alias. A configuration does not always keep the case of a name, an environment variable
         for instance: an alias is found whatever its case is, if only one alias is written that
@@ -118,7 +118,7 @@ class MaxAgePolicy:
         by_event_type: dict[str, timedelta] = {}
         by_namespace: dict[str, timedelta] = {}
         for name, age in by_name.items():
-            family = EventFamily.of_name(name)
+            family = EventFamily.named(name)
             if family is not None:
                 by_family[family] = age
             elif name.endswith(("/", ":")):
@@ -127,8 +127,8 @@ class MaxAgePolicy:
                 resolved = event_types.resolve_name(name)
                 if resolved is None:
                     raise ValueError(
-                        f"{name!r} is no event type: not the URI of one, no alias, no family (caep, risc, scim, "
-                        "wise, ssf) and not what URIs start with, which ends in / or :"
+                        f"{name!r} is no event type: not the URI of one, no alias, no family "
+                        f"({', '.join(EventFamily.names())}) and not what URIs start with, which ends in / or :"
                     )
                 by_event_type[resolved] = age
         return cls(max_age, by_family=by_family, by_event_type=by_event_type, by_namespace=by_namespace, clock=clock)
@@ -142,9 +142,15 @@ class MaxAgePolicy:
         for namespace, age in self._by_namespace.items():
             if resolved.startswith(namespace):
                 return age
-        family = EventFamily.of(resolved)
-        of_family = self._by_family.get(family) if family is not None else None
-        return of_family if of_family is not None else self._max_age
+        # of the families that have a limit, the one with the longest namespace: an application
+        # may have registered one inside another
+        family: EventFamily | None = None
+        for limited in self._by_family:
+            if resolved.startswith(limited.namespace) and (
+                family is None or len(limited.namespace) > len(family.namespace)
+            ):
+                family = limited
+        return self._by_family[family] if family is not None else self._max_age
 
     @property
     def is_empty(self) -> bool:

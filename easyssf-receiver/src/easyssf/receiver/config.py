@@ -18,7 +18,7 @@ from datetime import timedelta
 from typing import Any, Final, NewType, TypeVar
 from urllib.parse import urlsplit
 
-from easyssf.core import DeliveryMethod, EventFamily, SubjectCompatibilityMode, event_types
+from easyssf.core import DeliveryMethod, EventFamily, Settings, SubjectCompatibilityMode, event_types
 
 from .errors import ConfigurationError
 
@@ -541,11 +541,15 @@ class TransmitterConfig:
         return list(self.set_validation.accepted_algorithms) or list(_DEFAULT_ACCEPTED_ALGORITHMS)
 
     def validate(
-        self, name: str = DEFAULT_TRANSMITTER_NAME, event_aliases: Mapping[str, str] | None = None
+        self,
+        name: str = DEFAULT_TRANSMITTER_NAME,
+        event_aliases: Mapping[str, str] | None = None,
+        event_families: Mapping[str, str] | None = None,
     ) -> list[str]:
         """Checks the settings of the transmitter named ``name``. Returns what is wrong, empty if
-        the settings are usable. ``event_aliases`` are the aliases the receiver is configured
-        with, which are not registered yet when the configuration is validated."""
+        the settings are usable. ``event_aliases`` and ``event_families`` are the ones the
+        receiver is configured with, which are not registered yet when the configuration is
+        validated."""
         prefix = _prefix(name)
         failures: list[str] = []
         if not self.transmitter_issuer.strip():
@@ -580,11 +584,11 @@ class TransmitterConfig:
             key = f"{prefix}set-validation.event-max-age.{max_age_name}: "
             if max_age <= timedelta(0):
                 failures.append(key + "must be positive")
-            if not _names_events(max_age_name, event_aliases or {}):
+            if not _names_events(max_age_name, event_aliases or {}, event_families or {}):
                 # a limit for nothing, without anybody noticing
                 failures.append(
-                    key + "is no event type: not the URI of one, no alias, no family (caep, risc, scim, wise, ssf) "
-                    "and not what URIs start with, which ends in / or :"
+                    key + "is no event type: not the URI of one, no alias, no family (caep, risc, scim, ssf or a "
+                    "registered one) and not what URIs start with, which ends in / or :"
                 )
         if (
             not self.expected_audience.strip()
@@ -803,6 +807,12 @@ class ReceiverConfig(TransmitterConfig):
 
     enabled: bool = True
     """Whether the SSF receiver is enabled."""
+    event_families: dict[str, str] = field(default_factory=dict)
+    """Families of event types of the application, or of a profile that is still a draft, by
+    their name: what the URIs of their event types begin with, e.g.
+    ``wise = https://schemas.openid.net/secevent/wise/event-type/``. A family is named where a
+    setting names one, ``set-validation.event-max-age.wise``. A name or a namespace that another
+    family has is refused, and a name is a family or an alias of an event type, never both."""
     event_aliases: dict[str, str] = field(default_factory=dict)
     """Aliases for event type URIs, e.g. ``AcmeLogin = https://events.acme.example/login``, usable
     wherever an event type is named. They add to the built-in aliases and cannot redefine one."""
@@ -835,6 +845,13 @@ class ReceiverConfig(TransmitterConfig):
     binding_failures: list[str] = field(default_factory=list, repr=False, compare=False, metadata={"internal": True})
     """What :meth:`from_mapping` could not bind, a value of the wrong type or a key it does not
     know, reported by :meth:`validate`; empty for a configuration built in code."""
+
+    @property
+    def settings(self) -> Settings:
+        """What the application settles once for all of easyssf in it, the families and aliases
+        of event types: registered for the process when the receiver is built, so they are there
+        for a transmitter in the same application as well."""
+        return Settings(dict(self.event_families), dict(self.event_aliases))
 
     def resolved_event_actions(self) -> dict[str, str]:
         """What each event type does: the name of the action by event type URI, the
@@ -914,7 +931,10 @@ class ReceiverConfig(TransmitterConfig):
         return names
 
     def validate(
-        self, name: str = DEFAULT_TRANSMITTER_NAME, event_aliases: Mapping[str, str] | None = None
+        self,
+        name: str = DEFAULT_TRANSMITTER_NAME,
+        event_aliases: Mapping[str, str] | None = None,
+        event_families: Mapping[str, str] | None = None,
     ) -> list[str]:
         """Checks the configuration the way the receiver does when it builds its parts and raises
         everything that is wrong at once. Pure: registers no alias, changes nothing.
@@ -923,6 +943,8 @@ class ReceiverConfig(TransmitterConfig):
             name: unused, the signature of :meth:`TransmitterConfig.validate`; the default
                 transmitter is checked under its own name.
             event_aliases: unused as well, the aliases are the ``event_aliases`` of this
+                configuration.
+            event_families: unused as well, the families are the ``event_families`` of this
                 configuration.
 
         Raises:
@@ -954,7 +976,7 @@ class ReceiverConfig(TransmitterConfig):
                     f"{CONFIGURATION_SECTION}.transmitters: A transmitter under {CONFIGURATION_SECTION}.transmitters "
                     "needs a name"
                 )
-            failures.extend(transmitter.validate(transmitter_name, self.event_aliases))
+            failures.extend(transmitter.validate(transmitter_name, self.event_aliases, self.event_families))
             issuer = transmitter.transmitter_issuer.strip()
             if issuer:
                 if issuer in by_issuer:
@@ -974,11 +996,8 @@ class ReceiverConfig(TransmitterConfig):
                 f"{CONFIGURATION_SECTION}.push.endpoints: must be shared, per-transmitter or both "
                 f"(value: '{self.push.endpoints}')"
             )
-        for alias, uri in self.event_aliases.items():
-            try:
-                event_types.check_alias(alias, uri)
-            except ValueError as error:
-                failures.append(f"{CONFIGURATION_SECTION}.event-aliases.{alias}: {error}")
+        for refused in self.settings.check():
+            failures.append(f"{CONFIGURATION_SECTION}.{refused.setting.value}.{refused.name}: {refused}")
         for event_type in self.event_actions:
             if not _names_event_type(event_type, self.event_aliases):
                 # a mapping for nothing, without anybody noticing
@@ -1064,11 +1083,13 @@ def _check_endpoint(value: str, description: str, allow_insecure_http: bool) -> 
     return ""
 
 
-def _names_events(name: str, event_aliases: Mapping[str, str]) -> bool:
+def _names_events(name: str, event_aliases: Mapping[str, str], event_families: Mapping[str, str]) -> bool:
     """Whether a key of ``event-max-age`` names something: a family, what URIs start with, or an
     event type by URI or by alias in any case, an alias of the configuration included, which is
     not registered yet when the configuration is validated."""
-    if EventFamily.of_name(name) is not None or name.endswith(("/", ":")):
+    if EventFamily.named(name) is not None or name.endswith(("/", ":")):
+        return True
+    if any(family.casefold() == name.casefold() for family in event_families):
         return True
     return _names_event_type(name, event_aliases)
 

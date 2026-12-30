@@ -72,13 +72,32 @@ All notable changes to this project are documented in this file. The format foll
   not have yet, any other verifier is wrapped, and no verifier loses a policy by it. Two
   `MaxAgePolicy` with the same limits and clock are equal, which is how the policy of a
   configuration is not added a second time.
-- `EventFamily` (`SSF`, `CAEP`, `RISC`, `SCIM` and `WISE`) in `easyssf.core`, and in
-  `easyssf.core.event_types` `family_of(alias_or_uri)`, `of_family(family)` and `deliverable()`,
-  the event types a stream can deliver, in the order of their specifications. `WISE` is the
-  family of the Workload Identity Shared Events profile
-  (`https://schemas.openid.net/secevent/wise/event-type/`), which is a draft: there are no
-  constants and no aliases for its event types yet, an application registers the ones it uses
-  with `register_alias`.
+- **Families of event types can be registered.** `EventFamily` in `easyssf.core` names the event
+  types of a specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`,
+  `RISC` and `SCIM` are its constants, and `EventFamily.register(name, namespace)` adds one, which
+  is then found like the others (`of(uri)`, `named(name)`, `event_types.family_of`) and named
+  where a configuration names a family (`set-validation.event-max-age.<name>`). That is how the
+  event types of a profile that is still a draft are named together, the Workload Identity Shared
+  Events profile (OpenID WISE) for instance, whose namespace may still change and which easyssf
+  therefore has no constant for: `EventFamily.register("wise",
+  "https://schemas.openid.net/secevent/wise/event-type/")`, with `register_alias` for the event
+  types an application uses. A name or a namespace that another family has is refused, of two
+  namespaces of which one begins with the other the longer one is the family of an event type,
+  and a name is a family or an alias of an event type and never both, whatever its case: a family
+  called `caepsessionrevoked` would otherwise take the age limit of `CaepSessionRevoked`.
+  `EventFamily` is a class and no enumeration; `EventFamily.values()` lists the families. In the
+  configuration: `event-families.<name>: <namespace>`.
+- `Settings` in `easyssf.core` is what an application settles once for all of easyssf in it, for
+  its receiver and its transmitter alike: so far `event_families` and `event_aliases`.
+  `Settings(...).apply()` registers the families, then the aliases, and a `SettingsError` names
+  the setting and the entry that was refused (`setting`, `name`, `value`); `check()` says what
+  would be refused without registering anything. `ReceiverConfig.settings` is the one of a
+  configuration, which the receiver applies when it is built. `event-families` and
+  `event-aliases` stay keys of the receiver's configuration here, where Java has them at
+  `easyssf.*` above its two starters: this port has no configuration of its own above the
+  receiver's.
+- In `easyssf.core.event_types`, `family_of(alias_or_uri)`, `of_family(family)` and
+  `deliverable()`, the event types a stream can deliver, in the order of their specifications.
 - `event_types.resolve_name` finds the event type a configuration names: a URI, an alias, or an
   alias in another case if exactly one alias is written that way, as an environment variable has
   it, and `None` for a name that is no event type.
