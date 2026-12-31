@@ -321,6 +321,9 @@ All notable changes to this project are documented in this file. The format foll
   published in the metadata of one, as an event type that is no URI (RFC 8417, section 2.2). An
   alias is found in any case there. `register_alias` takes an absolute URI only; a text with a
   colon and a blank passed for one.
+- `for_events` refuses a class the receiver makes no events of, a class of the application for
+  instance: its handler was accepted and never called. The classes are `caep.Event`,
+  `risc.Event`, `scim.Event`, `StreamEvent` and `GenericEvent`, and `Event` for all of them.
 - A SET whose ECDSA algorithm does not go with the curve of its key (RFC 7518, section 3.4),
   `ES512` with a key of the curve P-384 for instance, is refused with `invalid_key` and no longer
   with `invalid_request`: the key is no key for that SET, which is what RFC 8935, section 2.4 has

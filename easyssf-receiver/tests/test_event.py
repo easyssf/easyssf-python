@@ -416,3 +416,15 @@ async def test_typed_handler_is_called_for_every_event_of_its_type_and_for_no_ot
         context(set_with(events))
     )
     assert len(threads) == 1 and threads[0] != threading.main_thread().name
+
+
+def test_typed_handler_for_events_the_receiver_does_not_make_is_refused():
+    class OrderShipped:
+        """An event class of the application."""
+
+    for kind in (OrderShipped, str, EventContext):
+        with pytest.raises(ValueError, match="makes no events of the type"):
+            for_events(kind, lambda event, context: None)  # type: ignore[type-var]
+    # the classes the receiver makes, what they inherit, and the protocol for all of them
+    for kind in (caep.Event, risc.Event, scim.Event, StreamEvent, GenericEvent, Event, object):
+        assert for_events(kind, lambda event, context: None) is not None

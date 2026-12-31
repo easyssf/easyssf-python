@@ -14,11 +14,16 @@ from easyssf.core import (
     DeliveryMethod,
     Event,
     EventToken,
+    GenericEvent,
+    StreamEvent,
     Subject,
+    caep,
     event_timestamp,
     event_types,
     events_of,
     object_member,
+    risc,
+    scim,
 )
 
 from ._threads import run_in_thread
@@ -274,6 +279,12 @@ TypedEventCallable: TypeAlias = Callable[[Any, EventContext], Awaitable[None] | 
 SET: ``async def`` is awaited, a sync ``def`` runs in a worker thread."""
 
 
+def _event_classes() -> tuple[type[Any], ...]:
+    """The classes the receiver makes events of (:func:`easyssf.core.events_of`), for whatever is
+    asked for the events of a class and has to tell a class that never comes."""
+    return (caep.Event, risc.Event, scim.Event, StreamEvent, GenericEvent)
+
+
 class TypedEventHandler:
     """A :class:`Handler` that calls a function for each event of a SET that is of a type; what
     :func:`for_events` returns.
@@ -281,11 +292,21 @@ class TypedEventHandler:
     Args:
         kind: the class of the events, of a family or :class:`~easyssf.core.Event` for all.
         func: called with each such event and the context, sync or async.
+
+    Raises:
+        ValueError: for a class the receiver makes no events of, a class of the application for
+            instance: its handler would never be called.
     """
 
     __slots__ = ("_func", "_is_async", "_kind")
 
     def __init__(self, kind: type[Any], func: TypedEventCallable) -> None:
+        if kind is not Event and not any(issubclass(made, kind) for made in _event_classes()):
+            raise ValueError(
+                f"the receiver makes no events of the type {getattr(kind, '__qualname__', kind)}, so a handler for "
+                "it would never be called; the types are caep.Event, risc.Event, scim.Event, StreamEvent and, for "
+                "an event type without a model, GenericEvent"
+            )
         self._kind = kind
         self._func = func
         self._is_async = _is_coroutine_function(func)
