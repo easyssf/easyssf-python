@@ -881,3 +881,13 @@ async def test_rejected_set_of_a_made_up_issuer_counts_for_no_transmitter():
     claims["iss"] = "https://made-up.example"
     assert (await receiver.push_handler.handle(SECRET, transmitter.sign_set(claims))).status == 400
     assert counted == [transmitter.issuer, ""]
+
+
+def test_name_that_is_no_event_type_cannot_be_requested_of_a_transmitter():
+    transmitter = TestTransmitter()
+    config = push_config(transmitter)
+    config.event_aliases = {"AcmeLoginRequested": "https://events.acme.example/login-requested"}
+    config.stream.events_requested = ["CaepSesionRevoked", "acmeloginrequested", "caep"]
+    with pytest.raises(ConfigurationError) as refused:
+        Receiver(config, http_client=transmitter.client)
+    assert len(refused.value.failures) == 1 and "'CaepSesionRevoked' is no event type" in refused.value.failures[0]

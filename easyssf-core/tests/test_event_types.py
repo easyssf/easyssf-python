@@ -2,7 +2,15 @@ from datetime import UTC, datetime
 
 import pytest
 
-from easyssf.core import EventTypes, GenericEvent, InitiatingEntity, caep, event_types
+from easyssf.core import (
+    ErrorCode,
+    EventTypes,
+    GenericEvent,
+    InitiatingEntity,
+    caep,
+    event_types,
+    known_error_code,
+)
 from easyssf.core.event_types import (
     EventFamily,
     alias_of,
@@ -380,3 +388,36 @@ def test_event_without_a_model_is_built_member_by_member():
     # by an alias as well
     register_alias("BuiltThingHappened", "urn:example:built:thing-happened")
     assert GenericEvent.builder("BuiltThingHappened").build().event_type == "urn:example:built:thing-happened"
+
+
+def test_alias_is_registered_for_an_absolute_uri_only():
+    # RFC 8417, section 2.2: an event type is a URI; a text with a colon and a blank is none
+    for uri in ("not a uri: at all", "urn:with blank", "no-colon", "broken:%zz", " urn:x", ""):
+        with pytest.raises(ValueError, match="absolute URI"):
+            register_alias("AliasForNoUri", uri)
+        with pytest.raises(ValueError, match="absolute URI"):
+            check_alias("AliasForNoUri", uri)
+    assert not is_alias("AliasForNoUri")
+
+
+def test_name_that_is_no_event_type_is_refused_where_event_types_are_listed():
+    for name in ("CaepSesionRevoked", "some words", "x y:z", ""):
+        with pytest.raises(ValueError, match="is no event type"):
+            resolve_all(["CaepSessionRevoked", name])
+    register_alias("ListedInAnyCase", "urn:example:listed-in-any-case")
+    assert resolve_all(["listedinanycase", "CAEPSESSIONREVOKED", "urn:any:uri"]) == [
+        "urn:example:listed-in-any-case",
+        EventTypes.CAEP_SESSION_REVOKED,
+        "urn:any:uri",
+    ]
+
+
+def test_error_code_of_the_other_side_is_taken_only_if_it_is_one_that_is_known():
+    for code in ("invalid_request", "invalid_key", "invalid_state", "access_denied", "invalid_token", "not_found"):
+        assert known_error_code(code) == code
+    # what the other side puts where a code belongs may be anything, a credential it echoes
+    for code in ("Bearer-s3cr3t", "invalid_stream", "", None, 7, ["invalid_request"]):
+        assert known_error_code(code) is None
+    # every code of the receiver is one a transmitter of easyssf knows
+    codes = [value for name, value in vars(ErrorCode).items() if name.isupper() and isinstance(value, str)]
+    assert codes and all(known_error_code(code) == code for code in codes)

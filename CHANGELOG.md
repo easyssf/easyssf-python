@@ -100,6 +100,10 @@ All notable changes to this project are documented in this file. The format foll
   tested on a database somebody started, as running them takes accepting a license. On SQL
   Server an identifier is kept with `|` behind it, which the stores add and take off: it is what
   makes two identifiers that differ in trailing spaces two.
+  Of two instances that record a revocation of the same session or subject at the same moment
+  the most recent is kept, for the longer of their two times: the store goes through update and
+  insert again when another instance got in between, ten times at most, and a revocation that
+  changes nothing counts as recorded whatever rows the driver counts.
 - `easyssf.core.sql`, behind the extra `easyssf-core[sql]`, is the database code a receiver and a
   transmitter share, the port of `org.easyssf.core.jdbc`: `Operations` runs plain SQL on an
   engine of SQLAlchemy, `Migrator` applies numbered migrations by component, `key` makes the key
@@ -128,10 +132,6 @@ All notable changes to this project are documented in this file. The format foll
   not have yet, any other verifier is wrapped, and no verifier loses a policy by it. Two
   `MaxAgePolicy` with the same limits and clock are equal, which is how the policy of a
   configuration is not added a second time.
-  Of two instances that record a revocation of the same session or subject at the same moment
-  the most recent is kept, for the longer of their two times: the store goes through update and
-  insert again when another instance got in between, ten times at most, and a revocation that
-  changes nothing counts as recorded whatever rows the driver counts.
 - **Families of event types can be registered.** `EventFamily` in `easyssf.core` names the event
   types of a specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`,
   `RISC` and `SCIM` are its constants, and `EventFamily.register(name, namespace)` adds one, which
@@ -315,6 +315,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 
+- A name that is no event type is refused where event types are listed, in
+  `StreamRequest(events_requested=...)`, `stream.events-requested`, and what a transmitter
+  supports and a receiver may get: a misspelled alias was requested of a transmitter, or
+  published in the metadata of one, as an event type that is no URI (RFC 8417, section 2.2). An
+  alias is found in any case there. `register_alias` takes an absolute URI only; a text with a
+  colon and a blank passed for one.
 - A SET whose ECDSA algorithm does not go with the curve of its key (RFC 7518, section 3.4),
   `ES512` with a key of the curve P-384 for instance, is refused with `invalid_key` and no longer
   with `invalid_request`: the key is no key for that SET, which is what RFC 8935, section 2.4 has

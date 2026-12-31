@@ -599,7 +599,14 @@ class TransmitterConfig:
                     "registered one) and not what URIs start with, which ends in / or :"
                 )
         for requested in self.stream.events_requested:
-            if not _has_event_types(requested, event_aliases or {}, event_families or {}):
+            if not _names_events_requested(requested, event_aliases or {}, event_families or {}):
+                # a misspelled alias would be asked of the transmitter as an event type that is
+                # no URI (RFC 8417, section 2.2)
+                failures.append(
+                    f"{prefix}stream.events-requested: {requested!r} is no event type: neither the URI of one, "
+                    "nor an alias, nor a family"
+                )
+            elif not _has_event_types(requested, event_aliases or {}, event_families or {}):
                 failures.append(
                     f"{prefix}stream.events-requested: the event family {requested} has no event types that are "
                     "known by name, name them with the family (event-families.<name>.event-types)"
@@ -1114,6 +1121,16 @@ def _check_endpoint(value: str, description: str, allow_insecure_http: bool) -> 
     except UriPolicyError as error:
         return str(error)
     return ""
+
+
+def _names_events_requested(
+    name: str, event_aliases: Mapping[str, str], event_families: Mapping[str, str | EventFamilySettings]
+) -> bool:
+    """Whether what ``events-requested`` names is an event type by URI or by alias in any case,
+    or a family, those of the configuration included."""
+    if EventFamily.named(name) is not None or any(family.casefold() == name.casefold() for family in event_families):
+        return True
+    return _names_event_type(name, event_aliases)
 
 
 def _has_event_types(

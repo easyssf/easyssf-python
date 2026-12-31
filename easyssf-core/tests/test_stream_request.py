@@ -424,3 +424,37 @@ def test_name_of_an_event_family_asks_for_all_its_event_types_and_is_no_event_ty
     assert parsed.with_property("vendor", 1).events_requested == as_sent
     assert parsed.merge(StreamRequest(description="x")).events_requested == as_sent
     assert StreamRequest(description="x").merge(parsed).events_requested == as_sent
+
+
+def test_endpoint_with_user_information_is_refused_and_read_as_not_named_from_what_is_kept():
+    # nothing of SSF logs in with a password in a URL: a push is authorized with the
+    # authorization_header of the stream (SSF 1.0, section 6.1.1)
+    url = "https://user:s3cr3t@receiver.example/push"
+    with pytest.raises(ValueError, match="user information"):
+        StreamRequest.push(url)
+    with pytest.raises(ValueError, match="user information"):
+        StreamDelivery.push(url)
+    with pytest.raises(ValueError, match="user information"):
+        StreamDelivery.poll().with_endpoint_url(url)
+    with pytest.raises(ValueError, match="user information"):
+        StreamRequest(delivery=StreamDelivery(PUSH_URI, url))
+    claims = {"delivery": {"method": PUSH_URI, "endpoint_url": url, "authorization_header": "Bearer x"}}
+    with pytest.raises(StreamRequestError) as refused:
+        StreamRequest.parse(claims)
+    assert refused.value.member == "delivery.endpoint_url" and "s3cr3t" not in str(refused.value)
+    # leniently: a stream that was taken before such an endpoint was refused is still read
+    kept = StreamRequest.from_claims(claims)
+    assert kept.delivery is not None and kept.delivery.is_push and kept.delivery.endpoint_url == ""
+    assert kept.delivery.authorization_header == "Bearer x"
+    # what a transmitter returns is read as it is
+    returned = StreamConfiguration({"delivery": {"method": POLL_URI, "endpoint_url": "https://u:p@idp.example/poll"}})
+    assert returned.delivery is not None and returned.delivery.endpoint_url == "https://u:p@idp.example/poll"
+
+
+def test_name_that_is_no_event_type_is_refused_where_event_types_are_asked_for():
+    # a misspelled alias would be asked of a transmitter as an event type that is no URI
+    for name in ("CaepSesionRevoked", "not an event type", ""):
+        with pytest.raises(ValueError, match="is no event type"):
+            StreamRequest.poll([name])
+    # an alias is found in any case
+    assert StreamRequest.poll(["caepsessionrevoked"]).events_requested == (EventTypes.CAEP_SESSION_REVOKED,)

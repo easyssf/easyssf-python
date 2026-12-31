@@ -448,7 +448,9 @@ def check_alias(alias: str, uri: str) -> None:
 def _check_alias(alias: str, uri: str) -> None:
     if not alias.strip() or ":" in alias or "/" in alias or alias != alias.strip():
         raise ValueError(f"an event type alias must be a name without ':' or '/' and surrounding whitespace: {alias!r}")
-    if not uri.strip() or ":" not in uri or uri != uri.strip():
+    # RFC 8417, section 2.2: an event type is a URI. A text with a colon and a blank is none, and
+    # the alias would stand for it where event types are listed
+    if not _is_absolute_uri(uri):
         raise ValueError(f"an event type must be an absolute URI: {uri!r}")
     if _fold(alias) in _families:
         raise ValueError(
@@ -496,14 +498,20 @@ def resolve_all(names: Iterable[str]) -> list[str]:
         The event type URIs, each once, in the order they were named.
 
     Raises:
-        ValueError: a family is named that has no event types known by name, which would be a
-            list of nothing.
+        ValueError: a name is no event type, neither a URI nor an alias (in any case) nor a
+            family, or a family is named that has no event types known by name, which would be
+            a list of nothing.
     """
     resolved: dict[str, None] = {}
     for name in names:
         family = EventFamily.named(name)
         if family is None:
-            resolved[resolve(name)] = None
+            # a misspelled alias would be asked of a transmitter, or published in the metadata
+            # of one, as an event type that is no URI (RFC 8417, section 2.2)
+            event_type = resolve_name(name)
+            if event_type is None or not _is_absolute_uri(event_type):
+                raise ValueError(f"{name!r} is no event type: neither the URI of one, nor an alias, nor a family")
+            resolved[event_type] = None
             continue
         of_the_family = of_family(family)
         if not of_the_family:
