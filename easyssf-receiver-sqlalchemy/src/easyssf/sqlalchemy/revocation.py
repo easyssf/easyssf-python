@@ -6,7 +6,14 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
-from easyssf.core.sql import DEFAULT_TABLE_PREFIX, DuplicateKeyError, Operations, utf16_length, utf16_units
+from easyssf.core.sql import (
+    DEFAULT_TABLE_PREFIX,
+    DuplicateKeyError,
+    Operations,
+    SqlError,
+    utf16_length,
+    utf16_units,
+)
 from easyssf.core.unicode import is_well_formed
 from easyssf.receiver import Clock
 from easyssf.receiver.errors import system_clock
@@ -24,6 +31,8 @@ _ISSUER_HASHED: Final = "/ISS"
 _ID_HASHED: Final = "/ID"
 _BOTH_HASHED: Final = "/ISS+ID"
 _DEFAULT_TTL: Final = timedelta(hours=24)
+_MAX_ATTEMPTS: Final = 10
+"""How often a revocation is tried when other instances change the same row."""
 
 
 def _keep(value: str) -> tuple[str, bool]:
@@ -55,7 +64,8 @@ class SqlTokenRevocationStore:
 
     A revocation is remembered for the time to live, at least the longest lifetime of the access
     tokens and sessions it guards. An event delivered late does not shorten a more recent
-    revocation of the same subject. Expired rows are removed with every revocation and by
+    revocation of the same subject, and of two instances that record one at the same moment
+    the most recent is kept, for the longer of their two times. Expired rows are removed with every revocation and by
     :meth:`purge_expired`.
 
     Args:
@@ -109,26 +119,64 @@ class SqlTokenRevocationStore:
         now = self.clock()
         await self.purge_expired()
         revoked, expires = millis(revoked_at), millis(now) + millis_of(self._ttl)
-        if await self._update(kind, issuer, identifier, revoked, expires):
+        # Another instance may revoke the same session or subject at this moment, or remove an
+        # expired row: a row that turns up between two of the statements, or goes away, is seen
+        # by the next round, as each statement says what the row has to be like for it to count
+        for _ in range(_MAX_ATTEMPTS):
+            if await self._update(kind, issuer, identifier, revoked, expires) or await self._is_recorded(
+                kind, issuer, identifier, revoked, expires
+            ):
+                return
+            try:
+                await self._operations.update(
+                    self._statements.revocation_insert, kind, issuer, identifier, revoked, expires
+                )
+            except DuplicateKeyError:
+                # revoked by another instance in between: the next round sees its row
+                continue
             return
-        try:
-            await self._operations.update(
-                self._statements.revocation_insert, kind, issuer, identifier, revoked, expires
-            )
-        except DuplicateKeyError:
-            # another instance recorded it at the same moment
-            await self._update(kind, issuer, identifier, revoked, expires)
+        # not recorded: the handler fails and the SET is delivered again
+        raise SqlError(
+            "The revocation could not be recorded, as other instances kept changing it; it is tried again when "
+            "the SET is delivered again"
+        )
 
     async def _update(self, kind: str, issuer: str, identifier: str, revoked_at: int, expires_at: int) -> bool:
-        updated = await self._operations.update(
-            self._statements.revocation_update, revoked_at, expires_at, kind, issuer, identifier, revoked_at
-        )
-        if updated == 0:
-            # a more recent revocation: it stays, and is remembered as long as this one would be
-            updated = await self._operations.update(
-                self._statements.revocation_extend, expires_at, kind, issuer, identifier
+        """Records the revocation in a row that is there; whether a row was changed. ``False``
+        does not say that there is no row: one that has the revocation already, or a more recent
+        one that is kept for as long, is not changed, see :meth:`_is_recorded`."""
+        # an older revocation, or one of the same time, moves to this one, and is kept for as
+        # long as the longer of the two
+        if (
+            await self._operations.update(
+                self._statements.revocation_update,
+                revoked_at,
+                expires_at,
+                expires_at,
+                kind,
+                issuer,
+                identifier,
+                revoked_at,
             )
-        return updated > 0
+            > 0
+        ):
+            return True
+        # An event delivered late does not shorten a more recent revocation, which is only kept
+        # for longer, never for less long. The statement asks for a more recent one: a row
+        # another instance wrote since the statement above may be an older one, and this
+        # revocation would be lost if that row counted as recorded.
+        extended = await self._operations.update(
+            self._statements.revocation_extend, expires_at, kind, issuer, identifier, revoked_at, expires_at
+        )
+        return extended > 0
+
+    async def _is_recorded(self, kind: str, issuer: str, identifier: str, revoked_at: int, expires_at: int) -> bool:
+        """Whether the row there is has what was to be recorded: a revocation of this time or a
+        more recent one, kept for as long at least. That is the row neither update changes, and
+        also a row an update did set to what it has, with a driver that counts the rows whose
+        values changed and not the ones that matched."""
+        rows = await self._operations.query(self._statements.revocation_select_row, 1, kind, issuer, identifier)
+        return bool(rows) and int(rows[0][0]) >= revoked_at and int(rows[0][1]) >= expires_at
 
     async def revoke_session(self, issuer: str, session_id: str) -> None:
         """Revokes a session of the issuer."""

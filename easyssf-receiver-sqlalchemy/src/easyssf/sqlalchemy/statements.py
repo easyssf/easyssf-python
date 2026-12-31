@@ -113,10 +113,22 @@ class StoreStatements:
     revocation_insert: str = field(init=False)
     """Records a revocation. Parameters: KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT."""
     revocation_update: str = field(init=False)
-    """Renews a revocation that is not more recent. Parameters: REVOKED_AT, EXPIRES_AT, KIND,
-    ISSUER, ID, REVOKED_AT."""
+    """Moves a revocation that is there to a later time; an event that was delivered late changes
+    no row and so does not shorten a more recent revocation. The revocation is kept until the
+    later of the two times it and the row have for that: an instance that began before another
+    one must not shorten what the other one wrote. Parameters: REVOKED_AT, EXPIRES_AT,
+    EXPIRES_AT, KIND, ISSUER, ID, REVOKED_AT."""
     revocation_extend: str = field(init=False)
-    """Extends a revocation that is more recent. Parameters: EXPIRES_AT, KIND, ISSUER, ID."""
+    """Keeps a revocation that is more recent for longer, without changing since when it counts,
+    and never for less long than it is kept already. A row that is older, of the same time, or
+    kept for as long already is not changed. That no row changed therefore does not say that
+    there is none: the store asks with :attr:`revocation_select_row`. Parameters: EXPIRES_AT,
+    KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT."""
+    revocation_select_row: str = field(init=False)
+    """The revocation there is for a session or a subject, whether it still counts or not, for
+    the store to tell, when neither update changed a row, whether the row has what was to be
+    recorded already: a row that is the same included, which some drivers do not count as
+    changed. Parameters: KIND, ISSUER, ID. Columns: REVOKED_AT, EXPIRES_AT."""
     revocation_select_session: str = field(init=False)
     """Finds the revocation of a session. Parameters: KIND, ISSUER, ID, the EXPIRES_AT after
     which a row counts. Columns: any, a row says that it is revoked."""
@@ -164,11 +176,17 @@ class StoreStatements:
             f"INSERT INTO {revocations} (KIND, ISSUER, ID, REVOKED_AT, EXPIRES_AT) VALUES (?, ?, ?, ?, ?)"
         )
         self.revocation_update = (
-            f"UPDATE {revocations} SET REVOKED_AT = ?, EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? "
-            "AND REVOKED_AT <= ?"
+            f"UPDATE {revocations} SET REVOKED_AT = ?, EXPIRES_AT = CASE WHEN EXPIRES_AT > ? THEN EXPIRES_AT "
+            "ELSE ? END WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT <= ?"
         )
         # an event delivered late must not shorten a more recent revocation
-        self.revocation_extend = f"UPDATE {revocations} SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ?"
+        self.revocation_extend = (
+            f"UPDATE {revocations} SET EXPIRES_AT = ? WHERE KIND = ? AND ISSUER = ? AND ID = ? AND REVOKED_AT > ? "
+            "AND EXPIRES_AT < ?"
+        )
+        self.revocation_select_row = (
+            f"SELECT REVOKED_AT, EXPIRES_AT FROM {revocations} WHERE KIND = ? AND ISSUER = ? AND ID = ?"
+        )
         self.revocation_select_session = (
             f"SELECT KIND FROM {revocations} WHERE KIND = ? AND ISSUER = ? AND ID = ? AND EXPIRES_AT > ?"
         )

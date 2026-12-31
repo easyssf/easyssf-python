@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from easyssf.sqlalchemy import (
@@ -396,3 +398,120 @@ async def test_stores_run_the_statements_of_the_installation(database: TestDatab
         await store.record(ISSUER, PendingAck.ack(jti))
     assert [ack.jti for ack in await store.pending(ISSUER, -1)] == ["c", "b", "a"]
     assert not await database.operations.table_exists("EASYSSF_POLL_ACK")
+
+
+# -- revocations of two instances at the same moment ------------------------------------------------
+
+
+class Interleaving(Operations):
+    """The operations of a test, with something that happens right after an update ran: what
+    another instance does between two statements of a store."""
+
+    def __init__(self, real: Operations, after_update: Callable[[str, int], Awaitable[int | None]]) -> None:
+        super().__init__(real.bind)
+        self._after_update = after_update
+
+    async def update(self, sql: str, *arguments: Any) -> int:
+        updated = await super().update(sql, *arguments)
+        answered = await self._after_update(sql, updated)
+        return updated if answered is None else answered
+
+
+async def test_most_recent_of_revocations_that_arrive_at_the_same_moment_is_kept(database: TestDatabase):
+    # Two instances get a revocation of the same subject at the same moment, the events of two
+    # sessions for instance. The one with the more recent time finds no row yet, and the other
+    # one writes its older row before the first goes on.
+    clock = ManualClock(datetime(2026, 1, 1, 12, tzinfo=UTC))
+    now = clock.now
+    other = SqlTokenRevocationStore(await prepared(database), ttl=timedelta(minutes=10), clock=clock)
+    update = StoreStatements().revocation_update
+    interleaved = []
+
+    async def older_row(sql: str, updated: int) -> None:
+        if sql == update and updated == 0 and not interleaved:
+            interleaved.append(True)
+            await other.revoke_subject(ISSUER, "alice", now - timedelta(seconds=60))
+
+    store = SqlTokenRevocationStore(
+        Interleaving(database.operations, older_row), ttl=timedelta(minutes=10), clock=clock
+    )
+    await store.revoke_subject(ISSUER, "alice", now)
+    assert interleaved
+    # a token issued between the two revocations is revoked: the older row alone would let it through
+    assert await store.subject_revoked_at(ISSUER, "alice") == now
+    assert await is_revoked(store, TokenClaims(issuer=ISSUER, subject="alice", issued_at=now - timedelta(seconds=30)))
+
+
+async def test_revocation_that_loses_the_insert_to_a_more_recent_one_leaves_that_one(database: TestDatabase):
+    clock = ManualClock(datetime(2026, 1, 1, 12, tzinfo=UTC))
+    now = clock.now
+    later = now + timedelta(seconds=60)
+    other = SqlTokenRevocationStore(await prepared(database), ttl=timedelta(minutes=10), clock=clock)
+    update = StoreStatements().revocation_update
+    interleaved = []
+
+    async def more_recent_row(sql: str, updated: int) -> None:
+        if sql == update and updated == 0 and not interleaved:
+            interleaved.append(True)
+            clock.advance(timedelta(minutes=1))
+            await other.revoke_subject(ISSUER, "alice", later)
+
+    store = SqlTokenRevocationStore(
+        Interleaving(database.operations, more_recent_row), ttl=timedelta(minutes=10), clock=clock
+    )
+    await store.revoke_subject(ISSUER, "alice", now)
+    assert interleaved
+    assert await store.subject_revoked_at(ISSUER, "alice") == later
+    # the second instance recorded its revocation a minute later and keeps it for ten minutes:
+    # the first, which began earlier, does not keep it for less long
+    clock.advance(timedelta(minutes=9, seconds=30))
+    assert await is_revoked(store, TokenClaims(issuer=ISSUER, subject="alice", issued_at=now + timedelta(seconds=15)))
+
+
+async def test_revocation_that_changes_nothing_is_recorded_whatever_the_driver_counts(database: TestDatabase):
+    # Some drivers count the rows an update changed and not the ones it matched: a revocation
+    # that is there already, or a more recent one, then looks like no row. It is recorded all
+    # the same, and is not tried until the store gives up.
+    clock = ManualClock(datetime(2026, 1, 1, 12, tzinfo=UTC))
+    now = clock.now
+    await prepared(database)
+
+    async def counts_changed_rows(sql: str, updated: int) -> int | None:
+        return 0 if sql.startswith("UPDATE EASYSSF_REVOCATION") else None
+
+    store = SqlTokenRevocationStore(
+        Interleaving(database.operations, counts_changed_rows), ttl=timedelta(minutes=10), clock=clock
+    )
+    await store.revoke_subject(ISSUER, "alice", now)
+    # the same again, and one that was delivered late
+    await store.revoke_subject(ISSUER, "alice", now)
+    await store.revoke_subject(ISSUER, "alice", now - timedelta(seconds=60))
+    assert await store.subject_revoked_at(ISSUER, "alice") == now
+
+
+async def test_revocation_other_instances_keep_changing_fails_and_is_tried_with_the_next_delivery(
+    database: TestDatabase,
+):
+    clock = ManualClock(datetime(2026, 1, 1, 12, tzinfo=UTC))
+    await prepared(database)
+    statements = StoreStatements()
+
+    async def row_comes_and_goes(sql: str, updated: int) -> None:
+        if sql == statements.revocation_extend:
+            # another instance writes an older row, which the insert then meets ...
+            await database.operations.update(
+                statements.revocation_insert, "SUBJECT", ISSUER, "alice", 1, millis_of_far_future
+            )
+
+    millis_of_far_future = 4_102_444_800_000
+
+    class Purging(Interleaving):
+        async def update(self, sql: str, *arguments: Any) -> int:
+            if sql == statements.revocation_update:
+                # ... and removes it again before the next round looks
+                await database.operations.update("DELETE FROM EASYSSF_REVOCATION WHERE ID = ?", "alice")
+            return await super().update(sql, *arguments)
+
+    store = SqlTokenRevocationStore(Purging(database.operations, row_comes_and_goes), clock=clock)
+    with pytest.raises(SqlError, match="could not be recorded"):
+        await store.revoke_subject(ISSUER, "alice", clock.now)

@@ -100,6 +100,10 @@ All notable changes to this project are documented in this file. The format foll
   not have yet, any other verifier is wrapped, and no verifier loses a policy by it. Two
   `MaxAgePolicy` with the same limits and clock are equal, which is how the policy of a
   configuration is not added a second time.
+  Of two instances that record a revocation of the same session or subject at the same moment
+  the most recent is kept, for the longer of their two times: the store goes through update and
+  insert again when another instance got in between, ten times at most, and a revocation that
+  changes nothing counts as recorded whatever rows the driver counts.
 - **Families of event types can be registered.** `EventFamily` in `easyssf.core` names the event
   types of a specification, or of an application, by what their URIs begin with: `SSF`, `CAEP`,
   `RISC` and `SCIM` are its constants, and `EventFamily.register(name, namespace)` adds one, which
