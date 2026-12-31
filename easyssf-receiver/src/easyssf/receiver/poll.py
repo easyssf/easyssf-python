@@ -23,6 +23,7 @@ import httpx
 
 from easyssf.core import Claims, DeliveryMethod, object_member, parse_claims, string_member
 from easyssf.core.unicode import is_well_formed, storable
+from easyssf.core.uris import reason_of
 
 from .authorizer import Authorizer, BearerToken, Endpoint, RetryOptions
 from .config import PollConfig
@@ -35,11 +36,12 @@ from .errors import (
     RejectedError,
     TransmitterUnavailableError,
     _find,
+    _type_name,
     system_clock,
 )
 from .metrics import Metrics, NoopMetrics, SetOutcome
 from .processor import Processor
-from .transmitter import LONG_POLL_MARGIN, HttpResponse, TokenProvider, UriPolicy, exchange
+from .transmitter import LONG_POLL_MARGIN, HttpResponse, TokenProvider, UriPolicy, UriPolicyError, exchange
 from .verifier import MAX_JTI_LENGTH, unverified_payload
 
 __all__ = [
@@ -295,7 +297,8 @@ class PollError(EasyssfError):
     def __str__(self) -> str:
         """The message, followed by the cause if there is one."""
         if self.cause is not None:
-            return f"{self.message}: {self.cause}"
+            # text of somebody else, an HTTP client for instance, is not quoted
+            return f"{self.message}: {reason_of(self.cause)}"
         return self.message
 
 
@@ -504,7 +507,8 @@ class Poller:
                 result, error = await self._poll_locked()
                 pause = options.interval
                 if error is not None:
-                    self._log.warning("Could not poll the SSF transmitter: %s", error, extra={"error": error})
+                    reason = _poll_reason(error)
+                    self._log.warning("Could not poll the SSF transmitter: %s", reason, extra={"error": reason})
                 elif result.endpoint_unknown:
                     # the stream is still being registered: look again soon
                     pause = min(options.endpoint_retry, options.interval)
@@ -557,7 +561,8 @@ class Poller:
         try:
             result = await self._poll_requests(endpoint, key, hold)
         except Exception as error:
-            self._last_poll_error = str(error)
+            # kept and shown by whatever shows the state of the poller, in the words the log has
+            self._last_poll_error = _poll_reason(error)
             raise
         self._last_successful_poll_at = self._options.clock()
         # the poll itself succeeded; a SET that could not be processed for a reason nobody
@@ -651,13 +656,17 @@ class Poller:
                 ack = PendingAck.ack_error(jti, rejected.code, rejected.description)
             else:
                 # not acknowledged, the transmitter delivers the SET again
+                # by its type: a store is asked under a key that may be the poll endpoint and may
+                # name it in what it throws
                 self._log.warning(
-                    "Could not process polled SET: %s", error, extra={"jti": _abbreviate(jti), "error": error}
+                    "Could not process polled SET: %s",
+                    reason_of(error),
+                    extra={"jti": _abbreviate(jti), "error": reason_of(error)},
                 )
                 if _find(error, HandlingError) is None and TransmitterUnavailableError.of(error) is None:
                     # a handler that failed was logged and is expected to recover; a store that
                     # fails is not
-                    failure = f"Could not process SET {_abbreviate(jti)}: {error}"
+                    failure = f"Could not process SET {_abbreviate(jti)}: {reason_of(error)}"
         if ack is None:
             return False, failure
         return await self._record(key, ack)
@@ -687,12 +696,13 @@ class Poller:
             try:
                 await self._store.record(key, ack)
             except Exception as error:  # the SET is delivered again
+                # what an application hands in is named by its type, whatever the type is
                 self._log.warning(
                     "Could not record the acknowledgement of the polled SET: %s",
-                    error,
-                    extra={"jti": jti, "error": error},
+                    _type_name(error),
+                    extra={"jti": _abbreviate(jti), "error": _type_name(error)},
                 )
-                return False, f"Could not record the acknowledgement of SET {jti}: {error}"
+                return False, f"Could not record the acknowledgement of SET {_abbreviate(jti)}: {_type_name(error)}"
             await self._report_pending(key)
             return True, ""
         if len(jti) > _MAX_REPORTED_JTI_LENGTH:
@@ -791,16 +801,18 @@ class Poller:
             )
         except Exception as error:
             self._metrics.poll_completed(options.transmitter, _since(started), False)
-            raise PollError(f"Poll request to {endpoint} failed", error) from error
+            # the poll endpoint is one the transmitter provides and may hold a token: not named
+            raise PollError("Poll request failed", error) from error
         if not response.successful:
             self._metrics.poll_completed(options.transmitter, _since(started), False)
             self._pause_if_asked(response)
-            raise PollError(f"Poll request to {endpoint} failed with status {response.status}")
+            raise PollError(f"Poll request failed with status {response.status}")
         try:
             parsed = self._poll_response(response.body)
         except ValueError as error:
             self._metrics.poll_completed(options.transmitter, _since(started), False)
-            raise PollError(f"Poll request to {endpoint} failed: {error}") from None
+            # what _poll_response says, which quotes nothing of the response
+            raise PollError(f"Poll request failed: {error}") from None
         # only a poll response tells that the transmitter took the acknowledgements: after any
         # other answer they stay pending and are sent again, which does no harm
         for sent in unstored:
@@ -813,7 +825,11 @@ class Poller:
             try:
                 await self._store.remove(key, [ack.jti for ack in pending])
             except Exception as error:  # sent again with the next request, the transmitter ignores it
-                self._log.warning("Could not remove the delivered acknowledgements: %s", error, extra={"error": error})
+                self._log.warning(
+                    "Could not remove the delivered acknowledgements: %s",
+                    _type_name(error),
+                    extra={"error": _type_name(error)},
+                )
             await self._report_pending(key)
         self._metrics.poll_completed(options.transmitter, _since(started), True)
         return parsed
@@ -892,8 +908,8 @@ class Poller:
         except Exception as error:  # best effort, the timeout included
             self._log.debug(
                 "Could not acknowledge the pending SETs before stopping, they are sent with the next poll: %s",
-                error,
-                extra={"error": error},
+                _poll_reason(error),
+                extra={"error": _poll_reason(error)},
             )
             return
         if pending > 0:
@@ -951,6 +967,14 @@ def _string_of(value: Any) -> str:
     if isinstance(value, str):
         return value
     return json.dumps(value, separators=(",", ":"))
+
+
+def _poll_reason(error: BaseException) -> str:
+    """What ended a poll, for the log and for the last error of the poller alike: the message of
+    an exception the poller made itself, and of the policy that refused its endpoint, whose words
+    name no URL; the type of anything else. A store of acknowledgements is asked under a key
+    that may be the poll endpoint, and may name it in what it throws."""
+    return str(error) if isinstance(error, PollError | UriPolicyError) else _type_name(error)
 
 
 def _storable(jti: str) -> bool:

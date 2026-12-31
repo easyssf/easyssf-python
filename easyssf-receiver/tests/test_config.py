@@ -181,7 +181,7 @@ def test_validates_the_transmitters_under_their_own_prefix():
     )
     assert any(
         failure
-        == f"{CONFIGURATION_SECTION}.transmitters.weird.transmitter-issuer: transmitter issuer must not have a query or fragment: https://weird.example?x=1"
+        == f"{CONFIGURATION_SECTION}.transmitters.weird.transmitter-issuer: transmitter issuer must not have a query or fragment: https://weird.example (the rest of the URL is left out)"
         for failure in failures
     )
     assert any(
@@ -200,7 +200,7 @@ def test_validates_the_transmitters_under_their_own_prefix():
     assert any("transmitters.weird.set-validation.subject-compatibility" in failure for failure in failures)
     assert any(
         failure.startswith(
-            f"{CONFIGURATION_SECTION}.transmitters.weird.poll.endpoint-url: the poll endpoint must be an absolute URI with a host: not-a-url"
+            f"{CONFIGURATION_SECTION}.transmitters.weird.poll.endpoint-url: the poll endpoint must be an absolute URI with a host"
         )
         for failure in failures
     )

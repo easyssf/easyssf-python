@@ -17,7 +17,15 @@ from easyssf.core import MEMBERS, DeliveryMethod, EventToken, EventTypes, event_
 
 from ._threads import abandoned_threads
 from .dedup import JtiClaim, JtiClaimState, JtiDedupStore
-from .errors import ErrorCode, HandlingError, InProgressError, RejectedError, StoreError, TransmitterUnavailableError
+from .errors import (
+    ErrorCode,
+    HandlingError,
+    InProgressError,
+    RejectedError,
+    StoreError,
+    TransmitterUnavailableError,
+    _type_name,
+)
 from .event import EventContext, Handler, HandlerCallable, as_handler, handler_name
 from .metrics import Metrics, NoopMetrics, SetOutcome
 from .verifier import KnowsIssuer, Verifier, unverified_issuer
@@ -258,10 +266,13 @@ class Processor:
                     await handler.handle(event)
                 except Exception as error:  # a handler's failure is the processor's to report
                     name = handler_name(handler)
+                    # by the type of what it threw, and without its traceback: what a handler
+                    # throws may quote what it called. The exception stays the cause of the
+                    # HandlingError, for an application that wants it
                     self._log.error(
-                        "An event handler failed",
-                        exc_info=error,
-                        extra={"jti": token.jti, "transmitter": issuer, "handler": name},
+                        "An event handler failed: %s",
+                        _type_name(error),
+                        extra={"jti": token.jti, "transmitter": issuer, "handler": name, "error": _type_name(error)},
                     )
                     failed += 1
                     if first is None:
@@ -400,7 +411,7 @@ class Processor:
             try:
                 renewed = await dedup.renew(token, renewal.claim)
             except Exception as error:  # a failed renewal is tried again
-                self._log.warning("Could not renew the claim of a SET: %s", error, extra={"jti": token.jti})
+                self._log.warning("Could not renew the claim of a SET: %s", _type_name(error), extra={"jti": token.jti})
                 continue
             if renewed is None:
                 self._log.warning(

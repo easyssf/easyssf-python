@@ -34,13 +34,15 @@ from easyssf.core import (
     StreamState,
     StreamStatus,
     event_types,
+    known_error_code,
     new_jti,
     new_set,
 )
 from easyssf.core.signing import Signer, jwk_set
+from easyssf.core.uris import reason_of
 
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
-from .push import HttpSetPusher, PushOutcome, SetPusher
+from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher, type_name
 from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
 from .settings import (
     DEFAULT_SUBJECTS_ALL,
@@ -276,7 +278,8 @@ class Transmitter:
                 await self.expire_inactive_streams()
                 await self.drain()
             except Exception as error:  # the next tick tries again
-                _log.warning("Could not deliver the SETs of %s: %s", self.issuer, error, exc_info=error)
+                # the words of easyssf, the type of anything else, and no traceback
+                _log.warning("Could not deliver the SETs of %s: %s", self.issuer, reason_of(error))
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), interval)
 
@@ -836,10 +839,15 @@ class Transmitter:
                     result = await self._pusher.push(
                         delivery.endpoint_url, delivery.authorization_header, entry.encoded_set
                     )
-                except BaseException:
+                except asyncio.CancelledError:
                     # the claim ends with what became of the SET: nothing did, so it is given back
                     await self._outbox.save(entry)
                     raise
+                except Exception as error:
+                    # A pusher of the application that throws: a push that failed, named by its
+                    # type in the log and with the entry, as its message may name the push
+                    # endpoint with its query
+                    result = PushResult(PushOutcome.FAILED, type_name(error))
                 now = self._clock()
                 current = await self._outbox.find(self.issuer, entry.stream_id, entry.jti)
                 if current is None:
@@ -920,11 +928,10 @@ class Transmitter:
         for jti, error in (errors or {}).items():
             entry = await self._outbox.find(self.issuer, stream.stream_id, jti)
             if entry is not None and entry.status is EntryStatus.PENDING:
+                # the description is text of the receiver; the code is kept if it is known
                 reported = error if isinstance(error, dict) else {}
-                text = f"{reported.get('err', '')}: {reported.get('description', '')}".strip(": ")
-                await self._give_up(
-                    entry, DeadLetterCause.RECEIVER_ERROR, text or "the receiver reported an error", now
-                )
+                code = known_error_code(reported.get("err")) or ErrorCode.INVALID_REQUEST
+                await self._give_up(entry, DeadLetterCause.RECEIVER_ERROR, f"the receiver reported {code}", now)
         max_events = body.get("maxEvents", self._settings.max_poll_events)
         if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0:
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "maxEvents must be a number, 0 or more")

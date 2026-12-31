@@ -16,6 +16,7 @@ from typing import Any, Final
 import httpx
 
 from easyssf.core import MEMBERS, DeliveryMethod, EventToken, SettingsError, StreamRequest, event_types
+from easyssf.core.uris import for_message, reason_of
 
 from .action import (
     LOG,
@@ -449,8 +450,8 @@ class Receiver:
         )
         self._log.info(
             "SSF transmitter: metadata is resolved from %s",
-            metadata.metadata_urls,
-            extra={"transmitter": described, "metadata_urls": metadata.metadata_urls},
+            [for_message(url) for url in metadata.metadata_urls],
+            extra={"transmitter": described, "metadata_urls": [for_message(url) for url in metadata.metadata_urls]},
         )
         if config.allow_insecure_http:
             self._log.warning(
@@ -891,7 +892,7 @@ class Receiver:
                     self._log.warning(
                         "Could not stop the transmitter %s after the receiver failed to start: %s",
                         transmitter,
-                        error,
+                        reason_of(error),
                         extra={"transmitter": transmitter.issuer},
                     )
             raise
@@ -919,9 +920,9 @@ class Receiver:
                 await transmitter.stop()
             except Exception as error:
                 self._log.error(
-                    "Could not stop the transmitter %s",
+                    "Could not stop the transmitter %s: %s",
                     transmitter,
-                    exc_info=error,
+                    reason_of(error),
                     extra={"transmitter": transmitter.issuer},
                 )
                 if failure is None:
@@ -945,7 +946,7 @@ class Receiver:
                         try:
                             await client.aclose()
                         except Exception as error:  # every client is closed, the first failure is raised
-                            self._log.error("Could not close the HTTP client of the receiver", exc_info=error)
+                            self._log.error("Could not close the HTTP client of the receiver: %s", reason_of(error))
                             if failure is None:
                                 failure = error
                     if failure is not None:

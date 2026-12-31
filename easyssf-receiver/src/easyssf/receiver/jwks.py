@@ -195,14 +195,13 @@ class HttpJwkSetSource:
             except TransmitterUnavailableError:
                 raise
             except Exception as error:
-                raise TransmitterUnavailableError(
-                    error, f"could not retrieve the keys to verify the SET from {url}"
-                ) from error
+                # the JWK Set URL is one the transmitter provides and may hold a token: not named
+                raise TransmitterUnavailableError(error, "could not retrieve the keys to verify the SET") from error
             try:
                 keys = parse_jwk_set(body)
             except ValueError as error:
                 raise TransmitterUnavailableError(
-                    error, f"the JWK Set endpoint {url} did not answer with a JWK Set"
+                    None, "the JWK Set endpoint of the transmitter did not answer with a JWK Set"
                 ) from error
             self._keys = keys
             self._fetched_at = self._clock()
@@ -221,7 +220,8 @@ class HttpJwkSetSource:
         )
         if not response.successful:
             raise TransmitterUnavailableError(
-                None, f"could not retrieve the keys from {url}: the transmitter answered with status {response.status}"
+                None,
+                f"could not retrieve the keys: the transmitter answered with status {response.status}",
             )
         return response.body
 

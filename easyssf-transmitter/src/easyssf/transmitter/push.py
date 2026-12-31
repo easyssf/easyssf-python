@@ -9,12 +9,13 @@ from typing import Final, Protocol
 
 import httpx
 
+from easyssf.core import ErrorCode, known_error_code, parse_claims
+
 __all__ = ["HttpSetPusher", "PushOutcome", "PushResult", "SetPusher"]
 
 SECEVENT_MEDIA_TYPE: Final = "application/secevent+jwt"
 """The content type of a pushed SET (RFC 8935, section 2.1)."""
 
-_MAX_ERROR_LENGTH: Final = 300
 _MAX_RETRY_AFTER: Final = timedelta(hours=1)
 
 
@@ -77,16 +78,22 @@ class HttpSetPusher:
                 timeout=self._timeout,
                 follow_redirects=False,
             )
-        except (httpx.HTTPError, OSError) as error:
-            # never the header: it is a secret of the receiver
-            return PushResult(PushOutcome.FAILED, f"{type(error).__name__}: {error}"[:_MAX_ERROR_LENGTH])
+        except Exception as error:
+            # Any exception of the HTTP client is a push that failed, also one that is no
+            # httpx.HTTPError. It is named by its type: its message may name the push endpoint
+            # with its query, and is kept with the entry of the outbox
+            return PushResult(PushOutcome.FAILED, type_name(error))
         status = response.status_code
         if 200 <= status < 300:
             # RFC 8935, section 2.2 has 202; a receiver that answers 200 or 204 took the SET too
             return PushResult(PushOutcome.DELIVERED)
-        answer = f"{status} {response.text[:_MAX_ERROR_LENGTH]}".strip()
+        # A receiver that refuses a SET says why in a description, which is text of the receiver
+        # and may quote the push endpoint with its query: the error code is kept if it is one
+        # that is known (RFC 8935, section 2.4), and nothing else
+        code = _error_code(response.content)
+        answer = f"{status} {code}".strip()
         if status == 400:
-            return PushResult(PushOutcome.REFUSED, answer)
+            return PushResult(PushOutcome.REFUSED, f"{status} {code or ErrorCode.INVALID_REQUEST}")
         if status in (429, 503):
             retry_after = _retry_after(response.headers.get("Retry-After", ""))
             if retry_after is not None:
@@ -104,3 +111,19 @@ def _retry_after(value: str) -> timedelta | None:
     if seconds < 0:
         return None
     return min(timedelta(seconds=seconds), _MAX_RETRY_AFTER)
+
+
+def _error_code(body: bytes) -> str:
+    """The error code of the error document a receiver answered with, ``""`` unless it is one
+    that is known."""
+    try:
+        return known_error_code(parse_claims(body).get("err")) or ""
+    except ValueError:
+        return ""
+
+
+def type_name(error: BaseException) -> str:
+    """The name of the type of an exception, with its module unless it is a builtin: what is
+    kept and logged of what an HTTP client, a pusher or a store of the application throws."""
+    kind = type(error)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"

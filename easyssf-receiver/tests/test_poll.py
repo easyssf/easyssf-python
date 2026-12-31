@@ -1194,3 +1194,33 @@ async def test_stop_does_not_flush_while_the_transmitter_asked_to_wait():
     await p.stop()
     assert requests == 2, "acknowledged although the transmitter asked to wait"
     assert await p.pending_ack_count() == 1
+
+
+async def test_failed_poll_names_its_endpoint_without_the_query(caplog: pytest.LogCaptureFixture):
+    # a transmitter may put a token into the URL of its poll endpoint: it is not for the log, and
+    # not for what shows the last error of the poller either
+    transmitter = TestTransmitter()
+    endpoint = transmitter.poll_url + "?token=s3cr3t"
+    p = Poller(
+        transmitter.client,
+        FixedToken(ACCESS_TOKEN),
+        fixed_poll_endpoint(endpoint),
+        processor(transmitter),
+        poller_options(),
+    )
+    transmitter.set_available(False)
+    with caplog.at_level(logging.DEBUG, logger="easyssf.receiver"):
+        with pytest.raises(Exception) as failed:
+            await p.poll_now()
+        await p.start()
+        await eventually(lambda: p.last_poll_error != "", what="the failed poll")
+        await p.stop()
+    for text in (
+        str(failed.value),
+        p.last_poll_error,
+        caplog.text,
+        *(str(record.__dict__) for record in caplog.records),
+    ):
+        assert "s3cr3t" not in text, text
+    # the endpoint is one the transmitter provides: it is not named at all
+    assert p.last_poll_error == "Poll request failed with status 503" and "transmitter.example" not in caplog.text

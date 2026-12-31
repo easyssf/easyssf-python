@@ -18,6 +18,7 @@ from easyssf.transmitter import (
     OutboxEntry,
     OutboxSettings,
     PushOutcome,
+    PushResult,
     Transmitter,
     TransmitterSettings,
 )
@@ -170,7 +171,10 @@ async def test_set_the_receiver_reports_an_error_for_is_not_sent_again(fixture: 
     assert (await fixture.poll(stream_id, {"ack": [accepted], "setErrs": errors}))["sets"] == {}
     given_up = await fixture.transmitter.outbox.find(ISSUER, stream_id, refused)
     assert given_up is not None and given_up.status is EntryStatus.DEAD_LETTER
-    assert given_up.cause is DeadLetterCause.RECEIVER_ERROR and "invalid_audience: not for me" in given_up.last_error
+    assert (
+        given_up.cause is DeadLetterCause.RECEIVER_ERROR
+        and given_up.last_error == "the receiver reported invalid_audience"
+    )
     delivered = await fixture.transmitter.outbox.find(ISSUER, stream_id, accepted)
     assert delivered is not None and delivered.status is EntryStatus.DELIVERED
 
@@ -409,3 +413,18 @@ async def test_transmitter_that_starts_puts_right_what_waits_for_its_streams(fix
     assert await statuses(fixture, stream_id) == [EntryStatus.PENDING]
     gone = await fixture.transmitter.outbox.find(ISSUER, "gone", "orphan")
     assert gone is not None and gone.cause is DeadLetterCause.ORPHANED
+
+
+async def test_pusher_that_throws_is_a_push_that_failed_and_named_by_its_type(fixture: Fixture):
+    class Throwing:
+        async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+            raise RuntimeError(f"could not push to {endpoint_url}?token=s3cr3t with {authorization_header}")
+
+    stream_id = await fixture.push_stream()
+    jti = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued[0][1]
+    fixture.transmitter._pusher = Throwing()
+    assert await fixture.transmitter.drain() == 0
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    # tried again like any failed push, and nothing of the message is kept
+    assert entry is not None and entry.status is EntryStatus.PENDING and entry.attempts == 1
+    assert entry.last_error == "RuntimeError"

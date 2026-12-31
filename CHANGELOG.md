@@ -7,6 +7,34 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Security
 
+- **A transmitter may put a token into the URL of its poll endpoint, and that URL was written
+  into logs and error messages.** The message of a failed poll had the whole URL, and with it the
+  log and `Poller.last_poll_error`, which a health check may show. The same held for a failed
+  stream management request, a response that is too large, the JWK Set, a redirect and an
+  endpoint the `UriPolicy` refuses. A URL the transmitter provides is not named any more: such
+  a failure is said by what failed ("Poll request failed with status 503", "POST at the
+  configuration endpoint of the transmitter failed"). A URL of the configuration of the
+  application, the issuer and the token endpoint, is named by scheme, host, port and path, with
+  a note that the rest is left out (`easyssf.core.uris.for_message`).
+- **Text of somebody else is not quoted in what is stored, shown or logged.** The message of an
+  HTTP client, a parser, a store or a handler may quote a URL as it is, and what such a text
+  holds cannot be told for certain. Where a message is made of an exception, an exception
+  easyssf raised says it in its own words and any other is named by its type
+  (`easyssf.core.uris.reason_of`): `TransmitterUnavailableError`, `StreamError`, `PollError`,
+  `HandlingError` and `StoreError` name their cause that way, and so do the last error of a
+  poller and of a stream registrar. A handler that fails is logged by the type of what it
+  raised, without its traceback; the exception stays the cause of the `HandlingError`. Of an
+  error response of a transmitter the error code is taken if it is one that is known
+  (`easyssf.core.known_error_code`), and not the description; the issuer a transmitter returns
+  for a stream or claims in its metadata is not quoted. The experimental transmitter does the
+  same: what is kept with an entry of the outbox for a failed push is the status and a known
+  error code or the type of what the HTTP client or a pusher raised, a reported `setErrs` entry
+  keeps its code only, and the text of an `EndpointRequest` shows neither its query nor its
+  headers.
+- **User information in a URL is refused**: in the issuer of a transmitter, in every endpoint a
+  transmitter provides, and in the endpoint of a delivery a `StreamRequest` is built or parsed
+  with. Nothing of SSF logs in with a password in a URL. `StreamRequest.from_claims`, which a
+  transmitter reads the streams it keeps with, reads such an endpoint as one that is not named.
 - `InMemoryJtiDedupStore` told two SETs of two transmitters apart by the issuer and the `jti`
   joined with `::`, which is the same text for the issuer `https://a` with the `jti` `b::c` and
   the issuer `https://a::b` with the `jti` `c`: with both as transmitters of one receiver the

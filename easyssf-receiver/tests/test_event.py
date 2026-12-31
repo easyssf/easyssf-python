@@ -18,6 +18,7 @@ from easyssf.core import (
     StreamEvent,
     caep,
     risc,
+    scim,
 )
 from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.receiver import (
@@ -275,7 +276,8 @@ def test_rejection_of_finds_the_rejection_in_the_chain():
 def test_transmitter_unavailable_error_names_the_cause():
     cause = ConnectionError("refused")
     error = TransmitterUnavailableError(cause, "could not fetch the keys")
-    assert str(error) == "could not fetch the keys: refused"
+    # text of somebody else, an HTTP client for instance, is named by its type and not quoted
+    assert str(error) == "could not fetch the keys: ConnectionError"
     assert error.__cause__ is cause
     assert str(TransmitterUnavailableError(None, "could not fetch the keys")) == "could not fetch the keys"
     assert TransmitterUnavailableError.of(StoreError(error)) is error
@@ -293,7 +295,8 @@ def test_handling_error_names_the_handler_and_the_cause():
     assert error.cause is cause
     assert error.__cause__ is cause
     assert error.failed == 2
-    assert str(error) == "2 handler(s) failed for the SET, the first (Recording) with: boom"
+    # by its type: what a handler throws may quote what it called
+    assert str(error) == "2 handler(s) failed for the SET, the first (Recording) with: RuntimeError"
     assert HandlingError("h", cause).failed == 1
 
 
@@ -302,7 +305,7 @@ def test_store_error_wraps_the_cause():
     error = StoreError(cause)
     assert error.cause is cause
     assert error.__cause__ is cause
-    assert str(error) == "the dedup store failed: disk full"
+    assert str(error) == "the dedup store failed: OSError"
 
 
 def test_configuration_error_lists_the_failures():

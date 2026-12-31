@@ -25,6 +25,7 @@ from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 
 from easyssf.core import Claims, as_int, audiences, parse_claims, string_member
+from easyssf.core.uris import for_message, has_user_information, reason_of
 
 from .settings import check_issuer
 
@@ -91,6 +92,14 @@ class EndpointRequest:
     """The headers, by their names in lower case."""
     body: bytes = b""
     """The body."""
+
+    def __repr__(self) -> str:
+        # a receiver may have put a token into the URL (RFC 6750, section 2.3), and has one in
+        # its headers: neither is for a log
+        return (
+            f"EndpointRequest(method={self.method!r}, url={for_message(self.url)!r}, "
+            f"headers={sorted(self.headers)}, body=({len(self.body)} bytes))"
+        )
 
     def header(self, name: str) -> str:
         """A header by its name in any case, ``""`` if absent."""
@@ -224,6 +233,9 @@ class AuthorizationServerKeys:
             parts = urlsplit(issuer)
             if not parts.hostname or parts.query or parts.fragment:
                 raise ValueError("the issuer of the authorization server must have a host and no query or fragment")
+            if has_user_information(issuer):
+                # an issuer names an authorization server, nothing logs in with it
+                raise ValueError("the issuer of the authorization server must not have user information")
         self._issuer = issuer
         self._client = client
         self._jwks_uri = jwks_uri
@@ -240,6 +252,8 @@ class AuthorizationServerKeys:
         return f"{parts.scheme}://{parts.netloc}/.well-known/oauth-authorization-server{parts.path.rstrip('/')}"
 
     def _check_url(self, url: str, what: str) -> None:
+        if has_user_information(url):
+            raise ValueError(f"{what} of the authorization server must not have user information")
         if url in self._insecure:
             return
         parts = urlsplit(url)
@@ -252,7 +266,7 @@ class AuthorizationServerKeys:
         if self._keys is not None and (not refresh or fresh):
             return self._keys
         if not self._jwks_uri:
-            metadata = await self._get(self.metadata_url)
+            metadata = await self._get(self.metadata_url, "the metadata")
             if metadata.get("issuer") != self._issuer:
                 raise InvalidTokenError("the metadata of the authorization server names another issuer")
             jwks_uri = metadata.get("jwks_uri")
@@ -263,18 +277,25 @@ class AuthorizationServerKeys:
             except ValueError as error:
                 raise InvalidTokenError(str(error)) from None
             self._jwks_uri = jwks_uri
-        self._keys = KeySet.import_key_set(await self._get(self._jwks_uri))  # type: ignore[arg-type]
+        self._keys = KeySet.import_key_set(await self._get(self._jwks_uri, "the keys"))  # type: ignore[arg-type]
         self._fetched_at = time.monotonic()
         return self._keys
 
-    async def _get(self, url: str) -> dict[str, Any]:
+    async def _get(self, url: str, what: str) -> dict[str, Any]:
+        # The messages name neither the URL, which for the keys is one the authorization server
+        # provides, nor what the HTTP client or the parser says, which may quote it: text of
+        # somebody else is named by its type. Any exception of the HTTP client is a call that
+        # failed, also one that is no httpx.HTTPError.
         try:
             response = await self._client.get(url, follow_redirects=False, headers={"Accept": "application/json"})
-            if response.status_code != 200:
-                raise InvalidTokenError(f"the authorization server answered {response.status_code} at {url}")
+        except Exception as error:
+            raise InvalidTokenError(f"could not read {what} of the authorization server: {reason_of(error)}") from error
+        if response.status_code != 200:
+            raise InvalidTokenError(f"the authorization server answered {response.status_code} for {what}")
+        try:
             return parse_claims(response.content)
-        except (httpx.HTTPError, ValueError, JoseError) as error:
-            raise InvalidTokenError(f"could not read {url}: {error}") from error
+        except (ValueError, JoseError) as error:
+            raise InvalidTokenError(f"{what} of the authorization server is no JSON object") from error
 
 
 class JwtAccessTokenAuthenticator:

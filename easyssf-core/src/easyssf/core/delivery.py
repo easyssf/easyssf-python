@@ -5,7 +5,16 @@ from __future__ import annotations
 from enum import Enum
 from typing import Final
 
-__all__ = ["LEGACY_POLL_URI", "LEGACY_PUSH_URI", "POLL_URI", "PUSH_URI", "DeliveryMethod", "ErrorCode", "Profile"]
+__all__ = [
+    "LEGACY_POLL_URI",
+    "LEGACY_PUSH_URI",
+    "POLL_URI",
+    "PUSH_URI",
+    "DeliveryMethod",
+    "ErrorCode",
+    "Profile",
+    "known_error_code",
+]
 
 PUSH_URI: Final = "urn:ietf:rfc:8935"
 """Identifies push delivery in a stream configuration."""
@@ -100,3 +109,45 @@ class DeliveryMethod(Enum):
     def __str__(self) -> str:
         """The lowercase name, for logs and metric tags: ``push`` or ``poll``."""
         return self.value
+
+
+_KNOWN_ERROR_CODES: Final = frozenset(
+    {
+        # RFC 8935, section 2.4: what a receiver answers a SET with, and reports in setErrs (RFC
+        # 8936, section 2.4)
+        ErrorCode.INVALID_REQUEST,
+        ErrorCode.INVALID_KEY,
+        ErrorCode.INVALID_ISSUER,
+        ErrorCode.INVALID_AUDIENCE,
+        ErrorCode.AUTHENTICATION_FAILED,
+        ErrorCode.ACCESS_DENIED,
+        # OAuth 2.0: a protected resource (RFC 6750, section 3.1)
+        "invalid_token",
+        "insufficient_scope",
+        # OAuth 2.0: a token endpoint (RFC 6749, section 5.2)
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+        # OAuth 2.0: an authorization server that cannot answer (RFC 6749, section 4.1.2.1)
+        "server_error",
+        "temporarily_unavailable",
+        # easyssf: what its receiver refuses a verification event with whose state is not the
+        # one it asked with (SSF 1.0, section 8.1.4.2 has no code for it)
+        ErrorCode.INVALID_STATE,
+        # easyssf: what its transmitter answers a stream management request with, for which SSF
+        # 1.0 names no codes
+        "not_found",
+        "conflict",
+        "too_many_requests",
+    }
+)
+
+
+def known_error_code(code: object) -> str | None:
+    """The error code of an error response of the other side, for a message that is stored or
+    shown: the code if it is one easyssf knows, ``None`` otherwise. What the other side puts
+    where a code belongs is text of the other side, and may be anything it was sent, a
+    credential it echoes for instance. A code that is known is a word of a specification."""
+    return code if isinstance(code, str) and code in _KNOWN_ERROR_CODES else None

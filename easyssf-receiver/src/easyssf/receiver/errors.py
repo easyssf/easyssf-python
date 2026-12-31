@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import TypeAlias
 
 from easyssf.core.delivery import ErrorCode
+from easyssf.core.uris import reason_of
 
 __all__ = [
     "Clock",
@@ -34,6 +35,12 @@ Clock: TypeAlias = Callable[[], datetime]
 def system_clock() -> datetime:
     """The system clock: now in UTC."""
     return datetime.now(tz=UTC)
+
+
+def _type_name(error: BaseException) -> str:
+    """The name of the type of an exception, with its module unless it is a builtin."""
+    kind = type(error)
+    return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
 
 
 class EasyssfError(Exception):
@@ -88,7 +95,9 @@ class TransmitterUnavailableError(EasyssfError):
     def __str__(self) -> str:
         """The message, followed by the cause if there is one."""
         if self.cause is not None:
-            return f"{self.message}: {self.cause}"
+            # an error of the HTTP client may name the URL it called: text of somebody else is
+            # not quoted, only what easyssf says itself
+            return f"{self.message}: {reason_of(self.cause)}"
         return self.message
 
     @classmethod
@@ -127,7 +136,8 @@ class HandlingError(EasyssfError):
 
     def __str__(self) -> str:
         """How many handlers failed and what the first one failed with."""
-        return f"{self.failed} handler(s) failed for the SET, the first ({self.handler}) with: {self.cause}"
+        # by its type: what a handler throws may quote what it called
+        return f"{self.failed} handler(s) failed for the SET, the first ({self.handler}) with: {_type_name(self.cause)}"
 
 
 class StoreError(EasyssfError):
@@ -145,7 +155,8 @@ class StoreError(EasyssfError):
 
     def __str__(self) -> str:
         """What the store failed with."""
-        return f"the dedup store failed: {self.cause}"
+        # by its type: a store quotes what the database said, the key of a row for instance
+        return f"the dedup store failed: {_type_name(self.cause)}"
 
 
 class ConfigurationError(EasyssfError):

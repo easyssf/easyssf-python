@@ -624,7 +624,9 @@ async def test_bounds_responses_to_four_mib_by_default():
 
 async def test_response_too_large_error_names_the_url_and_the_maximum():
     error = ResponseTooLargeError("https://transmitter.example/metadata", 100)
-    assert str(error) == "The response of https://transmitter.example/metadata is larger than the 100 bytes accepted"
+    # a URL of the transmitter may hold a token: at the error, not in its message
+    assert str(error) == "The response of the transmitter is larger than the 100 bytes accepted"
+    assert error.url == "https://transmitter.example/metadata"
 
 
 # -- client authentication without a secret ------------------------------------------------------------
@@ -1220,3 +1222,36 @@ async def test_transmitter_is_responsible_for_its_own_issuer_unless_given_others
         "the tenant of the first transmitter revoked the tokens of a user of another issuer"
     )
     assert await is_revoked(store, TokenClaims(issuer=idp, subject="alice-of-second.example"))
+
+
+def test_url_the_policy_refuses_is_named_without_its_query():
+    policy = UriPolicy()
+    for refused in (
+        lambda: policy.check_endpoint("http://idp.example/poll?token=s3cr3t", "the poll endpoint"),
+        lambda: policy.check_endpoint("https://idp.example/poll?token=s3cr3t#fragment", "the poll endpoint"),
+        lambda: policy.check_endpoint("https://user:s3cr3t@/poll", "the poll endpoint"),
+        lambda: policy.check_issuer("https://idp.example?token=s3cr3t"),
+        lambda: policy.check_redirect(
+            "https://evil.example/poll?token=s3cr3t", "https://idp.example/poll?token=s3cr3t", 0
+        ),
+    ):
+        with pytest.raises(UriPolicyError) as error:
+            refused()
+        assert "s3cr3t" not in str(error.value), str(error.value)
+
+
+async def test_failed_token_request_names_the_token_endpoint_without_its_query():
+    transmitter = TestTransmitter()
+    transmitter.set_available(False)
+    provider = ClientCredentialsTokenProvider(
+        transmitter.client, transmitter.token_url + "?tenant=s3cr3t", CLIENT_ID, CLIENT_SECRET
+    )
+    with pytest.raises(TransmitterUnavailableError) as failed:
+        await provider.access_token()
+    assert "s3cr3t" not in str(failed.value)
+    assert transmitter.token_url + " (the rest of the URL is left out)" in str(failed.value)
+
+
+def test_error_of_the_http_client_is_quoted_without_the_secrets_of_the_url_it_names():
+    cause = OSError("GET https://idp.example/.well-known/ssf-configuration?key=s3cr3t failed")
+    assert "s3cr3t" not in str(TransmitterUnavailableError(cause, "could not resolve the metadata"))

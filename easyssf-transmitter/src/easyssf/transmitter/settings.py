@@ -16,7 +16,7 @@ from typing import Final
 from urllib.parse import SplitResult, urlsplit
 
 from easyssf.core import DeliveryMethod, SpecVersion, TransmitterMetadata, event_types
-from easyssf.core.uris import is_loopback
+from easyssf.core.uris import for_message, is_loopback
 
 __all__ = [
     "DEFAULT_SUBJECTS_ALL",
@@ -61,8 +61,9 @@ def check_issuer(issuer: str, what: str = "the issuer") -> None:
     """
     try:
         parts = urlsplit(issuer)
-    except ValueError as error:
-        raise ValueError(f"{what} is not a URL: {error}") from None
+    except ValueError:
+        # what the parser says ends with the text as it is: not quoted
+        raise ValueError(f"{what} is not a URL") from None
     if any(character.isspace() for character in issuer):
         raise ValueError(f"{what} must not contain whitespace")
     if not parts.hostname:
@@ -141,9 +142,9 @@ def validate_push_endpoint_patterns(patterns: Iterable[str]) -> None:
             parts = urlsplit(url)
             _port(parts)
         except ValueError as error:
-            raise ValueError(f"the push endpoint pattern is no URL: {pattern}") from error
+            raise ValueError(f"the push endpoint pattern is no URL: {for_message(pattern)}") from error
         if _NO_URL_CHARACTER.search(url):
-            raise ValueError(f"the push endpoint pattern is no URL: {pattern}")
+            raise ValueError(f"the push endpoint pattern is no URL: {for_message(pattern)}")
         if (
             "*" in url
             or not parts.scheme
@@ -155,18 +156,20 @@ def validate_push_endpoint_patterns(patterns: Iterable[str]) -> None:
         ):
             raise ValueError(
                 "a push endpoint pattern is a URL with scheme, host and path, with * at its end at most, or a "
-                f"scheme followed by ://*: {pattern}"
+                f"scheme followed by ://*: {for_message(pattern)}"
             )
         # what a prefix is compared with is the path of an endpoint, which has no query: a prefix
         # with one would fit no endpoint
         if prefix and "?" in url:
             raise ValueError(
                 "a push endpoint pattern that ends with * has no query, as it is the path an endpoint has to "
-                f"begin with: {pattern}"
+                f"begin with: {for_message(pattern)}"
             )
         # a prefix that ends with a dot still stands for names such as .well-known
         if names_another_place(parts.path + "x" if prefix else parts.path):
-            raise ValueError(f"the push endpoint pattern has a path that no push endpoint may use: {pattern}")
+            raise ValueError(
+                f"the push endpoint pattern has a path that no push endpoint may use: {for_message(pattern)}"
+            )
 
 
 def matches_push_endpoint_pattern(patterns: Iterable[str], endpoint_url: str) -> bool:

@@ -13,7 +13,16 @@ from .claims import (
     string_member,
     strings,
 )
-from .delivery import LEGACY_POLL_URI, LEGACY_PUSH_URI, POLL_URI, PUSH_URI, DeliveryMethod, ErrorCode, Profile
+from .delivery import (
+    LEGACY_POLL_URI,
+    LEGACY_PUSH_URI,
+    POLL_URI,
+    PUSH_URI,
+    DeliveryMethod,
+    ErrorCode,
+    Profile,
+    known_error_code,
+)
 from .event import Event, GenericEvent, GenericEventBuilder, InitiatingEntity, StreamEvent, events_of
 from .event_types import EventFamily, EventTypes
 from .metadata import SPEC_VERSION_1_0, SpecVersion, TransmitterMetadata
@@ -75,6 +84,7 @@ __all__ = [
     "event_timestamp",
     "event_types",
     "events_of",
+    "known_error_code",
     "new_jti",
     "new_set",
     "object_member",

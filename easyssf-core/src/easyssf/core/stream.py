@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from . import event_types
 from .claims import Claims, audiences, object_member, string_member, strings
 from .delivery import DeliveryMethod
+from .uris import has_user_information
 
 __all__ = [
     "StreamConfiguration",
@@ -111,6 +112,10 @@ class StreamDelivery:
         """Push delivery (RFC 8935) to the endpoint of the receiver as the transmitter reaches it."""
         if not endpoint_url.strip():
             raise ValueError("the endpoint URL of a push delivery must not be empty")
+        if has_user_information(endpoint_url):
+            # a push is authorized with the authorization_header of the stream (SSF 1.0, section
+            # 6.1.1), not with a password in its URL
+            raise ValueError("the endpoint URL of a push delivery must not have user information")
         return cls(DeliveryMethod.PUSH.uri, endpoint_url, authorization_header)
 
     @classmethod
@@ -145,6 +150,8 @@ class StreamDelivery:
         if url is not None:
             if not isinstance(url, str) or not _is_absolute_url(url):
                 raise StreamRequestError("delivery.endpoint_url", "must be an absolute URL")
+            if has_user_information(url):
+                raise StreamRequestError("delivery.endpoint_url", "must not have user information")
             endpoint_url = url
         elif DeliveryMethod.from_uri(method) is DeliveryMethod.PUSH:
             # also under the name the drafts before SSF 1.0 had for push delivery
@@ -176,7 +183,13 @@ class StreamDelivery:
         return dict(self._properties)
 
     def with_endpoint_url(self, endpoint_url: str) -> StreamDelivery:
-        """The delivery with another endpoint."""
+        """The delivery with another endpoint.
+
+        Raises:
+            ValueError: the endpoint has user information.
+        """
+        if has_user_information(endpoint_url):
+            raise ValueError("the endpoint URL of a delivery must not have user information")
         return StreamDelivery(self._method, endpoint_url, self._authorization_header, self._properties)
 
     def with_authorization_header(self, authorization_header: str) -> StreamDelivery:
@@ -272,8 +285,9 @@ class StreamRequest:
             ``None`` is left out.
 
     Raises:
-        ValueError: a property has the name of a member of a stream configuration, or a family
-            is asked for that has no event types known by name.
+        ValueError: a property has the name of a member of a stream configuration, a name
+            among the event types is none, a family is asked for that has no event types known
+            by name, or the endpoint of the delivery has user information.
     """
 
     __slots__ = ("_delivery", "_description", "_events_requested", "_properties")
@@ -286,6 +300,9 @@ class StreamRequest:
         description: str | None = None,
         properties: Mapping[str, Any] | None = None,
     ) -> None:
+        if delivery is not None and has_user_information(delivery.endpoint_url):
+            # also for a delivery that was made with the constructor of StreamDelivery
+            raise ValueError("the endpoint URL of a delivery must not have user information")
         self._delivery = delivery
         self._events_requested: tuple[str, ...] | None = (
             None if events_requested is None else tuple(event_types.resolve_all(events_requested))
@@ -364,8 +381,17 @@ class StreamRequest:
             return cls()
         events = claims.get("events_requested")
         description = claims.get("description")
+        delivery = StreamDelivery.from_claims(claims.get("delivery"))
+        if delivery is not None and has_user_information(delivery.endpoint_url):
+            # as every member that cannot be read: an endpoint with user information is one that
+            # is not named. A transmitter reads the streams it keeps this way, and one stream
+            # that was taken before such an endpoint was refused must not keep the others from
+            # being read
+            delivery = StreamDelivery(
+                delivery.method, "", delivery.authorization_header, delivery.additional_properties
+            )
         return cls.as_sent(
-            delivery=StreamDelivery.from_claims(claims.get("delivery")),
+            delivery=delivery,
             events_requested=[event for event in events if isinstance(event, str)]
             if isinstance(events, list | tuple)
             else None,

@@ -202,3 +202,29 @@ async def test_several_authenticators_are_asked_in_order():
     assert jwt is not None and jwt.name == "receiver-1"
     with pytest.raises(InvalidTokenError):
         await both.authenticate(ISSUER, request(access_token(exp=1)))  # type: ignore[misc]
+
+
+async def test_authorization_server_that_cannot_be_read_is_named_without_its_urls_and_without_foreign_text():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/.well-known"):
+            return httpx.Response(200, json={"issuer": AS, "jwks_uri": AS + "/jwks?key=s3cr3t"})
+        raise RuntimeError(f"could not call {request.url}")
+
+    keys = AuthorizationServerKeys(AS, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with pytest.raises(InvalidTokenError) as failed:
+        await keys(False)
+    assert str(failed.value) == "could not read the keys of the authorization server: RuntimeError"
+    not_json = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, text="{s3cr3t")))
+    with pytest.raises(InvalidTokenError) as failed:
+        await AuthorizationServerKeys(AS, not_json)(False)
+    assert "s3cr3t" not in str(failed.value) and "no JSON object" in str(failed.value)
+
+
+def test_issuer_and_urls_of_an_authorization_server_with_user_information_are_refused():
+    client = httpx.AsyncClient()
+    for issuer in ("https://user:s3cr3t@login.example", "http://user@localhost:8080"):
+        with pytest.raises(ValueError) as refused:
+            AuthorizationServerKeys(issuer, client, insecure_urls=[issuer])
+        assert "s3cr3t" not in str(refused.value)
+    with pytest.raises(ValueError, match="user information"):
+        AuthorizationServerKeys(AS, client, jwks_uri="https://user:s3cr3t@login.example/jwks")

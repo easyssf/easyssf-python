@@ -29,10 +29,12 @@ from easyssf.core import (
     StreamStatus,
     TransmitterMetadata,
     event_types,
+    known_error_code,
     object_member,
     parse_claims,
     string_member,
 )
+from easyssf.core.uris import reason_of
 
 from .authorizer import Authorizer, BearerToken, Endpoint, RetryOptions
 from .errors import Clock, EasyssfError, ErrorCode, RejectedError, _find, system_clock
@@ -73,9 +75,6 @@ MAX_PENDING_VERIFICATION_STATES: Final = 100
 """How many verification requests are waited for at a time; with one more, the one that was sent
 first is forgotten, as it is the least likely to be answered still."""
 
-_ERROR_MEMBERS: Final = ("err", "error", "description", "error_description")
-_MAX_ERROR_LENGTH: Final = 300
-
 
 class StreamError(EasyssfError):
     """A call to the stream management API of the transmitter failed: the transmitter could not
@@ -102,7 +101,8 @@ class StreamError(EasyssfError):
     def __str__(self) -> str:
         """The message, followed by the cause if there is one."""
         if self.cause is not None:
-            return f"{self.message}: {self.cause}"
+            # text of somebody else, an HTTP client for instance, is not quoted
+            return f"{self.message}: {reason_of(self.cause)}"
         return self.message
 
     @classmethod
@@ -139,10 +139,8 @@ class IssuerMismatchError(EasyssfError):
 
     def __str__(self) -> str:
         """Which stream was returned with which issuer instead of which."""
-        return (
-            f"The transmitter returned stream {self.stream.stream_id} with the issuer {self.stream.issuer!r} "
-            f"instead of {self.expected_issuer!r}"
-        )
+        # what the transmitter returned is not quoted: it is at the error for whoever handles it
+        return "The transmitter returned a stream with another issuer than the one it is configured with"
 
 
 class StreamClient:
@@ -365,12 +363,15 @@ class StreamClient:
                 endpoint=endpoint,
             )
         except Exception as error:
-            raise StreamError(0, error, f"{method} {url} failed") from error
+            # the endpoint is one the transmitter provides and may hold a token: named by what it
+            # is for, not by its URL
+            raise StreamError(0, error, f"{method} at the {_what(endpoint)} of the transmitter failed") from error
         if not response.successful:
             raise StreamError(
                 response.status,
                 None,
-                f"{method} {url} failed with status {response.status}{_error_of(response.body, body)}",
+                f"{method} at the {_what(endpoint)} of the transmitter failed with status {response.status}"
+                f"{_error_of(response.body)}",
             )
         return response.body
 
@@ -378,29 +379,28 @@ class StreamClient:
         return f"StreamClient({self._metadata.issuer!r})"
 
 
-def _error_of(response_body: bytes, request_body: Claims | None) -> str:
+def _what(endpoint: str) -> str:
+    """What an endpoint of the transmitter is for, for a message that does not name its URL."""
+    return endpoint.replace("-", " ").replace("_", " ") + " endpoint"
+
+
+def _error_of(response_body: bytes) -> str:
     """What the transmitter says about a failed call, for the message of the error, which is
-    logged and shown by health checks. Only the error code and description of an error document
-    are taken (SSF 1.0 leaves the body of an error response open, transmitters answer with ``err``
-    and ``description`` or with the ``error`` and ``error_description`` of OAuth 2.0), not the body
-    as it is: a transmitter that echoes the rejected stream configuration would put the
-    ``authorization_header`` of the push endpoint into the logs."""
+    logged and shown by health checks: the error code of an error document if it is one that is
+    known (SSF 1.0 leaves the body of an error response open, transmitters answer with ``err``
+    or with the ``error`` of OAuth 2.0), and nothing else. The description is text of the
+    transmitter, which may quote a URL or echo the rejected stream configuration with the
+    ``authorization_header`` of the push endpoint, and so may what it puts where a code
+    belongs."""
     try:
         document = parse_claims(response_body)
     except ValueError:
         return ""
-    parts = [value.strip() for member in _ERROR_MEMBERS if isinstance(value := document.get(member), str)]
-    text = ", ".join(part for part in parts if part)
-    if not text:
-        return ""
-    result = ": " + text
-    if len(result) > _MAX_ERROR_LENGTH:
-        result = result[:_MAX_ERROR_LENGTH] + "..."
-    # a description may quote the request all the same
-    secret = string_member(object_member(request_body or {}, "delivery") or {}, "authorization_header")
-    if secret:
-        result = result.replace(secret, "***")
-    return result
+    for member in ("err", "error"):
+        code = known_error_code(document.get(member))
+        if code is not None:
+            return f": {code}"
+    return ""
 
 
 def _parse_stream(body: bytes) -> StreamConfiguration:
@@ -837,7 +837,9 @@ class StreamRegistrar:
                 try:
                     await self._client.delete_stream(stream_id)
                 except Exception as error:
-                    self.logger.warning("Could not delete SSF stream", extra={"stream": stream_id, "error": error})
+                    self.logger.warning(
+                        "Could not delete SSF stream", extra={"stream": stream_id, "error": reason_of(error)}
+                    )
                 else:
                     self.logger.info("Deleted SSF stream", extra={"stream": stream_id})
 
@@ -854,13 +856,16 @@ class StreamRegistrar:
                     return
                 except IssuerMismatchError as mismatch:
                     # trying again would only find or create the same stream
-                    self.logger.error("Not using the SSF stream", extra={"error": mismatch})
+                    self.logger.error("Not using the SSF stream: %s", mismatch, extra={"error": str(mismatch)})
                     self._state, self._last_error = StreamRegistrarState.FAILED, str(mismatch)
                     return
                 except Exception as error:
-                    self._state, self._last_error = StreamRegistrarState.REGISTERING, str(error)
+                    # the words of easyssf, the type of anything else
+                    self._state, self._last_error = StreamRegistrarState.REGISTERING, reason_of(error)
                     self.logger.warning(
-                        "Could not set up the SSF stream, trying again", extra={"retry_in": delay, "error": error}
+                        "Could not set up the SSF stream, trying again: %s",
+                        reason_of(error),
+                        extra={"retry_in": delay, "error": reason_of(error)},
                     )
                 await asyncio.sleep(delay.total_seconds())
                 delay = min(delay * 2, MAX_STREAM_RETRY_DELAY)
@@ -946,7 +951,7 @@ class StreamRegistrar:
         try:
             await self._client.delete_stream(stream_id)
         except Exception as error:
-            self.logger.warning("Could not delete SSF stream", extra={"stream": stream_id, "error": error})
+            self.logger.warning("Could not delete SSF stream", extra={"stream": stream_id, "error": reason_of(error)})
 
     def __repr__(self) -> str:
         return f"StreamRegistrar(state={self._state}, stream={self._stream.stream_id!r})"

@@ -23,7 +23,7 @@ from urllib.parse import SplitResult, quote_plus, urlencode, urlsplit
 import httpx
 
 from easyssf.core import TransmitterMetadata, as_int, parse_claims, string_member
-from easyssf.core.uris import is_loopback
+from easyssf.core.uris import for_message, has_user_information, is_loopback, reason_of
 
 from .authorizer import (
     Authorizer,
@@ -130,7 +130,9 @@ class ResponseTooLargeError(EasyssfError):
 
     def __str__(self) -> str:
         """Which response was larger than how many bytes."""
-        return f"The response of {self.url} is larger than the {self.max_size} bytes accepted"
+        # where it came from is at the error for whoever handles it: a URL of the transmitter
+        # may hold a token and is not named
+        return f"The response of the transmitter is larger than the {self.max_size} bytes accepted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,8 +198,13 @@ class UriPolicy:
         """
         parts = parse_absolute(issuer, "transmitter issuer")
         if parts.query or parts.fragment:
-            raise UriPolicyError(f"transmitter issuer must not have a query or fragment: {issuer}")
-        self._check_scheme(parts, issuer, "transmitter issuer")
+            raise UriPolicyError(f"transmitter issuer must not have a query or fragment: {for_message(issuer)}")
+        if has_user_information(issuer):
+            # nothing of SSF logs in with a password in a URL: an issuer names a transmitter
+            raise UriPolicyError(f"transmitter issuer must not have user information: {for_message(issuer)}")
+        # the issuer is of the configuration of the application: named, without what may be a
+        # secret
+        self._check_scheme(parts, issuer, "transmitter issuer", named=True)
         return parts
 
     def check_endpoint(self, url: str, description: str) -> None:
@@ -205,12 +212,16 @@ class UriPolicy:
         poll endpoint. ``description`` says what the endpoint is, for the message.
 
         Raises:
-            UriPolicyError: if the endpoint is not an absolute URL without fragment whose scheme
-                passes the policy.
+            UriPolicyError: if the endpoint is not an absolute URL without fragment and without
+                user information whose scheme passes the policy. The message says what is wrong
+                and does not name the URL: an endpoint the transmitter provides may hold a token.
         """
         parts = parse_absolute(url, description)
         if parts.fragment:
-            raise UriPolicyError(f"{description} must not have a fragment: {url}")
+            raise UriPolicyError(f"{description} must not have a fragment")
+        if has_user_information(url):
+            # a poll and the stream management are authorized with an access token
+            raise UriPolicyError(f"{description} must not have user information")
         self._check_scheme(parts, url, description)
 
     def check_redirect(self, target: str, original: str, followed: int = 0) -> None:
@@ -231,16 +242,14 @@ class UriPolicy:
         if followed >= MAX_REDIRECTS:
             raise UriPolicyError(f"the SSF transmitter redirected more than {MAX_REDIRECTS} times")
         if not self.same_origin(target, original):
-            raise UriPolicyError(
-                f"the SSF transmitter redirected {original} to another origin, {target}, which is not followed"
-            )
-        self.check_endpoint(target, "the redirect target of " + original)
+            raise UriPolicyError("the SSF transmitter redirected to another origin, which is not followed")
+        self.check_endpoint(target, "the redirect target")
 
-    def _check_scheme(self, parts: SplitResult, url: str, description: str) -> None:
+    def _check_scheme(self, parts: SplitResult, url: str, description: str, named: bool = False) -> None:
         scheme = parts.scheme.lower()
         if scheme == "https" or (scheme == "http" and (self.allow_insecure_http or self.is_loopback(url))):
             return
-        raise UriPolicyError(f"{description} must use https: {url}")
+        raise UriPolicyError(f"{description} must use https" + (f": {for_message(url)}" if named else ""))
 
 
 def parse_absolute(value: str, description: str) -> SplitResult:
@@ -251,10 +260,11 @@ def parse_absolute(value: str, description: str) -> SplitResult:
     """
     try:
         parts = urlsplit(value)
-    except ValueError as error:
-        raise UriPolicyError(f"{description} is not a valid URI: {value} ({error})") from error
+    except ValueError:
+        # what the parser says ends with the text as it is: not quoted, and no cause
+        raise UriPolicyError(f"{description} is not a valid URI") from None
     if not parts.scheme or not parts.netloc or not parts.hostname:
-        raise UriPolicyError(f"{description} must be an absolute URI with a host: {value}")
+        raise UriPolicyError(f"{description} must be an absolute URI with a host")
     return parts
 
 
@@ -375,10 +385,16 @@ class MetadataResolver:
                 try:
                     metadata = await self._fetch(url)
                 except Exception as error:
-                    self._log.debug("Could not resolve SSF transmitter metadata", extra={"url": url, "error": error})
-                    failures.append(f"{url}: {error}")
+                    self._log.debug(
+                        "Could not resolve SSF transmitter metadata",
+                        extra={"url": for_message(url), "error": reason_of(error)},
+                    )
+                    failures.append(f"{for_message(url)}: {reason_of(error)}")
                     continue
-                self._log.info("Resolved SSF transmitter metadata", extra={"transmitter": self._issuer, "url": url})
+                self._log.info(
+                    "Resolved SSF transmitter metadata",
+                    extra={"transmitter": self._issuer, "url": for_message(url)},
+                )
                 self._metadata = metadata
                 return metadata
             raise TransmitterUnavailableError(
@@ -398,13 +414,15 @@ class MetadataResolver:
         )
         try:
             claims = parse_claims(body)
-        except ValueError as error:
-            raise ValueError(f"the metadata is not JSON: {error}") from error
-        issuer = string_member(claims, "issuer")
-        if issuer != self._issuer:
-            raise ValueError(
-                f"SSF transmitter metadata issuer {issuer!r} does not match the configured transmitter issuer "
-                f"{self._issuer!r}"
+        except ValueError:
+            # what the parser says quotes what it stumbled over: text of the transmitter
+            raise TransmitterUnavailableError(None, "the metadata is not JSON") from None
+        if string_member(claims, "issuer") != self._issuer:
+            # the issuer the metadata claims is text of somebody else and is not quoted
+            raise TransmitterUnavailableError(
+                None,
+                "the issuer of the SSF transmitter metadata does not match the configured transmitter issuer "
+                + for_message(self._issuer),
             )
         metadata = TransmitterMetadata(self._issuer, string_member(claims, "jwks_uri") or None, claims)
         self._check_endpoints(metadata)
@@ -427,7 +445,8 @@ class MetadataResolver:
                 continue
             self._policy.check_endpoint(url, "SSF transmitter metadata " + name)
             if UriPolicy.is_insecure(url) and not UriPolicy.is_loopback(url):
-                insecure.append(f"{name} {url}")
+                # by what it is: the URL is one the transmitter provides
+                insecure.append(name)
         if insecure and self._policy.allow_insecure_http and not self._warned:
             self._warned = True
             self._log.warning(
@@ -990,7 +1009,7 @@ class ClientCredentialsTokenProvider:
             # RFC 6749, section 2.3.1: the id and secret are form-urlencoded before basic auth
             credentials = quote_plus(self._client_id) + ":" + quote_plus(self._client_secret)
             headers["Authorization"] = "Basic " + base64.b64encode(credentials.encode()).decode("ascii")
-        failure = f"could not obtain an access token for the SSF transmitter from {self._token_url}"
+        failure = f"could not obtain an access token for the SSF transmitter from {for_message(self._token_url)}"
         try:
             response = await send(
                 self._client,
@@ -1015,7 +1034,9 @@ class ClientCredentialsTokenProvider:
             raise TransmitterUnavailableError(error, failure) from error
         token = body.get("access_token")
         if not isinstance(token, str) or not token.strip():
-            raise TransmitterUnavailableError(None, f"the token response of {self._token_url} has no access_token")
+            raise TransmitterUnavailableError(
+                None, f"the token response of {for_message(self._token_url)} has no access_token"
+            )
         expires_in = as_int(body.get("expires_in"))
         if expires_in is None or expires_in <= 0:
             expires_in = 60
@@ -1030,23 +1051,23 @@ class ClientCredentialsTokenProvider:
             return self._assertion_signer.sign(audience, self._options.clock())
         except Exception as error:
             raise TransmitterUnavailableError(
-                error, f"could not sign the client assertion for the token endpoint {self._token_url}"
+                error, f"could not sign the client assertion for the token endpoint {for_message(self._token_url)}"
             ) from error
 
     async def _provided_client_assertion(self) -> str:
         if self._assertions is None:
             raise TransmitterUnavailableError(
-                None, f"there is no client assertion provider for the token endpoint {self._token_url}"
+                None, f"there is no client assertion provider for the token endpoint {for_message(self._token_url)}"
             )
         try:
             assertion = await self._assertions.client_assertion()
         except Exception as error:
             raise TransmitterUnavailableError(
-                error, f"could not obtain the client assertion for the token endpoint {self._token_url}"
+                error, f"could not obtain the client assertion for the token endpoint {for_message(self._token_url)}"
             ) from error
         if not isinstance(assertion, str) or not assertion.strip():
             raise TransmitterUnavailableError(
-                None, f"there is no client assertion for the token endpoint {self._token_url}"
+                None, f"there is no client assertion for the token endpoint {for_message(self._token_url)}"
             )
         return assertion.strip()
 

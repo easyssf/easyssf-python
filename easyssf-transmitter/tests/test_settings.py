@@ -3,7 +3,13 @@
 import pytest
 
 from easyssf.core import POLL_URI, PUSH_URI, DeliveryMethod, EventTypes, SpecVersion, TransmitterMetadata
-from easyssf.transmitter import TransmitterSettings, check_issuer, standard_push_endpoint_policy
+from easyssf.transmitter import (
+    EndpointRequest,
+    TransmitterSettings,
+    check_issuer,
+    standard_push_endpoint_policy,
+    validate_push_endpoint_patterns,
+)
 
 # what must be refused
 
@@ -124,3 +130,16 @@ def test_events_supported_are_resolved_and_the_audience_is_the_receiver_unless_s
     assert settings.audience_of("receiver") == ["receiver"]
     by_name = TransmitterSettings("https://idp.example", audience=lambda name: [f"https://{name}.example"])
     assert by_name.audience_of("app") == ["https://app.example"]
+
+
+def test_url_in_a_message_of_the_transmitter_has_no_query():
+    # a receiver may have put a token into the URL of a request (RFC 6750, section 2.3)
+    request = EndpointRequest(
+        "GET", "https://idp.example/t1/streams?access_token=s3cr3t", {"authorization": "Bearer s3cr3t"}, b"s3cr3t"
+    )
+    assert "s3cr3t" not in repr(request) and "s3cr3t" not in str(request)
+    assert "https://idp.example/t1/streams" in repr(request) and "authorization" in repr(request)
+    for pattern in ("https://receiver.example/push?token=s3cr3t*", "https://user:s3cr3t@receiver.example/push"):
+        with pytest.raises(ValueError) as refused:
+            validate_push_endpoint_patterns([pattern])
+        assert "s3cr3t" not in str(refused.value)

@@ -161,3 +161,32 @@ async def test_receiver_that_asks_to_wait_is_told_apart_from_one_that_fails():
     # a redirect is not followed: the endpoint is the one the receiver named
     assert (await pusher.push("https://app.example/moved", "", "a.b.c")).outcome is PushOutcome.FAILED
     assert (await pusher.push("https://app.example/push", "", "a.b.c")).outcome is PushOutcome.DELIVERED
+
+
+async def test_failed_push_keeps_no_text_of_the_receiver_or_of_the_http_client():
+    # the description of a refusal is text of the receiver and may quote the push endpoint with
+    # its query; so may the message of an HTTP client. Both end up with the entry of the outbox
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/refused":
+            return httpx.Response(400, json={"err": "invalid_key", "description": f"refused at {request.url}"})
+        if request.url.path == "/echo":
+            return httpx.Response(400, json={"err": "Bearer-s3cr3t", "description": "s3cr3t"})
+        if request.url.path == "/html":
+            return httpx.Response(502, text="<html>upstream https://app.example/html?token=s3cr3t</html>")
+        if request.url.path == "/unchecked":
+            raise RuntimeError(f"could not call {request.url}")
+        raise httpx.ConnectError(f"could not reach {request.url}")
+
+    pusher = HttpSetPusher(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    refused = await pusher.push("https://app.example/refused?token=s3cr3t", "Bearer s3cr3t", "a.b.c")
+    assert refused.outcome is PushOutcome.REFUSED and refused.error == "400 invalid_key"
+    # a code that is none of the known ones is not kept either
+    echo = await pusher.push("https://app.example/echo?token=s3cr3t", "", "a.b.c")
+    assert echo.outcome is PushOutcome.REFUSED and echo.error == "400 invalid_request"
+    html = await pusher.push("https://app.example/html?token=s3cr3t", "", "a.b.c")
+    assert html.outcome is PushOutcome.FAILED and html.error == "502"
+    # an exception of the HTTP client, also one that is no httpx.HTTPError, is a push that failed
+    unreachable = await pusher.push("https://app.example/down?token=s3cr3t", "", "a.b.c")
+    assert unreachable.outcome is PushOutcome.FAILED and unreachable.error == "httpx.ConnectError"
+    unchecked = await pusher.push("https://app.example/unchecked?token=s3cr3t", "", "a.b.c")
+    assert unchecked.outcome is PushOutcome.FAILED and unchecked.error == "RuntimeError"

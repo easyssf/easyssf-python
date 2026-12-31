@@ -115,7 +115,9 @@ async def test_refuses_stream_created_with_another_issuer():
     transmitter.set_stream_issuer("https://other.example")
     with pytest.raises(IssuerMismatchError) as raised:
         await stream_client(transmitter).create_stream(push_stream("CaepSessionRevoked"))
-    assert "https://other.example" in str(raised.value)
+    # what the transmitter returned is at the error and not in its message
+    assert "https://other.example" not in str(raised.value) and "another issuer" in str(raised.value)
+    assert raised.value.stream.issuer == "https://other.example"
     assert raised.value.expected_issuer == transmitter.issuer
 
 
@@ -128,7 +130,7 @@ async def test_registrar_deletes_stream_created_with_another_issuer_and_gives_up
     )
     await registrar.start()
     await eventually(lambda: registrar.state is StreamRegistrarState.FAILED, what="the registrar gave up")
-    assert "https://other.example" in registrar.last_error
+    assert "another issuer" in registrar.last_error and "other.example" not in registrar.last_error
     assert transmitter.streams == []
     assert stream.configuration is None
     await registrar.stop()
@@ -162,7 +164,7 @@ async def test_registrar_gives_up_on_existing_stream_with_another_issuer_without
         await registrar.start()
         await eventually(lambda r=registrar: r.state is StreamRegistrarState.FAILED, what="the registrar gave up")
         await registrar.stop()
-        assert "https://other.example" in registrar.last_error
+        assert "another issuer" in registrar.last_error and "other.example" not in registrar.last_error
         assert registrar.stream.stream_id == ""
         # the stream is not this registrar's to delete
         assert len(transmitter.streams) == 1
@@ -618,7 +620,9 @@ async def test_failed_call_does_not_report_the_body_of_the_transmitter_as_it_is(
     assert "s3cr3t" not in message and "authorization_header" not in message, (
         "the Authorization header of the push endpoint is in the message"
     )
-    assert "invalid_stream" in message and "The delivery with *** is not acceptable" in message
+    # neither the description, which is text of the transmitter, nor a code that is none
+    assert "not acceptable" not in message and "invalid_stream" not in message
+    assert message == "POST at the configuration endpoint of the transmitter failed with status 400"
     # a body that is no error document is left out
     async with httpx.AsyncClient(
         transport=Answering(transmitter, "", 502, lambda _: "<html>Bad Gateway</html>")
@@ -638,8 +642,9 @@ async def test_error_of_a_failed_call_is_the_code_and_description_of_oauth_too_a
         with pytest.raises(StreamError) as raised:
             await client.streams()
     message = str(raised.value)
-    assert "failed with status 403: access_denied, xxx" in message
-    assert message.endswith("...") and len(message) < 500 and "left out" not in message
+    # the error code if it is one that is known, and no description
+    assert message.endswith("failed with status 403: access_denied") and "xxx" not in message
+    assert "left out" not in message and transmitter.issuer not in message
 
 
 async def test_rejected_access_token_of_a_stream_call_is_not_sent_again_when_there_is_no_other():

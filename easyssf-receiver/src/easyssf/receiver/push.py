@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Final, Protocol, TypeAlias
 
 from easyssf.core import Claims, DeliveryMethod
+from easyssf.core.uris import reason_of
 
 from .errors import (
     ErrorCode,
@@ -289,7 +290,9 @@ class PushHandler:
                 return PushResponse.error(_HTTP_BAD_REQUEST, wrapped.code, wrapped.description)
             if TransmitterUnavailableError.of(error) is not None:
                 return PushResponse(_HTTP_UNAVAILABLE)
-            self._log.error("Processing the SET failed, asking the transmitter to deliver it again", exc_info=error)
+            self._log.error(
+                "Processing the SET failed, asking the transmitter to deliver it again: %s", reason_of(error)
+            )
             return PushResponse(_HTTP_INTERNAL_ERROR)
         return PushResponse(_HTTP_ACCEPTED)
 
