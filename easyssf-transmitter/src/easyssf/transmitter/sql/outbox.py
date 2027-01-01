@@ -277,14 +277,15 @@ class SqlOutboxStore:
         )
 
     async def claim(self, entry: OutboxEntry, token: str, until: datetime, now: datetime) -> bool:
-        """Claims a pending entry for the node with that token, unless another node holds it:
-        one ``UPDATE`` that one node wins."""
+        """Claims a pending entry for the node with that token, unless another node holds it or
+        it is not delivered the way it was read any more: one ``UPDATE`` that one node wins."""
         claimed = await self._operations.update(
-            f"UPDATE {self._table} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE DEDUP_KEY = ? AND STATUS = 'PENDING' "
-            "AND (CLAIM_TOKEN IS NULL OR CLAIM_TOKEN = ? OR CLAIMED_UNTIL <= ?)",
+            f"UPDATE {self._table} SET CLAIM_TOKEN = ?, CLAIMED_UNTIL = ? WHERE DEDUP_KEY = ? AND KIND = ? "
+            "AND STATUS = 'PENDING' AND (CLAIM_TOKEN IS NULL OR CLAIM_TOKEN = ? OR CLAIMED_UNTIL <= ?)",
             token,
             _millis(until),
             key(entry.issuer, entry.stream_id, entry.jti),
+            KIND_PUSH if entry.push else KIND_POLL,
             token,
             _millis(now),
         )

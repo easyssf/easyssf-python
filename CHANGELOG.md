@@ -331,7 +331,8 @@ All notable changes to this project are documented in this file. The format foll
   is not delivered a second time by a poll: a change of a stream leaves an entry a node holds
   to that node (`OutboxStore.change_delivery`, a new method of the protocol), and a poll gets
   no SET that waits to be pushed. If that push fails, the SET is handed over at once and no
-  attempt is counted.
+  attempt is counted. `OutboxStore.claim` takes an entry only while it is delivered the way it
+  was read.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

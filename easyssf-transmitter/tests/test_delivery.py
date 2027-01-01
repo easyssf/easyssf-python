@@ -672,6 +672,22 @@ async def test_failed_push_of_a_stream_that_cannot_be_read_afterwards_costs_no_a
     assert delivered is not None and delivered.status is EntryStatus.DELIVERED
 
 
+async def test_entry_is_claimed_only_while_it_is_delivered_the_way_it_was_read(fixture: Fixture):
+    # A node reads an entry to push, and before it claims it another node has the stream polled
+    # and the entry moved. The claim of the first would hold an entry that is to be fetched,
+    # which nothing moves while it is held: not when the stream is pushed to again either.
+    outbox, now = fixture.transmitter.outbox, fixture.clock()
+    lease = now + timedelta(minutes=5)
+    read = OutboxEntry(ISSUER, "s1", "a1", "e30.e30.sig", True, now)
+    await outbox.add(read)
+    assert await outbox.change_delivery(ISSUER, "s1", False, now) == 1
+    assert not await outbox.claim(read, "node-1", lease, now)
+    # nobody holds it: it goes back with its stream, and is claimed as what it is then
+    assert await outbox.change_delivery(ISSUER, "s1", True, now) == 1
+    assert [found.jti for found in await outbox.due(ISSUER, now)] == ["a1"]
+    assert await outbox.claim(read, "node-2", lease, now)
+
+
 async def test_entry_a_node_holds_keeps_its_way_of_delivery_when_its_stream_changes_until_the_claim_has_run_out(
     fixture: Fixture,
 ):

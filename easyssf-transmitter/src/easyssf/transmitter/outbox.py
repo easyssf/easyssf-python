@@ -168,8 +168,10 @@ class OutboxStore(Protocol):
 
     async def claim(self, entry: OutboxEntry, token: str, until: datetime, now: datetime) -> bool:
         """Claims a pending entry for the node with that token until the given time, unless
-        another node holds it: whether this node has it now, and pushes it. :meth:`save` ends
-        the claim."""
+        another node holds it or the entry is not delivered the way it was read any more
+        (``entry.push``): it may have gone the way of its stream since, and a node that pushes
+        would hold an entry that is to be fetched, which nothing moves while it is held.
+        Whether this node has it now, and pushes it. :meth:`save` ends the claim."""
         ...
 
     async def change_delivery(
@@ -256,10 +258,11 @@ class InMemoryOutbox:
         ]
 
     async def claim(self, entry: OutboxEntry, token: str, until: datetime, now: datetime) -> bool:
-        """Claims a pending entry unless another node holds it."""
+        """Claims a pending entry unless another node holds it or it is not delivered the way it
+        was read any more."""
         key = (entry.issuer, entry.stream_id, entry.jti)
         current = self._entries.get(key)
-        if current is None or current.status is not EntryStatus.PENDING:
+        if current is None or current.status is not EntryStatus.PENDING or current.push != entry.push:
             return False
         held = self._claims.get(key)
         if held is not None and held[0] != token and held[1] > now:
