@@ -42,6 +42,10 @@ All notable changes to this project are documented in this file. The format foll
   keeps the two apart now. `EventToken.idempotency_key` is unchanged and says what it cannot
   tell apart; a handler that takes SETs of several transmitters whose issuers it does not choose
   keys by `issuer` and `jti`.
+- `StreamConfiguration.satisfies` compares the `authorization_header` of a push delivery in
+  constant time, as the push endpoint does with the header of a request, and so does
+  `has_desired_authorization_header`. The receiver asks it whether the stream a transmitter
+  returned is the one it wants, with the header it expects. Found in the JavaScript port.
 
 ### Breaking changes
 

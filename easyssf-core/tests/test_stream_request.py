@@ -236,6 +236,25 @@ def test_stream_does_not_satisfy_a_request_that_differs():
     # the transmitter does not say which header it sends
     assert not stream.satisfies(StreamRequest.push(PUSH_ENDPOINT, "Bearer secret", ["CaepSessionRevoked"]))
     assert not StreamConfiguration({}).satisfies(StreamRequest.poll())
+    # or sends another one than the receiver asks for, of the same length or not
+    authorized = StreamConfiguration(
+        {
+            "delivery": {**PUSH, "authorization_header": "Bearer secret"},
+            "events_requested": [EventTypes.CAEP_SESSION_REVOKED],
+        }
+    )
+    for other in ("Bearer secreT", "Bearer secret2", "Bearer", "Bearer s\u00e9cret", "Bearer secre\ud800"):
+        assert not authorized.satisfies(StreamRequest.push(PUSH_ENDPOINT, other, ["CaepSessionRevoked"])), other
+    assert authorized.satisfies(StreamRequest.push(PUSH_ENDPOINT, "Bearer secret", ["CaepSessionRevoked"]))
+    # a header with a surrogate without its pair, which JSON can hold, is compared like any other
+    broken = StreamConfiguration(
+        {
+            "delivery": {**PUSH, "authorization_header": "Bearer secre\ud800"},
+            "events_requested": [EventTypes.CAEP_SESSION_REVOKED],
+        }
+    )
+    assert not broken.satisfies(StreamRequest.push(PUSH_ENDPOINT, "Bearer secret", ["CaepSessionRevoked"]))
+    assert broken.satisfies(StreamRequest.push(PUSH_ENDPOINT, "Bearer secre\ud800", ["CaepSessionRevoked"]))
 
 
 def test_stream_does_not_satisfy_a_request_with_other_additional_properties():

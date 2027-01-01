@@ -6,6 +6,7 @@ management API: a receiver builds a :class:`StreamRequest`, a transmitter reads 
 
 from __future__ import annotations
 
+import hmac
 import math
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
@@ -668,7 +669,10 @@ class StreamConfiguration:
         if requested is not None:
             if delivery is None or not requested.has_same_target_as(delivery):
                 return False
-            if requested.authorization_header and requested.authorization_header != delivery.authorization_header:
+            # a secret: compared without saying how much of it is the same by the time it takes
+            if requested.authorization_header and not _same_secret(
+                requested.authorization_header, delivery.authorization_header
+            ):
                 return False
             if not _holds(object_member(self._claims, "delivery") or {}, requested.additional_properties):
                 return False
@@ -705,6 +709,12 @@ class StreamConfiguration:
             f"StreamConfiguration(stream_id={self.stream_id!r}, issuer={self.issuer!r}, audience={self.audience!r}, "
             f"delivery={self.delivery!r}, events_delivered={self.events_delivered!r})"
         )
+
+
+def _same_secret(expected: str, actual: str) -> bool:
+    """Whether two secrets are the same, in a time that does not depend on where they differ. A
+    ``str`` out of JSON can hold a surrogate without its pair, which is encoded as it is."""
+    return hmac.compare_digest(expected.encode("utf-8", "surrogatepass"), actual.encode("utf-8", "surrogatepass"))
 
 
 def _holds(members: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:

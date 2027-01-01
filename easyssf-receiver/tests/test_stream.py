@@ -690,6 +690,9 @@ def test_registrar_takes_the_authorization_header_for_sent_only_when_the_transmi
 
     assert has_desired_authorization_header(stream("Bearer a"), stream("Bearer a"))
     assert not has_desired_authorization_header(stream("Bearer a"), stream("Bearer b"))
+    for other in ("Bearer ab", "Bearer", "Bearer \u00e9", "Bearer \ud800"):
+        assert not has_desired_authorization_header(stream("Bearer a"), stream(other)), other
+        assert not has_desired_authorization_header(stream(other), stream("Bearer a")), other
     assert not has_desired_authorization_header(stream(""), stream("Bearer b")), "kept to itself, or not set"
     assert has_desired_authorization_header(stream("Bearer a"), stream("")), "no header to expect"
     assert has_desired_authorization_header(configuration(StreamRequest.poll(["CaepSessionRevoked"])), stream(""))

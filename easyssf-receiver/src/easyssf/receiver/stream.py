@@ -984,7 +984,10 @@ def has_desired_authorization_header(stream: StreamConfiguration, desired: Strea
     again then, a header that was changed since the stream was created would otherwise never reach
     the transmitter and every push would be answered with 401."""
     want = _delivery_authorization_header(desired)
-    return want == "" or want == _delivery_authorization_header(stream)
+    # a secret: compared without saying how much of it is the same by the time it takes
+    return want == "" or secrets.compare_digest(
+        want.encode("utf-8", "surrogatepass"), _delivery_authorization_header(stream).encode("utf-8", "surrogatepass")
+    )
 
 
 def _delivery_authorization_header(stream: StreamConfiguration) -> str:
