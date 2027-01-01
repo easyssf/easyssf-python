@@ -279,8 +279,42 @@ private key signs and all are published, by their public part. A key id names on
 `transmitter.outbox_administration` is the outbox as an operator sees it: `counts(push)` by
 status, `dead_letters(push, limit)` with the cause and the error of the last attempt,
 `retry(push, ids)` to queue anew what was given up or delivered, with all its attempts, and
-`delete(push, ids)`. An entry is named by its stream and its `jti`. Who may call it is the
-application's to decide; the authorizer of the Java library is not ported.
+`delete(push, ids)`. An entry is named by its stream and its `jti`.
+
+`transmitter.stream_administration` is the streams as an operator sees them, of every receiver:
+`streams()` and `find(stream_id)`, `update_status(stream_id, state, reason)` which tells the
+receiver with a stream updated event and leaves a stream alone that has the status already,
+`delete_stream(stream_id)`, `send_verification(stream_id)` and `expire_inactive_streams()`. A
+stream holds what stands for the header of its pushes: leave it out of what people are shown.
+
+**Who may operate the transmitter** is asked of `Transmitter(authorizer=...)`, a function of a
+`TransmitterOperation` (`stream:read`, `stream:status`, `stream:delete`, `stream:verify`,
+`stream:expire`, `outbox:read`, `outbox:retry`, `outbox:delete`) and an `AuthorizationContext`
+(the issuer, and the receiver and the stream where the operation is about one). It returns, or
+raises `AccessDeniedError` or what the framework of the application raises; it may be a coroutine
+function. The caller is not handed over: the authorizer reads it from where the application keeps
+it, a context variable its middleware sets for instance.
+
+```python
+def authorizer(operation: TransmitterOperation, context: AuthorizationContext) -> None:
+    if operation.value not in current_user.get().permissions:
+        raise AccessDeniedError(operation)
+
+
+transmitter = Transmitter(settings, signer, authorizer=authorizer)
+await transmitter.stream_administration.update_status(stream_id, StreamState.PAUSED, "maintenance")
+
+with as_system():  # a job of the application itself: nobody is asked
+    await transmitter.outbox_administration.retry(True, ids)
+```
+
+The two administrations ask it before they do or return anything, and for one stream or entry
+also when there is none, so that whoever may not look does not learn whether it is there.
+Everything is allowed by default. It is not asked for what a receiver does with its own stream,
+nor for the methods of `Transmitter` itself (`set_status`, `verify_stream`, `remove_stream`,
+`expire_inactive_streams`), which are for the code of the application. `as_system()` holds for
+the task it is entered in and the tasks started inside it, as context variables are copied;
+Java's `asSystem` holds for the thread only.
 
 `Transmitter(metrics=...)` takes a `TransmitterMetrics` and tells it what was queued, what a
 stream did not get and why (`SuppressReason`), what became of every push with its duration, what

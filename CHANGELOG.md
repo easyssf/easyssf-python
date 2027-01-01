@@ -304,6 +304,14 @@ All notable changes to this project are documented in this file. The format foll
   (`client_credentials_only`, the `sub` is the client), and reads the client from `client_id`
   or `azp`. `IntrospectionAuthenticator` with `HttpTokenIntrospector` asks an authorization
   server about every token (RFC 7662), opaque ones included.
+- **Who may operate the transmitter is asked of an authorizer.** `Transmitter(authorizer=...)`
+  takes a function of a `TransmitterOperation` (`stream:delete`, `outbox:retry`, ...) and an
+  `AuthorizationContext`, which `Transmitter.outbox_administration` and the new
+  `Transmitter.stream_administration` ask before they do or return anything;
+  `AccessDeniedError`, and `as_system()` for what the application does itself. Everything is
+  allowed by default. `StreamAdministration` is the streams as an operator sees them: all of
+  them, `update_status`, `delete_stream`, `send_verification`, `expire_inactive_streams`;
+  `Transmitter.remove_stream` deletes a stream as the application decides.
 - The transmitter hands a SET that waits to be pushed for a stream that is polled by now over to
   the poll and no longer gives it up as orphaned: the stream was changed while the SET was being
   queued, so that the change did not see it. A hand-over that fails costs no attempt to push.

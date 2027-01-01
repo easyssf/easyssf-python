@@ -1,7 +1,7 @@
 """A minimal SSF transmitter, in memory. A proof of concept: built and tested with easyssf, and
 not published. See the README of the package for what it does and what it leaves out."""
 
-from .administration import EntryId, OutboxAdministration
+from .administration import EntryId, OutboxAdministration, StreamAdministration
 from .auth import (
     SCOPE_MANAGE,
     SCOPE_READ,
@@ -14,6 +14,14 @@ from .auth import (
     ReceiverAccess,
     ReceiverAuthenticator,
     any_of,
+)
+from .authorization import (
+    AccessDeniedError,
+    AuthorizationContext,
+    TransmitterAuthorizer,
+    TransmitterOperation,
+    allow_all,
+    as_system,
 )
 from .endpoints import MAX_REQUEST_SIZE, EndpointResponse, TransmitterEndpoints, transmitter_app
 from .keys import SigningKeys
@@ -78,7 +86,9 @@ __all__ = [
     "SCOPE_MANAGE",
     "SCOPE_READ",
     "SSE_WELL_KNOWN_PATH",
+    "AccessDeniedError",
     "AuthenticatedReceiver",
+    "AuthorizationContext",
     "AuthorizationServerKeys",
     "ClientAuthentication",
     "DeadLetterCause",
@@ -124,6 +134,7 @@ __all__ = [
     "SetPusher",
     "SigningKeys",
     "Stream",
+    "StreamAdministration",
     "StreamEventFilter",
     "StreamManagementError",
     "StreamStore",
@@ -133,13 +144,17 @@ __all__ = [
     "SuppressReason",
     "TokenIntrospector",
     "Transmitter",
+    "TransmitterAuthorizer",
     "TransmitterEndpoints",
     "TransmitterLock",
     "TransmitterMetrics",
     "TransmitterObservations",
+    "TransmitterOperation",
     "TransmitterSettings",
+    "allow_all",
     "any_of",
     "any_subject_matcher",
+    "as_system",
     "chain_event_mappers",
     "check_issuer",
     "is_of_the_client",

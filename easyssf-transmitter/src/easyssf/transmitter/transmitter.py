@@ -43,7 +43,8 @@ from easyssf.core import (
 from easyssf.core.signing import Signer
 from easyssf.core.uris import reason_of
 
-from .administration import OutboxAdministration
+from .administration import OutboxAdministration, StreamAdministration
+from .authorization import TransmitterAuthorizer
 from .keys import SigningKeys
 from .lock import LocalTransmitterLock, TransmitterLock, streams_lock_name
 from .mapping import (
@@ -162,6 +163,9 @@ class Transmitter:
             across the streams of a receiver are checked against streams nobody else is
             changing; a lock of this process by default, and one of the database with the stores
             of ``easyssf.transmitter.sql``.
+        authorizer: says whether whoever calls may do what the application operates the
+            transmitter with, :attr:`stream_administration` and :attr:`outbox_administration`;
+            everything is allowed by default.
         clock: tells the time.
     """
 
@@ -187,6 +191,7 @@ class Transmitter:
         metrics: TransmitterMetrics | None = None,
         observations: TransmitterObservations | None = None,
         lock: TransmitterLock | None = None,
+        authorizer: TransmitterAuthorizer | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._settings = settings
@@ -223,6 +228,7 @@ class Transmitter:
             observations if observations is not None else NoopTransmitterObservations()
         )
         self._lock: TransmitterLock = lock if lock is not None else _LOCAL_LOCK
+        self._authorizer = authorizer
         self._clock: Clock = clock if clock is not None else _now
         self._wake = asyncio.Event()
         # what was queued in a transaction that has not committed yet, by stream and jti: in a
@@ -274,7 +280,13 @@ class Transmitter:
     def outbox_administration(self) -> OutboxAdministration:
         """The outbox as whoever operates the transmitter sees it: what waits, what was given
         up, and the means to queue it anew or to remove it."""
-        return OutboxAdministration(self._outbox, self.issuer, self._wake_drainer, self._clock)
+        return OutboxAdministration(self._outbox, self.issuer, self._wake_drainer, self._clock, self._authorizer)
+
+    @property
+    def stream_administration(self) -> StreamAdministration:
+        """The streams as whoever operates the transmitter sees them: all of them, and the means
+        to pause, disable, enable, delete and verify one."""
+        return StreamAdministration(self, self._authorizer)
 
     @property
     def stream_store(self) -> StreamStore:
@@ -630,6 +642,20 @@ class Transmitter:
         await self._subjects.delete(self.issuer, stream.stream_id)
         await self._outbox.delete_stream(self.issuer, stream.stream_id)
 
+    async def remove_stream(self, stream_id: str) -> None:
+        """Deletes a stream as the application decides, with what waits for it and what its
+        receiver registered. The receiver is not told: there is no event for it, its next
+        request for the stream is answered with 404.
+
+        Raises:
+            LookupError: there is no such stream.
+        """
+        async with self._changing_streams():
+            stream = await self._streams.find(self.issuer, stream_id)
+            if stream is None:
+                raise LookupError(f"There is no stream {stream_id}")
+            await self._delete(stream)
+
     # -- status: section 8.1.2 -----------------------------------------------------------------------
 
     async def status(self, receiver: str, stream_id: str) -> StreamStatus:
@@ -653,7 +679,8 @@ class Transmitter:
 
     async def set_status(self, stream_id: str, state: StreamState, reason: str = "") -> StreamStatus:
         """Sets the status of a stream as the application decides, and tells its receiver with a
-        stream updated event (section 8.1.5), which goes out whatever the status is.
+        stream updated event (section 8.1.5), which goes out whatever the status is. A stream
+        that has the status already is left as it is, and no event is sent.
 
         Raises:
             LookupError: there is no such stream.
@@ -662,6 +689,8 @@ class Transmitter:
             stream = await self._streams.find(self.issuer, stream_id)
             if stream is None:
                 raise LookupError(f"There is no stream {stream_id}")
+            if stream.status == state.value:
+                return StreamStatus(stream.stream_id, stream.status, stream.reason)
             changed = await self._apply_status(stream, state.value, reason)
             await self._queue(
                 changed, StreamEvent.updated(state.value, reason or None), {"format": "opaque", "id": stream_id}
