@@ -304,6 +304,9 @@ All notable changes to this project are documented in this file. The format foll
   (`client_credentials_only`, the `sub` is the client), and reads the client from `client_id`
   or `azp`. `IntrospectionAuthenticator` with `HttpTokenIntrospector` asks an authorization
   server about every token (RFC 7662), opaque ones included.
+- The transmitter hands a SET that waits to be pushed for a stream that is polled by now over to
+  the poll and no longer gives it up as orphaned: the stream was changed while the SET was being
+  queued, so that the change did not see it. A hand-over that fails costs no attempt to push.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it

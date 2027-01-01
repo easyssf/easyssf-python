@@ -39,7 +39,7 @@ class DeadLetterCause(Enum):
     HANDLER = "handler"
     """The receiver refused the push (RFC 8935, section 2.3), or the push endpoint is not allowed."""
     ORPHANED = "orphaned"
-    """Its stream is gone or no longer delivered that way."""
+    """Its stream is gone."""
     PENDING_MAX_AGE = "pending_max_age"
     """Nobody fetched it for too long."""
     RECEIVER_ERROR = "receiver_error"

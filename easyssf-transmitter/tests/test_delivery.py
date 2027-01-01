@@ -5,9 +5,19 @@ import asyncio
 from datetime import timedelta
 from typing import Any
 
-from transmitter_support import ISSUER, PUSH_URL, Fixture, new_fixture
+from transmitter_support import EVENTS, ISSUER, OTHER_TOKEN, PUSH_URL, Fixture, new_fixture
 
-from easyssf.core import EventToken, EventTypes, GenericEvent, StreamEvent, StreamState, caep, parse_claims
+from easyssf.core import (
+    DeliveryMethod,
+    EventToken,
+    EventTypes,
+    GenericEvent,
+    StreamEvent,
+    StreamRequest,
+    StreamState,
+    caep,
+    parse_claims,
+)
 from easyssf.core.signing import SECEVENT_JWT_TYPE, Signer
 from easyssf.core.subjects import complex_subject, email, iss_sub, opaque
 from easyssf.testing import eventually, shared_key
@@ -21,6 +31,7 @@ from easyssf.transmitter import (
     PushResult,
     Transmitter,
     TransmitterSettings,
+    streams_lock_name,
 )
 
 ALICE = iss_sub("https://idp.example", "alice")
@@ -428,3 +439,120 @@ async def test_pusher_that_throws_is_a_push_that_failed_and_named_by_its_type(fi
     # tried again like any failed push, and nothing of the message is kept
     assert entry is not None and entry.status is EntryStatus.PENDING and entry.attempts == 1
     assert entry.last_error == "RuntimeError"
+
+
+# a stream that is polled by the time a SET for it is pushed
+
+
+async def test_set_queued_for_a_stream_that_is_polled_by_the_time_it_is_pushed_goes_to_the_poll(fixture: Fixture):
+    # A SET is published for a stream that is pushed to, and before it is in the outbox the
+    # receiver has its stream polled. The change does not see the SET, and the drainer comes to
+    # it. The SET is one of the stream all the same: it is to be had with a poll, not given up.
+    stream_id = await fixture.push_stream()
+    outbox = fixture.transmitter.outbox
+    add = outbox.add
+    change: list[dict[str, Any]] = [{"stream_id": stream_id, "delivery": {"method": DeliveryMethod.POLL.uri}}]
+
+    async def add_after_the_change(entry: OutboxEntry) -> bool:
+        if change:
+            # before the SET is there: what changes the stream does not see it
+            await fixture.json("PATCH", "/streams", change.pop())
+        return await add(entry)
+
+    outbox.add = add_after_the_change  # type: ignore[method-assign]
+    publication = await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    ((_, jti),) = publication.queued
+    queued = await outbox.find(ISSUER, stream_id, jti)
+    assert queued is not None and queued.push
+    await fixture.transmitter.drain()
+    assert fixture.pusher.pushed == []
+    assert await outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+    assert list((await fixture.poll(stream_id))["sets"]) == [jti]
+
+
+async def test_set_of_a_stream_that_is_polled_now_is_put_off_while_the_streams_are_changed(fixture: Fixture):
+    stream_id = await fixture.push_stream()
+    fixture.pusher.answer(PushOutcome.FAILED)
+    publication = await fixture.transmitter.publish(SESSION_REVOKED, ALICE)
+    ((_, jti),) = publication.queued
+    await fixture.transmitter.drain()
+    assert len(fixture.pusher.pushed) == 1
+    # the stream is polled without what waits for it being moved
+    streams = fixture.transmitter.stream_store
+    stream = await streams.find(ISSUER, stream_id)
+    assert stream is not None
+    await streams.save(stream.with_changes(request=StreamRequest.poll(stream.request.events_requested)))
+    lock, name = fixture.transmitter._lock, streams_lock_name(ISSUER)
+    assert await lock.try_acquire(name, "another node", timedelta(seconds=30))
+    try:
+        fixture.clock.advance(timedelta(minutes=1))
+        await fixture.transmitter.drain()
+        # somebody changes a stream: the SET is neither pushed nor given up, and looked at again
+        entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+        assert entry is not None and entry.push and entry.status is EntryStatus.PENDING
+        assert entry.next_attempt_at == fixture.clock() + timedelta(seconds=5)
+        assert entry.attempts == 1
+        # not looked at before its time
+        fixture.clock.advance(timedelta(seconds=4))
+        await fixture.transmitter.drain()
+        assert await fixture.transmitter.outbox.find(ISSUER, stream_id, jti) == entry
+    finally:
+        # the lock of a process is one for all its transmitters, the ones of the next test included
+        await lock.release(name, "another node")
+    fixture.clock.advance(timedelta(seconds=1))
+    await fixture.transmitter.drain()
+    assert len(fixture.pusher.pushed) == 1
+    moved = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    assert moved is not None and not moved.push and moved.next_attempt_at is None
+    assert await fixture.transmitter.outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+    assert list((await fixture.poll(stream_id))["sets"]) == [jti]
+    # the lock is given back
+    assert await lock.try_acquire(name, "another node", timedelta(seconds=30))
+    await lock.release(name, "another node")
+
+
+async def test_hand_over_that_fails_costs_no_attempt(fixture: Fixture):
+    # The hand-over may fail, a store that is away for a moment. That is no attempt to push: the
+    # SET would be given up without ever having been pushed to where its stream is now, and the
+    # SETs of the other streams would wait for the next tick.
+    stream_id = await fixture.push_stream()
+    fixture.pusher.answer(PushOutcome.FAILED)
+    ((_, jti),) = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued
+    await fixture.transmitter.drain()
+    streams, outbox = fixture.transmitter.stream_store, fixture.transmitter.outbox
+    stream = await streams.find(ISSUER, stream_id)
+    assert stream is not None
+    await streams.save(stream.with_changes(request=StreamRequest.poll(stream.request.events_requested)))
+    save = outbox.save
+    failing = [True]
+
+    async def save_when_the_store_is_back(entry: OutboxEntry) -> None:
+        if not entry.push and failing:
+            failing.clear()
+            raise RuntimeError("postgresql://db.internal/outbox is away")
+        await save(entry)
+
+    outbox.save = save_when_the_store_is_back  # type: ignore[method-assign]
+    fixture.clock.advance(timedelta(minutes=1))
+    delivery = {"method": DeliveryMethod.PUSH.uri, "endpoint_url": PUSH_URL}
+    other_id = str(
+        (await fixture.create({"delivery": delivery, "events_requested": EVENTS}, token=OTHER_TOKEN))["stream_id"]
+    )
+    later = dict((await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued)
+    other_jti = later[other_id]
+    pushed = len(fixture.pusher.pushed)
+    await fixture.transmitter.drain()
+    assert not failing
+    entry = await outbox.find(ISSUER, stream_id, jti)
+    assert entry is not None and entry.push and entry.status is EntryStatus.PENDING
+    assert entry.attempts == 1 and entry.next_attempt_at == fixture.clock() + timedelta(seconds=5)
+    assert "RuntimeError" in entry.last_error and "db.internal" not in entry.last_error
+    # the SET of the other stream went out with the same look
+    assert len(fixture.pusher.pushed) == pushed + 1
+    delivered = await outbox.find(ISSUER, other_id, other_jti)
+    assert delivered is not None and delivered.status is EntryStatus.DELIVERED
+    # and the lock of the streams is given back: the store is back, the SET goes to the poll
+    fixture.clock.advance(timedelta(seconds=5))
+    await fixture.transmitter.drain()
+    assert await outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+    assert list((await fixture.poll(stream_id))["sets"]) == [jti, later[stream_id]]

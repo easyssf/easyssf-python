@@ -78,6 +78,9 @@ _LOCK_WAIT: Final = timedelta(seconds=10)
 """How long a change of a stream waits for the lock of the streams before it is refused."""
 _LOCK_LEASE: Final = timedelta(seconds=30)
 """After how long the lock of the streams is free again, whatever became of its holder."""
+_HAND_OVER_DELAY: Final = timedelta(seconds=5)
+"""How long a SET of a stream that is polled by now is put off if it could not be handed over to the
+poll at once."""
 _LOCAL_LOCK: Final = LocalTransmitterLock()
 """The lock of this process: one for all transmitters, as they may share a store."""
 _MAX_POLL_READS: Final = 3
@@ -591,10 +594,7 @@ class Transmitter:
         await self._streams.save(changed)
         if stream.is_push != changed.is_push:
             # what waits was queued for the other way of delivery
-            for entry in await self._outbox.of_stream(
-                self.issuer, stream.stream_id, EntryStatus.PENDING, EntryStatus.HELD
-            ):
-                await self._outbox.save(entry.with_changes(push=changed.is_push, next_attempt_at=None))
+            await self._move_waiting(changed)
             self._after_commit(self._wake_drainer)
         return await self._configuration(changed)
 
@@ -985,6 +985,50 @@ class Transmitter:
             return False
         return True
 
+    async def _hand_over(self, entry: OutboxEntry, now: datetime) -> None:
+        """The drainer found a SET that waits to be pushed for a stream that is polled by now: the
+        stream was changed while the SET was being queued, so that the change did not see it. What
+        waits for the stream is put right as for any change of it, under the lock streams are
+        changed under and for the stream as it is then; the entry the drainer holds goes with the
+        others. If the lock is not to be had, somebody is changing a stream: the SET is put off
+        and looked at again. So it is if the hand-over fails, a store that is away for a moment:
+        that is no attempt to push and costs none, and the SETs of the other streams go out."""
+        reason = "the stream is polled now, the SET is handed over"
+        try:
+            await self._put_right_what_waits(entry.stream_id)
+        except Exception as error:
+            # by its type: the message of a store may name its database
+            reason = f"the stream is polled now, the SET could not be handed over: {type_name(error)}"
+        held = await self._outbox.find(self.issuer, entry.stream_id, entry.jti)
+        if held is not None and held.push and held.status is EntryStatus.PENDING:
+            # not moved: looked at again, and the claim on it ends
+            await self._outbox.save(
+                held.with_changes(
+                    next_attempt_at=now + _HAND_OVER_DELAY,
+                    last_error=reason,
+                )
+            )
+
+    async def _put_right_what_waits(self, stream_id: str) -> None:
+        name, holder = streams_lock_name(self.issuer), secrets.token_hex(16)
+        if not await self._lock.try_acquire(name, holder, _LOCK_LEASE):
+            return
+        try:
+            current = await self._streams.find(self.issuer, stream_id)
+            if current is None:
+                await self._outbox.delete_stream(self.issuer, stream_id)
+            else:
+                await self._move_waiting(current)
+                await self._reconcile(current)
+        finally:
+            await self._lock.release(name, holder)
+
+    async def _move_waiting(self, stream: Stream) -> None:
+        """What waits for a stream under the other delivery method goes the way of the stream."""
+        for entry in await self._outbox.of_stream(self.issuer, stream.stream_id, EntryStatus.PENDING, EntryStatus.HELD):
+            if entry.push != stream.is_push:
+                await self._outbox.save(entry.with_changes(push=stream.is_push, next_attempt_at=None))
+
     async def drain(self) -> int:
         """Pushes the SETs that are due, one per request and the SETs of one stream in the order
         they were queued, and records what became of each. After a failure the other SETs of that
@@ -1013,8 +1057,8 @@ class Transmitter:
                 assert stream is not None
                 delivery = stream.request.delivery
                 if not stream.is_push or delivery is None:
-                    self._metrics.pushed(self.issuer, entry.receiver, PushMetricOutcome.ORPHANED, timedelta(0))
-                    await self._give_up(entry, DeadLetterCause.ORPHANED, "the stream is no longer pushed to", now)
+                    # not given up: the SET is one of the stream, which is polled by now
+                    await self._hand_over(entry, now)
                     continue
                 # asked again right before every push: a URL that was allowed may not be any more
                 refusal = await self._push_refusal(delivery.endpoint_url, stream.receiver)

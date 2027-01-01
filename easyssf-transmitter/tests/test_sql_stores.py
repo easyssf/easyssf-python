@@ -314,6 +314,14 @@ async def test_entry_is_claimed_by_one_node_until_it_is_saved_or_the_lease_ends(
     # saved: the claim is over
     await other.save(queued.with_changes(attempts=1))
     assert await outbox.claim(queued, "node-1", lease + timedelta(minutes=5), lease)
+    # an entry a node holds goes with the others when its stream is delivered in another way,
+    # and is not that node's any more: the drainer relies on it when it hands a SET over to the poll
+    assert await outbox.claim(queued, "node-1", lease + timedelta(minutes=5), lease)
+    await other.save(queued.with_changes(push=False))
+    assert await outbox.due(ISSUER, lease) == [] and await other.due(ISSUER, lease + timedelta(hours=1)) == []
+    (polled,) = await outbox.of_stream(ISSUER, queued.stream_id, EntryStatus.PENDING)
+    assert not polled.push
+    await outbox.save(queued)
     # what is settled is claimed by nobody
     await outbox.save(queued.with_changes(status=EntryStatus.DELIVERED, settled_at=NOW))
     assert not await outbox.claim(queued, "node-1", lease, NOW) and not await outbox.claim(

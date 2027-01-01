@@ -222,7 +222,11 @@ runs when a SET is queued and every five seconds.
 | answers 429 or 503 with `Retry-After` | is put off until then; no attempt is counted |
 | fails in another way, or cannot be reached | is tried again after 1 s, 5 s, 30 s, 2 min, 10 min, 1 h, 6 h and 24 h, and given up after the ninth attempt, about 31 hours later |
 
-After a failure the other SETs of that stream are left for the next tick. A polled SET is handed
+After a failure the other SETs of that stream are left for the next tick. A SET that waits to be
+pushed for a stream that is polled by now (the receiver changed the delivery of its stream while
+the SET was being queued) is not given up: the drainer hands what waits for the stream over to
+the poll, under the lock streams are changed under, and looks again five seconds later if
+another node holds that lock or the hand-over failed, without counting an attempt. A polled SET is handed
 out until its receiver acknowledges it; one the receiver reports an error for (`setErrs`) is given
 up and not sent again; one nobody fetched is given up after a week. Delivery is at least once.
 

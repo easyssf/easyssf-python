@@ -49,7 +49,7 @@ class PushMetricOutcome:
     RETRY: Final = "retry"
     """The push failed and is tried again, unless it was the last attempt."""
     ORPHANED: Final = "orphaned"
-    """Nothing was sent: the stream of the SET is gone or no longer pushed to."""
+    """Nothing was sent: the stream of the SET is gone."""
     NOT_ALLOWED: Final = "not_allowed"
     """Nothing was sent: the transmitter does not push to the endpoint of the stream (any more),
     as its push endpoint policy says."""
