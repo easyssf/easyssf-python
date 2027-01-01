@@ -290,6 +290,29 @@ class SqlOutboxStore:
         )
         return claimed == 1
 
+    async def change_delivery(
+        self, issuer: str, stream_id: str, push: bool, now: datetime, *, held: bool = False
+    ) -> int:
+        """Makes what waits for a stream entries that are pushed or polled, with one ``UPDATE``;
+        what a node holds stays as it is unless ``held``. The statements ``outboxChangeKind``
+        and ``outboxHandOver`` of the Java library, which leave ``NEXT_ATTEMPT_AT`` as it is:
+        here what is moved is due at once."""
+        statement = (
+            f"UPDATE {self._table} SET KIND = ?, NEXT_ATTEMPT_AT = CREATED_AT, {_UNCLAIMED} "
+            "WHERE KIND = ? AND OWNER_KEY = ? AND STATUS IN (?, ?)"
+        )
+        arguments: list[Any] = [
+            KIND_PUSH if push else KIND_POLL,
+            KIND_POLL if push else KIND_PUSH,
+            key(issuer, stream_id),
+            _status(EntryStatus.PENDING),
+            _status(EntryStatus.HELD),
+        ]
+        if not held:
+            statement += " AND (CLAIM_TOKEN IS NULL OR CLAIMED_UNTIL <= ?)"
+            arguments.append(_millis(now))
+        return await self._operations.update(statement, *arguments)
+
     async def delete_stream(self, issuer: str, stream_id: str) -> int:
         """Drops the entries of a stream; how many there were."""
         return await self._operations.update(f"DELETE FROM {self._table} WHERE OWNER_KEY = ?", key(issuer, stream_id))

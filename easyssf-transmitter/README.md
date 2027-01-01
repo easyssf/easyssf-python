@@ -226,7 +226,11 @@ After a failure the other SETs of that stream are left for the next tick. A SET 
 pushed for a stream that is polled by now (the receiver changed the delivery of its stream while
 the SET was being queued) is not given up: the drainer hands what waits for the stream over to
 the poll, under the lock streams are changed under, and looks again five seconds later if
-another node holds that lock or the hand-over failed, without counting an attempt. A polled SET is handed
+another node holds that lock or the hand-over failed, without counting an attempt. A push that
+is under way when its stream becomes a polled one is finished first: if the receiver accepts the
+SET it is delivered and not offered to the poll as well, and if the push fails the SET is handed
+over with the next look at it. A poll gets the SETs that wait to be fetched, never one that
+waits to be pushed. A polled SET is handed
 out until its receiver acknowledges it; one the receiver reports an error for (`setErrs`) is given
 up and not sent again; one nobody fetched is given up after a week. Delivery is at least once.
 

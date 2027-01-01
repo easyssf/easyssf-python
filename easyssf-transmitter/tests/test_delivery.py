@@ -523,16 +523,16 @@ async def test_hand_over_that_fails_costs_no_attempt(fixture: Fixture):
     stream = await streams.find(ISSUER, stream_id)
     assert stream is not None
     await streams.save(stream.with_changes(request=StreamRequest.poll(stream.request.events_requested)))
-    save = outbox.save
+    move = outbox.change_delivery
     failing = [True]
 
-    async def save_when_the_store_is_back(entry: OutboxEntry) -> None:
-        if not entry.push and failing:
+    async def move_when_the_store_is_back(*arguments: Any, held: bool = False) -> int:
+        if held and failing:
             failing.clear()
             raise RuntimeError("postgresql://db.internal/outbox is away")
-        await save(entry)
+        return await move(*arguments, held=held)
 
-    outbox.save = save_when_the_store_is_back  # type: ignore[method-assign]
+    outbox.change_delivery = move_when_the_store_is_back  # type: ignore[method-assign]
     fixture.clock.advance(timedelta(minutes=1))
     delivery = {"method": DeliveryMethod.PUSH.uri, "endpoint_url": PUSH_URL}
     other_id = str(
@@ -556,3 +556,156 @@ async def test_hand_over_that_fails_costs_no_attempt(fixture: Fixture):
     await fixture.transmitter.drain()
     assert await outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
     assert list((await fixture.poll(stream_id))["sets"]) == [jti, later[stream_id]]
+
+
+# a stream that becomes a polled one while a SET for it is being pushed
+
+
+async def becomes_polled_during_the_push(fixture: Fixture, outcome: PushOutcome) -> tuple[str, str, list[Any]]:
+    """Publishes a SET for a pushed stream whose receiver has it polled while the push is under
+    way, and polls at once. Returns the stream, the ``jti`` and what that poll got."""
+    stream_id = await fixture.push_stream()
+    push = fixture.pusher.push
+    polled: list[Any] = []
+
+    async def push_while_the_stream_changes(*arguments: Any, **keywords: Any) -> PushResult:
+        change = {"stream_id": stream_id, "delivery": {"method": DeliveryMethod.POLL.uri}}
+        await fixture.json("PATCH", "/streams", change)
+        polled.append((await fixture.poll(stream_id))["sets"])
+        return await push(*arguments, **keywords)
+
+    fixture.pusher.push = push_while_the_stream_changes  # type: ignore[method-assign]
+    fixture.pusher.answer(outcome)
+    ((_, jti),) = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued
+    await fixture.transmitter.drain()
+    fixture.pusher.push = push  # type: ignore[method-assign]
+    return stream_id, jti, polled
+
+
+async def test_set_that_is_being_pushed_when_its_stream_becomes_polled_is_not_delivered_a_second_time(
+    fixture: Fixture,
+):
+    stream_id, jti, polled = await becomes_polled_during_the_push(fixture, PushOutcome.DELIVERED)
+    # the push is finished first: the SET is not offered to the poll while it is under way
+    assert polled == [{}]
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    assert entry is not None and entry.status is EntryStatus.DELIVERED
+    # nor afterwards: the receiver took it
+    assert (await fixture.poll(stream_id))["sets"] == {}
+    assert len(fixture.pusher.pushed) == 1
+
+
+async def test_set_whose_push_fails_after_its_stream_became_polled_is_handed_over_with_the_next_look(
+    fixture: Fixture,
+):
+    stream_id, jti, polled = await becomes_polled_during_the_push(fixture, PushOutcome.FAILED)
+    assert polled == [{}]
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    assert entry is not None and entry.push and entry.status is EntryStatus.PENDING and entry.attempts == 1
+    assert (await fixture.poll(stream_id))["sets"] == {}, "not the poll's before it is handed over"
+    fixture.clock.advance(timedelta(seconds=1))
+    await fixture.transmitter.drain()
+    # not pushed again, not given up: handed over
+    assert len(fixture.pusher.pushed) == 1
+    assert await fixture.transmitter.outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+    assert list((await fixture.poll(stream_id))["sets"]) == [jti]
+
+
+async def test_entry_a_node_holds_keeps_its_way_of_delivery_when_its_stream_changes_until_the_claim_has_run_out(
+    fixture: Fixture,
+):
+    outbox, now = fixture.transmitter.outbox, fixture.clock()
+    lease = now + timedelta(minutes=5)
+
+    def entry(jti: str, push: bool = True) -> OutboxEntry:
+        return OutboxEntry(ISSUER, "s1", jti, "e30.e30.sig", push, now)
+
+    for queued in (entry("a1"), entry("a2"), entry("other", push=False)):
+        await outbox.add(queued)
+    await outbox.add(OutboxEntry(ISSUER, "s2", "of-another-stream", "e30.e30.sig", True, now))
+    assert await outbox.claim(entry("a1"), "node-1", lease, now)
+    # a push may be under way for what a node holds: it stays as it is, and that node's
+    assert await outbox.change_delivery(ISSUER, "s1", False, now) == 1
+    assert {found.jti: found.push for found in await outbox.of_stream(ISSUER, "s1")} == {
+        "a1": True,
+        "a2": False,
+        "other": False,
+    }
+    assert not await outbox.claim(entry("a1"), "node-2", lease, now)
+    assert await outbox.change_delivery(ISSUER, "s1", False, now) == 0
+    # the node is gone, its claim run out: the entry goes with the others
+    assert await outbox.change_delivery(ISSUER, "s1", False, lease) == 1
+    assert [found.push for found in await outbox.of_stream(ISSUER, "s1")] == [False, False, False]
+    # and the other way round, which makes them due
+    assert await outbox.change_delivery(ISSUER, "s1", True, lease) == 3
+    assert [found.jti for found in await outbox.due(ISSUER, lease)] == ["a1", "a2", "other", "of-another-stream"]
+    # what is settled stays what it was
+    await outbox.save(entry("a2").with_changes(status=EntryStatus.DELIVERED, settled_at=now))
+    assert await outbox.change_delivery(ISSUER, "s1", False, lease) == 2
+    settled = await outbox.find(ISSUER, "s1", "a2")
+    assert settled is not None and settled.push
+
+
+async def test_entry_a_node_holds_is_handed_over_and_is_not_that_nodes_any_more(fixture: Fixture):
+    outbox, now = fixture.transmitter.outbox, fixture.clock()
+    lease = now + timedelta(minutes=5)
+    held = OutboxEntry(ISSUER, "s1", "a1", "e30.e30.sig", True, now)
+    await outbox.add(held)
+    assert await outbox.claim(held, "node-1", lease, now)
+    assert await outbox.change_delivery(ISSUER, "s1", False, now, held=True) == 1
+    moved = await outbox.find(ISSUER, "s1", "a1")
+    assert moved is not None and not moved.push and moved.status is EntryStatus.PENDING
+    assert await outbox.due(ISSUER, lease) == []
+    assert await outbox.change_delivery(ISSUER, "s1", False, now, held=True) == 0
+    # no node's: had it stayed pushed, another node could have it at once
+    assert await outbox.change_delivery(ISSUER, "s1", True, now) == 1
+    assert await outbox.claim(held, "node-2", lease, now)
+
+
+async def test_set_published_while_its_stream_becomes_polled_is_pushed_or_fetched_and_not_both(fixture: Fixture):
+    # One publishes for a pushed stream, and pushes at once, while the receiver has the stream
+    # polled, again and again. Whichever is first: the SET is pushed, or it is there to be
+    # fetched, and it is never given up or left where nobody delivers it. Not both.
+    stream_id = await fixture.push_stream()
+    push = fixture.pusher.push
+    pushed_to_push = {"method": DeliveryMethod.PUSH.uri, "endpoint_url": PUSH_URL}
+
+    async def push_that_takes_a_moment(*arguments: Any, **keywords: Any) -> PushResult:
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return await push(*arguments, **keywords)
+
+    fixture.pusher.push = push_that_takes_a_moment  # type: ignore[method-assign]
+    outcomes: set[str] = set()
+    for turn in range(24):
+
+        async def published(turn: int = turn) -> str:
+            # at another moment of the change of the stream with every turn
+            for _ in range(turn % 3 * 4):
+                await asyncio.sleep(0)
+            ((_, jti),) = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued
+            await fixture.transmitter.drain()
+            return jti
+
+        async def polled_from_now_on(turn: int = turn) -> None:
+            # at another moment of the publication with every turn
+            for _ in range(turn % 8):
+                await asyncio.sleep(0)
+            await fixture.json(
+                "PATCH", "/streams", {"stream_id": stream_id, "delivery": {"method": DeliveryMethod.POLL.uri}}
+            )
+
+        before = len(fixture.pusher.pushed)
+        jti, _ = await asyncio.gather(published(), polled_from_now_on())
+        # the next look of the drainer hands over what is left; a moment later, where the
+        # streams were being changed when it looked first
+        fixture.clock.advance(timedelta(seconds=5))
+        await fixture.transmitter.drain()
+        fetched = list((await fixture.poll(stream_id))["sets"])
+        pushes = len(fixture.pusher.pushed) - before
+        assert (pushes, fetched) in ((1, []), (0, [jti])), f"turn {turn}: pushed {pushes} times, fetched {fetched}"
+        outcomes.add("pushed" if pushes else "fetched")
+        assert await fixture.transmitter.outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+        await fixture.poll(stream_id, {"maxEvents": 0, "ack": fetched})
+        await fixture.json("PATCH", "/streams", {"stream_id": stream_id, "delivery": pushed_to_push})
+    assert outcomes == {"pushed", "fetched"}, "both orders were tried"

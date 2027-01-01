@@ -172,6 +172,18 @@ class OutboxStore(Protocol):
         the claim."""
         ...
 
+    async def change_delivery(
+        self, issuer: str, stream_id: str, push: bool, now: datetime, *, held: bool = False
+    ) -> int:
+        """Makes what waits for a stream, pending or held, entries that are pushed (``push``) or
+        polled: its stream is delivered in another way now. What is moved is due at once. An
+        entry a node holds (:meth:`claim`) stays as it is and that node's: a push that is under
+        way is noted when it is over, and the SET is not delivered a second time the other way.
+        With ``held`` the entries a node holds are moved as well and are no node's afterwards:
+        for the node that holds an entry and finds that it is not its to deliver. Returns how
+        many entries were moved."""
+        ...
+
     async def delete_stream(self, issuer: str, stream_id: str) -> int:
         """Drops the entries of a stream; how many there were."""
         ...
@@ -254,6 +266,25 @@ class InMemoryOutbox:
             return False
         self._claims[key] = (token, until)
         return True
+
+    async def change_delivery(
+        self, issuer: str, stream_id: str, push: bool, now: datetime, *, held: bool = False
+    ) -> int:
+        """Makes what waits for a stream entries that are pushed or polled; what a node holds
+        stays as it is unless ``held``."""
+        moved = 0
+        for key, entry in list(self._entries.items()):
+            if key[:2] != (issuer, stream_id) or entry.push == push:
+                continue
+            if entry.status not in (EntryStatus.PENDING, EntryStatus.HELD):
+                continue
+            claim = self._claims.get(key)
+            if not held and claim is not None and claim[1] > now:
+                continue
+            self._claims.pop(key, None)
+            self._entries[key] = entry.with_changes(push=push, next_attempt_at=None)
+            moved += 1
+        return moved
 
     async def delete_stream(self, issuer: str, stream_id: str) -> int:
         """Drops the entries of a stream; how many there were."""

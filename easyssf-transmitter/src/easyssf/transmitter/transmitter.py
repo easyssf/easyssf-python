@@ -1018,16 +1018,18 @@ class Transmitter:
             if current is None:
                 await self._outbox.delete_stream(self.issuer, stream_id)
             else:
-                await self._move_waiting(current)
+                # the entry this node holds as well: it is not its to deliver
+                await self._move_waiting(current, held=True)
                 await self._reconcile(current)
         finally:
             await self._lock.release(name, holder)
 
-    async def _move_waiting(self, stream: Stream) -> None:
-        """What waits for a stream under the other delivery method goes the way of the stream."""
-        for entry in await self._outbox.of_stream(self.issuer, stream.stream_id, EntryStatus.PENDING, EntryStatus.HELD):
-            if entry.push != stream.is_push:
-                await self._outbox.save(entry.with_changes(push=stream.is_push, next_attempt_at=None))
+    async def _move_waiting(self, stream: Stream, held: bool = False) -> None:
+        """What waits for a stream under the other delivery method goes the way of the stream.
+        An entry a node holds stays for a change of the stream, as a push may be under way for
+        it: it is moved with ``held``, by the node that found one of its own to be of a stream
+        that is not pushed to any more."""
+        await self._outbox.change_delivery(self.issuer, stream.stream_id, stream.is_push, self._clock(), held=held)
 
     async def drain(self) -> int:
         """Pushes the SETs that are due, one per request and the SETs of one stream in the order
@@ -1220,11 +1222,13 @@ class Transmitter:
 
     async def _waiting(self, stream_id: str) -> list[OutboxEntry]:
         """The SETs of a stream that wait to be fetched, without those of a transaction that has
-        not committed."""
+        not committed and without those that wait to be pushed: a push may be under way for one
+        of a stream that was pushed to until a moment ago, and the drainer hands over what is
+        left of them."""
         return [
             entry
             for entry in await self._outbox.of_stream(self.issuer, stream_id, EntryStatus.PENDING)
-            if (entry.stream_id, entry.jti) not in self._uncommitted
+            if not entry.push and (entry.stream_id, entry.jti) not in self._uncommitted
         ]
 
 

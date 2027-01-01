@@ -307,6 +307,10 @@ All notable changes to this project are documented in this file. The format foll
 - The transmitter hands a SET that waits to be pushed for a stream that is polled by now over to
   the poll and no longer gives it up as orphaned: the stream was changed while the SET was being
   queued, so that the change did not see it. A hand-over that fails costs no attempt to push.
+  A push that is under way when its stream becomes a polled one is finished first, and its SET
+  is not delivered a second time by a poll: a change of a stream leaves an entry a node holds
+  to that node (`OutboxStore.change_delivery`, a new method of the protocol), and a poll gets
+  no SET that waits to be pushed.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
