@@ -316,6 +316,9 @@ All notable changes to this project are documented in this file. The format foll
   receiver wants on its pushes away from the streams, in a vault for instance: a stream is kept
   with a reference, and the header is asked for right before a push. A SET is not pushed
   without it. `PlainSecretStore`, the default, keeps it with the stream as before.
+- `examples-transmitter/fastapi/wise-transmitter`: a trust domain authority on FastAPI that
+  publishes the events of the OpenID WISE profile (draft), the port of Java's
+  `example-wise-transmitter`.
 - Two streams of one receiver of the transmitter (`stream_per_delivery_method`) share the event
   types as in Java: a stream that is deleted leaves its event types to the other, and a stream
   that asks for an event type anew takes it from the other. Until now the other stream kept

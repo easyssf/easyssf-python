@@ -693,7 +693,8 @@ ported yet.
 
 [`examples-transmitter/`](examples-transmitter/README.md) holds an application on FastAPI that is
 a transmitter, with the experimental `easyssf-transmitter`: it publishes a CAEP session revoked
-event when a session ends, and a receiver manages its stream and is pushed to or polls.
+event when a session ends, and a receiver manages its stream and is pushed to or polls. A second
+one is a trust domain authority that publishes the events of the OpenID WISE profile (draft).
 
 ## Conformance
 
@@ -727,7 +728,7 @@ manual runs against a suite of your own.
 uv sync --all-packages                        # the workspace, every member, the dev tools
 uv run pytest                                 # everything, in-process, no network, no Docker
 uv run ruff check . && uv run ruff format --check .
-uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src
+uv run mypy easyssf-core/src easyssf-receiver/src easyssf-test/src easyssf-receiver-fastapi/src easyssf-receiver-sqlalchemy/src easyssf-transmitter/src conformance/src examples-receiver/fastapi/resource-server/src examples-transmitter/fastapi/transmitter/src examples-transmitter/fastapi/wise-transmitter/src
 ```
 
 See [AGENTS.md](AGENTS.md) for the layout, the porting rules and the conventions of the code.

@@ -19,6 +19,7 @@ members = [
     "easyssf-transmitter",
     "example-fastapi-resource-server",
     "example-fastapi-transmitter",
+    "example-fastapi-wise-transmitter",
 ]
 
 [[package]]
@@ -542,6 +543,7 @@ dependencies = [
     { name = "easyssf-transmitter" },
     { name = "example-fastapi-resource-server" },
     { name = "example-fastapi-transmitter" },
+    { name = "example-fastapi-wise-transmitter" },
 ]
 
 [package.dev-dependencies]
@@ -564,6 +566,7 @@ requires-dist = [
     { name = "easyssf-transmitter", editable = "easyssf-transmitter" },
     { name = "example-fastapi-resource-server", editable = "examples-receiver/fastapi/resource-server" },
     { name = "example-fastapi-transmitter", editable = "examples-transmitter/fastapi/transmitter" },
+    { name = "example-fastapi-wise-transmitter", editable = "examples-transmitter/fastapi/wise-transmitter" },
 ]
 
 [package.metadata.requires-dev]
@@ -780,6 +783,41 @@ dev = [{ name = "easyssf-test", editable = "easyssf-test" }]
 name = "example-fastapi-transmitter"
 version = "0.10.0.dev0"
 source = { editable = "examples-transmitter/fastapi/transmitter" }
+dependencies = [
+    { name = "easyssf-core", extra = ["signing"] },
+    { name = "easyssf-transmitter" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "joserfc" },
+    { name = "uvicorn" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "easyssf-receiver" },
+    { name = "easyssf-test" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "easyssf-core", extras = ["signing"], editable = "easyssf-core" },
+    { name = "easyssf-transmitter", editable = "easyssf-transmitter" },
+    { name = "fastapi", specifier = ">=0.115,<1" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "joserfc", specifier = ">=1.7,<2" },
+    { name = "uvicorn", specifier = ">=0.34" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "easyssf-receiver", editable = "easyssf-receiver" },
+    { name = "easyssf-test", editable = "easyssf-test" },
+]
+
+[[package]]
+name = "example-fastapi-wise-transmitter"
+version = "0.10.0.dev0"
+source = { editable = "examples-transmitter/fastapi/wise-transmitter" }
 dependencies = [
     { name = "easyssf-core", extra = ["signing"] },
     { name = "easyssf-transmitter" },
