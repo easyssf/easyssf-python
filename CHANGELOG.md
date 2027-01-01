@@ -312,6 +312,11 @@ All notable changes to this project are documented in this file. The format foll
   allowed by default. `StreamAdministration` is the streams as an operator sees them: all of
   them, `update_status`, `delete_stream`, `send_verification`, `expire_inactive_streams`;
   `Transmitter.remove_stream` deletes a stream as the application decides.
+- Two streams of one receiver of the transmitter (`stream_per_delivery_method`) share the event
+  types as in Java: a stream that is deleted leaves its event types to the other, and a stream
+  that asks for an event type anew takes it from the other. Until now the other stream kept
+  what it delivered when it was created. `Transmitter.set_status` leaves a stream alone that
+  has the status already, and sends no stream updated event then.
 - The transmitter hands a SET that waits to be pushed for a stream that is polled by now over to
   the poll and no longer gives it up as orphaned: the stream was changed while the SET was being
   queued, so that the change did not see it. A hand-over that fails costs no attempt to push.

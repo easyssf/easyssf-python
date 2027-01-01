@@ -322,3 +322,39 @@ async def test_metadata_and_keys_are_read_from_any_origin(fixture: Fixture):
         assert (await fixture.endpoints.handle(EndpointRequest("OPTIONS", url, {}))).status == 405
         without_method = {"origin": "https://console.example"}
         assert (await fixture.endpoints.handle(EndpointRequest("OPTIONS", url, without_method))).status == 405
+
+
+# two streams of one receiver share the event types
+
+
+async def test_stream_that_is_deleted_leaves_its_event_types_to_the_other_stream_of_its_receiver():
+    fixture = new_fixture(stream_per_delivery_method=True)
+    pushed = await fixture.create({"delivery": PUSH, "events_requested": ["CaepSessionRevoked"]})
+    polled = await fixture.create({"delivery": {"method": POLL_URI}})
+    assert polled["events_delivered"] == [EventTypes.CAEP_CREDENTIAL_CHANGE]
+    assert (await fixture.call("DELETE", f"/streams?stream_id={pushed['stream_id']}")).status == 204
+    # the one that is left asked for everything, and nobody else delivers it now
+    left = await fixture.json("GET", f"/streams?stream_id={polled['stream_id']}")
+    assert left["events_delivered"] == [EventTypes.CAEP_SESSION_REVOKED, EventTypes.CAEP_CREDENTIAL_CHANGE]
+
+
+async def test_stream_takes_the_event_types_it_asks_for_anew_from_the_other_stream_of_its_receiver():
+    fixture = new_fixture(stream_per_delivery_method=True)
+    pushed = await fixture.create({"delivery": PUSH, "events_requested": ["CaepSessionRevoked"]})
+    polled = await fixture.create({"delivery": {"method": POLL_URI}, "events_requested": EVENTS})
+    assert polled["events_delivered"] == [EventTypes.CAEP_CREDENTIAL_CHANGE]
+    # a change that asks for nothing new takes nothing: what the other delivers stays there
+    same = await fixture.json("PATCH", "/streams", {"stream_id": polled["stream_id"], "description": "same"})
+    assert same["events_delivered"] == [EventTypes.CAEP_CREDENTIAL_CHANGE]
+    # the pushed stream asks for the other event type as well, and gets it
+    changed = await fixture.json("PATCH", "/streams", {"stream_id": pushed["stream_id"], "events_requested": EVENTS})
+    assert changed["events_delivered"] == [EventTypes.CAEP_SESSION_REVOKED, EventTypes.CAEP_CREDENTIAL_CHANGE]
+    other = await fixture.json("GET", f"/streams?stream_id={polled['stream_id']}")
+    assert other["events_delivered"] == [], "no event type reaches the receiver twice"
+    # and gives back what it asks for no more
+    fewer = await fixture.json(
+        "PATCH", "/streams", {"stream_id": pushed["stream_id"], "events_requested": ["CaepCredentialChange"]}
+    )
+    assert fewer["events_delivered"] == [EventTypes.CAEP_CREDENTIAL_CHANGE]
+    other = await fixture.json("GET", f"/streams?stream_id={polled['stream_id']}")
+    assert other["events_delivered"] == [EventTypes.CAEP_SESSION_REVOKED]

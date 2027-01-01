@@ -597,13 +597,40 @@ class Transmitter:
         """The streams of a receiver (``GET`` without ``stream_id``)."""
         return [await self._configuration(stream) for stream in await self._streams.of_receiver(self.issuer, receiver)]
 
+    async def _wanted(self, receiver: str, request: StreamRequest) -> list[str]:
+        """The event types a stream would deliver if it were the only one of its receiver."""
+        supported = await self._events_supported(receiver)
+        requested = request.events_requested
+        return [event for event in (requested if requested is not None else supported) if event in supported]
+
     async def _changed(self, stream: Stream, request: StreamRequest) -> StreamConfiguration:
-        request = await self._checked(stream.receiver, request)
-        await self._check_one_stream(stream.receiver, request, stream.stream_id)
-        changed = stream.with_changes(
-            request=request, events_delivered=await self._delivered(stream.receiver, request, stream.stream_id)
-        )
+        receiver = stream.receiver
+        request = await self._checked(receiver, request)
+        await self._check_one_stream(receiver, request, stream.stream_id)
+        # the event types it asks for now and did not ask for before are the ones it takes
+        # from the other stream of its receiver
+        asked = set(request.events_requested or ()) - set(stream.request.events_requested or ())
+        delivered = await self._wanted(receiver, request)
+        others: list[Stream] = []
+        for other in await self._streams.of_receiver(self.issuer, receiver):
+            if other.stream_id == stream.stream_id:
+                continue
+            kept = [event for event in other.events_delivered if event not in asked]
+            delivered = [event for event in delivered if event not in kept]
+            # and what the other gets: what it asks for and this one does not deliver
+            now = tuple(event for event in await self._wanted(receiver, other.request) if event not in delivered)
+            if now != tuple(other.events_delivered):
+                others.append(other.with_changes(events_delivered=now))
+        changed = stream.with_changes(request=request, events_delivered=tuple(delivered))
         await self._streams.save(changed)
+        for other in others:
+            await self._streams.save(other)
+            _log.info(
+                "Stream %s of receiver %s delivers %d event type(s) now, after its other stream was changed",
+                other.stream_id,
+                receiver,
+                len(other.events_delivered),
+            )
         if stream.is_push != changed.is_push:
             # what waits was queued for the other way of delivery
             await self._move_waiting(changed)
@@ -641,6 +668,11 @@ class Transmitter:
         await self._streams.delete(self.issuer, stream.stream_id)
         await self._subjects.delete(self.issuer, stream.stream_id)
         await self._outbox.delete_stream(self.issuer, stream.stream_id)
+        # the other stream of the receiver gets the event types it asked for and left to this one
+        for other in await self._streams.of_receiver(self.issuer, stream.receiver):
+            alone = await self._delivered(stream.receiver, other.request, other.stream_id)
+            if alone != tuple(other.events_delivered):
+                await self._streams.save(other.with_changes(events_delivered=alone))
 
     async def remove_stream(self, stream_id: str) -> None:
         """Deletes a stream as the application decides, with what waits for it and what its
