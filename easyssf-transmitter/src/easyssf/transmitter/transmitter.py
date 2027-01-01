@@ -61,6 +61,7 @@ from .observations import NoopTransmitterObservations, QueuedSet, TransmitterObs
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
 from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher, type_name
 from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
+from .secret_store import PlainSecretStore, SecretContext, SecretStore
 from .settings import (
     DEFAULT_SUBJECTS_ALL,
     INACTIVITY_DELETE,
@@ -163,6 +164,9 @@ class Transmitter:
             across the streams of a receiver are checked against streams nobody else is
             changing; a lock of this process by default, and one of the database with the stores
             of ``easyssf.transmitter.sql``.
+        secret_store: where the ``Authorization`` header a receiver wants on its pushes is kept:
+            the stream has what stands for it, and the header is asked for right before a push.
+            With the stream, in clear text, by default.
         authorizer: says whether whoever calls may do what the application operates the
             transmitter with, :attr:`stream_administration` and :attr:`outbox_administration`;
             everything is allowed by default.
@@ -191,6 +195,7 @@ class Transmitter:
         metrics: TransmitterMetrics | None = None,
         observations: TransmitterObservations | None = None,
         lock: TransmitterLock | None = None,
+        secret_store: SecretStore | None = None,
         authorizer: TransmitterAuthorizer | None = None,
         clock: Clock | None = None,
     ) -> None:
@@ -228,6 +233,7 @@ class Transmitter:
             observations if observations is not None else NoopTransmitterObservations()
         )
         self._lock: TransmitterLock = lock if lock is not None else _LOCAL_LOCK
+        self._secrets: SecretStore = secret_store if secret_store is not None else PlainSecretStore()
         self._authorizer = authorizer
         self._clock: Clock = clock if clock is not None else _now
         self._wake = asyncio.Event()
@@ -552,17 +558,28 @@ class Transmitter:
             if registration is not None and registration.default_stream_status is not None:
                 status = registration.default_stream_status
             now = self._clock()
+            stream_id = secrets.token_urlsafe(16)
+            events_delivered = await self._delivered(receiver, request)
+            last_activity_at = now if await self._inactivity_timeout(receiver) is not None else None
+            # the stream is kept with what stands for the header of its pushes
+            secret_of = SecretContext(self.issuer, receiver, stream_id)
+            request, reference = await self._put_away(secret_of, request)
             stream = Stream(
                 issuer=self.issuer,
-                stream_id=secrets.token_urlsafe(16),
+                stream_id=stream_id,
                 receiver=receiver,
                 request=request,
-                events_delivered=await self._delivered(receiver, request),
+                events_delivered=events_delivered,
                 created_at=now,
                 status=status.value,
-                last_activity_at=now if await self._inactivity_timeout(receiver) is not None else None,
+                last_activity_at=last_activity_at,
             )
-            await self._streams.save(stream)
+            try:
+                await self._streams.save(stream)
+            except Exception:
+                # no stream, no secret
+                await self._forget(secret_of, reference)
+                raise
             verify = self._settings.verify_stream_after_creation
             if registration is not None and registration.verify_stream_after_creation is not None:
                 verify = registration.verify_stream_after_creation
@@ -597,32 +614,78 @@ class Transmitter:
         """The streams of a receiver (``GET`` without ``stream_id``)."""
         return [await self._configuration(stream) for stream in await self._streams.of_receiver(self.issuer, receiver)]
 
+    async def _put_away(self, context: SecretContext, request: StreamRequest) -> tuple[StreamRequest, str]:
+        """The request with what stands for the header of its pushes in the place of the header,
+        and that reference; the request as it is and ``""`` if it names no header."""
+        delivery = request.delivery
+        header = delivery.authorization_header if delivery is not None else ""
+        if delivery is None or not header:
+            return request, ""
+        reference = await self._secrets.store(context, header)
+        if not isinstance(reference, str) or not reference:
+            raise ValueError("a secret store must return a reference that is not empty")
+        kept = StreamRequest.as_sent(
+            delivery=delivery.with_authorization_header(reference),
+            events_requested=request.events_requested,
+            description=request.description,
+        )
+        return kept, reference
+
+    async def _forget(self, context: SecretContext, reference: str) -> None:
+        """Has a secret removed that no stream needs any more. That it could not be removed
+        changes nothing for the stream."""
+        if not reference:
+            return
+        try:
+            await self._secrets.delete(context, reference)
+        except Exception as error:
+            _log.warning(
+                "Could not remove the secret of stream %s of receiver %s: %s",
+                context.stream_id,
+                context.receiver,
+                type_name(error),
+            )
+
     async def _wanted(self, receiver: str, request: StreamRequest) -> list[str]:
         """The event types a stream would deliver if it were the only one of its receiver."""
         supported = await self._events_supported(receiver)
         requested = request.events_requested
         return [event for event in (requested if requested is not None else supported) if event in supported]
 
-    async def _changed(self, stream: Stream, request: StreamRequest) -> StreamConfiguration:
+    async def _changed(self, stream: Stream, request: StreamRequest, delivery_named: bool) -> StreamConfiguration:
         receiver = stream.receiver
         request = await self._checked(receiver, request)
         await self._check_one_stream(receiver, request, stream.stream_id)
-        # the event types it asks for now and did not ask for before are the ones it takes
-        # from the other stream of its receiver
-        asked = set(request.events_requested or ()) - set(stream.request.events_requested or ())
-        delivered = await self._wanted(receiver, request)
-        others: list[Stream] = []
-        for other in await self._streams.of_receiver(self.issuer, receiver):
-            if other.stream_id == stream.stream_id:
-                continue
-            kept = [event for event in other.events_delivered if event not in asked]
-            delivered = [event for event in delivered if event not in kept]
-            # and what the other gets: what it asks for and this one does not deliver
-            now = tuple(event for event in await self._wanted(receiver, other.request) if event not in delivered)
-            if now != tuple(other.events_delivered):
-                others.append(other.with_changes(events_delivered=now))
-        changed = stream.with_changes(request=request, events_delivered=tuple(delivered))
-        await self._streams.save(changed)
+        secret_of = SecretContext(self.issuer, receiver, stream.stream_id)
+        # a delivery the request names brings its header, or none; one that is kept is kept with
+        # what stands for its header
+        replaced = reference = ""
+        if delivery_named:
+            was = stream.request.delivery
+            replaced = was.authorization_header if was is not None else ""
+            request, reference = await self._put_away(secret_of, request)
+        try:
+            # the event types it asks for now and did not ask for before are the ones it takes
+            # from the other stream of its receiver
+            asked = set(request.events_requested or ()) - set(stream.request.events_requested or ())
+            delivered = await self._wanted(receiver, request)
+            others: list[Stream] = []
+            for other in await self._streams.of_receiver(self.issuer, receiver):
+                if other.stream_id == stream.stream_id:
+                    continue
+                kept = [event for event in other.events_delivered if event not in asked]
+                delivered = [event for event in delivered if event not in kept]
+                # and what the other gets: what it asks for and this one does not deliver
+                now = tuple(event for event in await self._wanted(receiver, other.request) if event not in delivered)
+                if now != tuple(other.events_delivered):
+                    others.append(other.with_changes(events_delivered=now))
+            changed = stream.with_changes(request=request, events_delivered=tuple(delivered))
+            await self._streams.save(changed)
+        except Exception:
+            # the stream stays as it was, with the secret it had
+            if reference != replaced:
+                await self._forget(secret_of, reference)
+            raise
         for other in others:
             await self._streams.save(other)
             _log.info(
@@ -631,6 +694,8 @@ class Transmitter:
                 receiver,
                 len(other.events_delivered),
             )
+        if replaced != reference:
+            await self._forget(secret_of, replaced)
         if stream.is_push != changed.is_push:
             # what waits was queued for the other way of delivery
             await self._move_waiting(changed)
@@ -650,14 +715,15 @@ class Transmitter:
         async with self._changing_streams():
             stream = await self._stream_of(receiver, body.get("stream_id"))
             await self._check_supplied(stream, body)
-            return await self._changed(stream, stream.request.merge(_parse(body)))
+            changes = _parse(body)
+            return await self._changed(stream, stream.request.merge(changes), changes.delivery is not None)
 
     async def replace_stream(self, receiver: str, body: Mapping[str, Any]) -> StreamConfiguration:
         """Replaces what the receiver asked of a stream (``PUT``, section 8.1.1.4)."""
         async with self._changing_streams():
             stream = await self._stream_of(receiver, body.get("stream_id"))
             await self._check_supplied(stream, body)
-            return await self._changed(stream, _parse(body))
+            return await self._changed(stream, _parse(body), True)
 
     async def delete_stream(self, receiver: str, stream_id: str) -> None:
         """Deletes a stream (``DELETE``, section 8.1.1.5) with what waits for it."""
@@ -673,6 +739,11 @@ class Transmitter:
             alone = await self._delivered(stream.receiver, other.request, other.stream_id)
             if alone != tuple(other.events_delivered):
                 await self._streams.save(other.with_changes(events_delivered=alone))
+        delivery = stream.request.delivery
+        await self._forget(
+            SecretContext(self.issuer, stream.receiver, stream.stream_id),
+            delivery.authorization_header if delivery is not None else "",
+        )
 
     async def remove_stream(self, stream_id: str) -> None:
         """Deletes a stream as the application decides, with what waits for it and what its
@@ -1193,6 +1264,20 @@ class Transmitter:
         """Pushes one SET, with the trace context among the headers of the request where the
         registration of the receiver says that its pushes carry it."""
         url, authorization = delivery.endpoint_url, delivery.authorization_header
+        if authorization:
+            # the stream has what stands for the header: the header is asked for right before
+            # the push. Where secrets are kept may be away for a moment; a SET is never pushed
+            # without the header its receiver asked for
+            secret_of = SecretContext(self.issuer, observed.receiver, entry.stream_id)
+            try:
+                resolved = await self._secrets.resolve(secret_of, authorization)
+            except Exception as error:
+                return PushResult(
+                    PushOutcome.FAILED, f"the authorization of the push could not be had: {type_name(error)}"
+                )
+            if not resolved:
+                return PushResult(PushOutcome.FAILED, "the authorization of the push could not be had: it is gone")
+            authorization = resolved
         registration = await self.receiver_registration(observed.receiver)
         if registration is not None and registration.trace_propagation:
             # agreed with this receiver: its pushes carry the trace of the transmitter

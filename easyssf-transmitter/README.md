@@ -26,7 +26,10 @@ What it does:
 - lets the application say who gets what: the subject as each receiver knows it, the payload a
   receiver gets, and whether a stream gets an event at all;
 - changes its signing key while SETs are on their way, tells metrics and a tracer what it does,
-  and shows whoever operates it what waits and what was given up;
+  and shows whoever operates it its streams, what waits and what was given up, after asking an
+  authorizer of the application whether the caller may;
+- keeps the header a receiver wants on its pushes where the application says, in a vault for
+  instance;
 - speaks the legacy profile of the drafts before SSF 1.0 to the receivers that need it.
 
 ## Using it
@@ -234,6 +237,16 @@ waits to be pushed. A polled SET is handed
 out until its receiver acknowledges it; one the receiver reports an error for (`setErrs`) is given
 up and not sent again; one nobody fetched is given up after a week. Delivery is at least once.
 
+**The `Authorization` header of the pushes** is a secret the transmitter has to send again and
+again, so it cannot keep a hash of it. By default it is kept with the stream, in clear text.
+`Transmitter(secret_store=...)` takes a `SecretStore` that keeps it elsewhere, in a vault for
+instance: `store(context, secret)` returns a reference the stream is kept with in its place,
+`resolve(context, reference)` is asked right before every push and for nothing else, and
+`delete(context, reference)` is told when the stream is deleted or got another header. A store
+that cannot put a secret away refuses the request of the receiver; one that cannot be asked, or
+has the secret no more, has the push tried again later, as a SET is never pushed without the
+header its receiver asked for; one that cannot remove a secret is logged.
+
 **Stream status** (SSF 1.0, section 8.1.2): a paused stream holds its events and delivers them
 when it is enabled again; a disabled stream drops what waits and what comes. Only the stream
 updated event, with which the transmitter tells a receiver of a status the application set
@@ -365,7 +378,8 @@ Streams and what waits for them survive a restart, and several nodes of an appli
 from one outbox: a node claims a SET before it pushes it, with one `UPDATE` only one node wins,
 and a claim a node left behind when it died ends after `OutboxSettings.claim_lease` (5 minutes).
 The same event published by two nodes under one idempotency key is one SET. The `Authorization`
-header of a push stream is in the table `EASYSSF_STREAM`: protect it like a secret.
+header of a push stream is in the table `EASYSSF_STREAM`: protect it like a secret, or keep it
+elsewhere with a `SecretStore`, see Delivery.
 
 The streams of a transmitter are changed under a lock, so that the rules that hold across the
 streams of a receiver are checked against streams no other node is changing: `SqlTransmitterLock`
@@ -418,9 +432,9 @@ occurrence one transaction id (RFC 8417, section 2.2).
   fragment. `transmitter_app` builds that URL from the path ASGI decoded, so a proof for a path
   with percent escapes does not fit there; `TransmitterEndpoints.handle` with the URL as it was
   sent does.
-- Not ported from the Java proof of concept: the authorizer of the operations an application
-  calls itself (administration of streams and of the outbox), a store for the secrets of push
-  streams, implementations of the metrics and the tracing, and its example for WISE.
+- Not ported from the Java proof of concept: implementations of the metrics and the tracing.
+  Java has them over Micrometer in the library; here an implementation over OpenTelemetry is a
+  distribution of its own, as for the receiver, and there is none yet.
 
 ## Tests
 

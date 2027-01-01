@@ -56,6 +56,7 @@ from .observations import NoopTransmitterObservations, PushObservation, QueuedSe
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
 from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher
 from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
+from .secret_store import PlainSecretStore, SecretContext, SecretStore
 from .settings import (
     DEFAULT_MAX_SET_SIZE,
     DEFAULT_SUBJECTS_ALL,
@@ -120,6 +121,7 @@ __all__ = [
     "OutboxEntry",
     "OutboxSettings",
     "OutboxStore",
+    "PlainSecretStore",
     "Publication",
     "PushEndpointPolicy",
     "PushMetricOutcome",
@@ -131,6 +133,8 @@ __all__ = [
     "ReceiverAuthenticator",
     "ReceiverRegistration",
     "ReceiverRegistrationStore",
+    "SecretContext",
+    "SecretStore",
     "SetPusher",
     "SigningKeys",
     "Stream",

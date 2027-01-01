@@ -312,6 +312,10 @@ All notable changes to this project are documented in this file. The format foll
   allowed by default. `StreamAdministration` is the streams as an operator sees them: all of
   them, `update_status`, `delete_stream`, `send_verification`, `expire_inactive_streams`;
   `Transmitter.remove_stream` deletes a stream as the application decides.
+- `Transmitter(secret_store=...)` takes a `SecretStore` that keeps the `Authorization` header a
+  receiver wants on its pushes away from the streams, in a vault for instance: a stream is kept
+  with a reference, and the header is asked for right before a push. A SET is not pushed
+  without it. `PlainSecretStore`, the default, keeps it with the stream as before.
 - Two streams of one receiver of the transmitter (`stream_per_delivery_method`) share the event
   types as in Java: a stream that is deleted leaves its event types to the other, and a stream
   that asks for an event type anew takes it from the other. Until now the other stream kept
