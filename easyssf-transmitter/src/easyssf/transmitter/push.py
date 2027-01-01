@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import Enum
@@ -46,9 +47,20 @@ class PushResult:
 class SetPusher(Protocol):
     """Pushes one SET."""
 
-    async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+    async def push(
+        self,
+        endpoint_url: str,
+        authorization_header: str,
+        encoded_set: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> PushResult:
         """Pushes the SET to the endpoint, with the ``Authorization`` header its receiver asked
-        for (``""`` for none). It does not raise for what the receiver or the network does."""
+        for (``""`` for none). It does not raise for what the receiver or the network does.
+
+        ``headers`` are further headers of the request: the trace context for a receiver whose
+        pushes carry it. The transmitter names them only when there are any, so a pusher that
+        was written without them works for every receiver that is not traced."""
         ...
 
 
@@ -65,9 +77,18 @@ class HttpSetPusher:
         self._client = client
         self._timeout = timeout.total_seconds()
 
-    async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+    async def push(
+        self,
+        endpoint_url: str,
+        authorization_header: str,
+        encoded_set: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+    ) -> PushResult:
         """Implements :class:`SetPusher`."""
-        headers = {"Content-Type": SECEVENT_MEDIA_TYPE, "Accept": "application/json"}
+        # what the request is, is not for a tracer to say: its headers come first
+        headers = {**(headers or {}), "Content-Type": SECEVENT_MEDIA_TYPE, "Accept": "application/json"}
+        headers = {name: value for name, value in headers.items() if name.lower() != "authorization"}
         if authorization_header:
             headers["Authorization"] = authorization_header
         try:

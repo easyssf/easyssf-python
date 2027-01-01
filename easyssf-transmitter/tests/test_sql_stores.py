@@ -376,7 +376,7 @@ async def test_same_event_published_by_two_nodes_under_one_key_is_one_set(operat
     assert len(await first.transmitter.outbox.of_stream(ISSUER, stream_id)) == 1
 
 
-def test_stores_are_the_four_of_a_transmitter(operations: Operations):
+def test_stores_are_the_four_of_a_transmitter_and_its_lock(operations: Operations):
     made = stores(operations, "MY_")
-    assert set(made) == {"streams", "subjects", "outbox", "registrations"}
+    assert set(made) == {"streams", "subjects", "outbox", "registrations", "lock"}
     assert transmitter_support.backend != "memory"

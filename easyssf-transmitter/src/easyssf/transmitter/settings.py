@@ -15,15 +15,17 @@ from datetime import timedelta
 from typing import Final
 from urllib.parse import SplitResult, urlsplit
 
-from easyssf.core import DeliveryMethod, SpecVersion, TransmitterMetadata, event_types
+from easyssf.core import Claims, DeliveryMethod, Profile, SpecVersion, TransmitterMetadata, event_types
 from easyssf.core.uris import for_message, is_loopback
 
 __all__ = [
+    "DEFAULT_MAX_SET_SIZE",
     "DEFAULT_SUBJECTS_ALL",
     "DEFAULT_SUBJECTS_NONE",
     "INACTIVITY_DELETE",
     "INACTIVITY_DISABLE",
     "INACTIVITY_PAUSE",
+    "SSE_WELL_KNOWN_PATH",
     "PushEndpointPolicy",
     "TransmitterSettings",
     "check_issuer",
@@ -37,6 +39,12 @@ DEFAULT_SUBJECTS_ALL: Final = "ALL"
 """A stream gets the events of all subjects but the ones its receiver removed (SSF 1.0, section 7.1)."""
 DEFAULT_SUBJECTS_NONE: Final = "NONE"
 """A stream gets the events of the subjects its receiver added."""
+SSE_WELL_KNOWN_PATH: Final = "/.well-known/sse-configuration"
+"""Where the legacy metadata is published, before the path of the issuer."""
+DEFAULT_MAX_SET_SIZE: Final = 65_535
+"""The largest SET a transmitter makes unless its settings say otherwise, in bytes: 64 KB less
+one, which is what the ``TEXT`` column of the outbox holds on MySQL and MariaDB, and well below
+what a receiver takes in a push."""
 INACTIVITY_PAUSE: Final = "pause"
 """The stream of a receiver that went quiet is paused."""
 INACTIVITY_DISABLE: Final = "disable"
@@ -260,6 +268,11 @@ class TransmitterSettings:
     easyssf has a constant for by default."""
     delivery_methods: Sequence[DeliveryMethod] = (DeliveryMethod.PUSH, DeliveryMethod.POLL)
     """The delivery methods offered."""
+    profiles: Sequence[Profile] = (Profile.SSF_1_0,)
+    """The versions of the protocol the transmitter speaks, SSF 1.0 by default. With
+    :attr:`~easyssf.core.Profile.SSE_CAEP` it publishes the legacy metadata as well
+    (:attr:`sse_metadata`), and the receivers that are registered with that profile get streams
+    and SETs of that shape."""
     default_subjects: str = DEFAULT_SUBJECTS_ALL
     """Which subjects a stream gets the events of: ``ALL`` but the ones its receiver removed, or
     ``NONE`` but the ones it added."""
@@ -273,6 +286,10 @@ class TransmitterSettings:
     The name of the receiver if ``None``."""
     max_poll_events: int = 100
     """The most SETs one poll response carries."""
+    max_set_size: int = DEFAULT_MAX_SET_SIZE
+    """How large a SET may be once it is signed (JWS compact serialization), in bytes. An event
+    that makes a larger one is refused when it is published. A larger value needs an outbox that
+    holds it, ``MEDIUMTEXT`` on MySQL and MariaDB, and receivers that take it."""
     min_verification_interval: timedelta = timedelta(seconds=60)
     """How often a receiver may ask for a verification of a stream; a request that comes sooner
     is answered with 429 and ``Retry-After``. Zero takes the limit away."""
@@ -302,10 +319,15 @@ class TransmitterSettings:
         check_issuer(self.issuer)
         if not self.delivery_methods:
             raise ValueError("a transmitter offers at least one delivery method")
+        if not self.profiles:
+            raise ValueError("a transmitter speaks at least one profile")
+        object.__setattr__(self, "profiles", tuple(dict.fromkeys(self.profiles)))
         if self.default_subjects not in (DEFAULT_SUBJECTS_ALL, DEFAULT_SUBJECTS_NONE):
             raise ValueError("default_subjects must be ALL or NONE")
         if self.inactivity_action not in (INACTIVITY_PAUSE, INACTIVITY_DISABLE, INACTIVITY_DELETE):
             raise ValueError("inactivity_action must be pause, disable or delete")
+        if self.max_set_size <= 0:
+            raise ValueError("max_set_size must be more than 0")
         object.__setattr__(self, "issuer", self.issuer.rstrip("/"))
         validate_push_endpoint_patterns(self.insecure_push_endpoint_urls)
         # an alias, a URI, or the name of an event family for all its event types
@@ -324,6 +346,34 @@ class TransmitterSettings:
         and the path of the issuer (SSF 1.0, section 7.2)."""
         parts = urlsplit(self.issuer)
         return f"{parts.scheme}://{parts.netloc}/.well-known/ssf-configuration{parts.path}"
+
+    @property
+    def sse_metadata_url(self) -> str:
+        """Where the legacy metadata is published by a transmitter that speaks the legacy
+        profile: ``/.well-known/sse-configuration`` between the host and the path of the
+        issuer."""
+        parts = urlsplit(self.issuer)
+        return f"{parts.scheme}://{parts.netloc}{SSE_WELL_KNOWN_PATH}{parts.path}"
+
+    @property
+    def speaks_legacy_profile(self) -> bool:
+        """Whether the transmitter has receivers of the drafts before SSF 1.0."""
+        return Profile.SSE_CAEP in self.profiles
+
+    @property
+    def sse_metadata(self) -> Claims | None:
+        """The transmitter metadata of the legacy profile, ``None`` for a transmitter that does
+        not speak it: the metadata of SSF 1.0 without what the drafts did not have, with the
+        same endpoints, so that a receiver of either profile calls the same transmitter. It
+        leaves out ``spec_version``, ``status_endpoint``, ``authorization_schemes`` and
+        ``default_subjects``, and names the delivery methods as the drafts did."""
+        if not self.speaks_legacy_profile:
+            return None
+        claims = dict(self.metadata.claims)
+        for member in ("spec_version", "status_endpoint", "authorization_schemes", "default_subjects"):
+            claims.pop(member, None)
+        claims["delivery_methods_supported"] = [method.legacy_uri for method in self.delivery_methods]
+        return claims
 
     def endpoint(self, path: str) -> str:
         """The URL of an endpoint below the issuer."""

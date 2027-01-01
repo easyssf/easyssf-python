@@ -8,7 +8,7 @@ delivered by the drainer of the transmitter, a polled one is fetched by its rece
 from __future__ import annotations
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -115,6 +115,9 @@ class OutboxEntry:
     """The name of the receiver its stream belonged to when it was queued."""
     event_type: str = ""
     """The event type of the SET, as URI."""
+    trace: Mapping[str, str] = field(default_factory=dict)
+    """What a tracer wanted kept with the SET when it was queued, to link its push to its
+    publication (``TransmitterObservations.queued``); the transmitter does not look into it."""
     sequence: int = field(default=0, compare=False)
     """The order it was queued in."""
 

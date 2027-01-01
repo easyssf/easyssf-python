@@ -14,7 +14,8 @@ import hashlib
 import inspect
 import logging
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -26,6 +27,7 @@ from easyssf.core import (
     DeliveryMethod,
     ErrorCode,
     Event,
+    Profile,
     StreamConfiguration,
     StreamDelivery,
     StreamEvent,
@@ -38,9 +40,23 @@ from easyssf.core import (
     new_jti,
     new_set,
 )
-from easyssf.core.signing import Signer, jwk_set
+from easyssf.core.signing import Signer
 from easyssf.core.uris import reason_of
 
+from .administration import OutboxAdministration
+from .keys import SigningKeys
+from .lock import LocalTransmitterLock, TransmitterLock, streams_lock_name
+from .mapping import (
+    EventMapper,
+    IdentitySubjectMapper,
+    MappingContext,
+    StreamEventFilter,
+    SubjectMapper,
+    SubjectMatcher,
+    matching_subjects,
+)
+from .metrics import NoopTransmitterMetrics, PushMetricOutcome, SuppressReason, TransmitterMetrics
+from .observations import NoopTransmitterObservations, QueuedSet, TransmitterObservations
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
 from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher, type_name
 from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
@@ -58,6 +74,12 @@ __all__ = ["Publication", "StreamManagementError", "Transmitter"]
 
 _log: Final = logging.getLogger("easyssf.transmitter")
 
+_LOCK_WAIT: Final = timedelta(seconds=10)
+"""How long a change of a stream waits for the lock of the streams before it is refused."""
+_LOCK_LEASE: Final = timedelta(seconds=30)
+"""After how long the lock of the streams is free again, whatever became of its holder."""
+_LOCAL_LOCK: Final = LocalTransmitterLock()
+"""The lock of this process: one for all transmitters, as they may share a store."""
 _MAX_POLL_READS: Final = 3
 """How often a poll reads again for the places that SETs of an earlier generation took."""
 
@@ -104,7 +126,8 @@ class Transmitter:
 
     Args:
         settings: its issuer and what follows from it.
-        signer: signs the SETs; its public key is the JWK Set.
+        signer: signs the SETs; its public key is the JWK Set. :class:`SigningKeys` for a key
+            that changes: it signs with one key and publishes others besides.
         http_client: pushes the SETs, a client of its own if ``None``, which :meth:`stop` closes.
         streams: the stream store, in memory by default; several transmitters may share one.
             The stores of ``easyssf.transmitter.sql`` keep all four in a database.
@@ -120,13 +143,29 @@ class Transmitter:
             transaction, at once by default.
         on_verification: called with the stream when its receiver asked for a verification and
             the event was queued; it may be a coroutine function.
+        subject_mapper: says how each receiver knows a subject: the ``sub_id`` of its SETs, and
+            the subject it names when it adds or removes one. Every receiver knows a subject as
+            the application does by default.
+        event_mapper: says what the payload of an event is for each receiver, the payload as
+            it was published by default.
+        event_filter: decides whether a stream gets an event about a subject at all; every
+            stream that delivers the type and follows the subject does by default.
+        subject_matcher: names the subjects that stand for the subject of an event besides
+            itself and the members of a complex subject, none by default.
+        metrics: is told what the transmitter does; nothing is recorded by default.
+        observations: lets a tracer follow an event from its publication to its push; nothing is
+            observed by default.
+        lock: what the streams of the transmitter are changed under, so that the rules that hold
+            across the streams of a receiver are checked against streams nobody else is
+            changing; a lock of this process by default, and one of the database with the stores
+            of ``easyssf.transmitter.sql``.
         clock: tells the time.
     """
 
     def __init__(
         self,
         settings: TransmitterSettings,
-        signer: Signer,
+        signer: Signer | SigningKeys,
         *,
         http_client: httpx.AsyncClient | None = None,
         streams: StreamStore | None = None,
@@ -138,10 +177,17 @@ class Transmitter:
         registrations: ReceiverRegistrationStore | None = None,
         after_commit: AfterCommit | None = None,
         on_verification: Callable[[Stream], Awaitable[None] | None] | None = None,
+        subject_mapper: SubjectMapper | None = None,
+        event_mapper: EventMapper | None = None,
+        event_filter: StreamEventFilter | None = None,
+        subject_matcher: SubjectMatcher | None = None,
+        metrics: TransmitterMetrics | None = None,
+        observations: TransmitterObservations | None = None,
+        lock: TransmitterLock | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._settings = settings
-        self._signer = signer
+        self._signer = signer if isinstance(signer, SigningKeys) else SigningKeys(signer)
         self._owned_client = httpx.AsyncClient() if http_client is None and pusher is None else None
         self._streams: StreamStore = streams if streams is not None else InMemoryStreamStore()
         self._subjects: SubjectStore = subjects if subjects is not None else InMemorySubjectStore()
@@ -165,6 +211,15 @@ class Transmitter:
         self._node = secrets.token_hex(16)
         self._after_commit: AfterCommit = after_commit if after_commit is not None else _at_once
         self._on_verification = on_verification
+        self._subject_mapper: SubjectMapper = subject_mapper if subject_mapper is not None else IdentitySubjectMapper()
+        self._event_mapper = event_mapper
+        self._event_filter = event_filter
+        self._subject_matcher = subject_matcher
+        self._metrics: TransmitterMetrics = metrics if metrics is not None else NoopTransmitterMetrics()
+        self._observations: TransmitterObservations = (
+            observations if observations is not None else NoopTransmitterObservations()
+        )
+        self._lock: TransmitterLock = lock if lock is not None else _LOCAL_LOCK
         self._clock: Clock = clock if clock is not None else _now
         self._wake = asyncio.Event()
         # what was queued in a transaction that has not committed yet, by stream and jti: in a
@@ -191,14 +246,32 @@ class Transmitter:
         return self._settings.metadata.claims
 
     @property
+    def sse_metadata(self) -> Claims | None:
+        """The transmitter metadata of the legacy profile, ``None`` for a transmitter that does
+        not speak it."""
+        return self._settings.sse_metadata
+
+    @property
     def jwks(self) -> Claims:
-        """The JWK Set with the public key the SETs are signed with."""
-        return jwk_set(self._signer)
+        """The JWK Set with the public key the SETs are signed with, and the keys that are
+        published besides."""
+        return self._signer.jwk_set()
+
+    @property
+    def signing_keys(self) -> SigningKeys:
+        """The keys of the transmitter, to change the key that signs."""
+        return self._signer
 
     @property
     def outbox(self) -> OutboxStore:
         """The outbox, for whoever operates the transmitter."""
         return self._outbox
+
+    @property
+    def outbox_administration(self) -> OutboxAdministration:
+        """The outbox as whoever operates the transmitter sees it: what waits, what was given
+        up, and the means to queue it anew or to remove it."""
+        return OutboxAdministration(self._outbox, self.issuer, self._wake_drainer, self._clock)
 
     @property
     def stream_store(self) -> StreamStore:
@@ -251,6 +324,7 @@ class Transmitter:
         if self._task is not None and not self._task.done():
             return
         await self.reconcile_streams()
+        self._metrics.transmitter_started(self.issuer, self._outbox)
         self._task = asyncio.create_task(self._run(), name=f"easyssf-transmitter-outbox-{self.issuer}")
 
     async def stop(self) -> None:
@@ -260,6 +334,7 @@ class Transmitter:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+            self._metrics.transmitter_stopped(self.issuer)
         if self._owned_client is not None:
             await self._owned_client.aclose()
 
@@ -287,6 +362,24 @@ class Transmitter:
         self._wake.set()
 
     # -- stream management: SSF 1.0, section 8.1.1 ---------------------------------------------------
+
+    @contextlib.asynccontextmanager
+    async def _changing_streams(self) -> AsyncIterator[None]:
+        """Holds the lock the streams of this transmitter are changed under, among the nodes of
+        the application. A change that does not get it in time is refused with 409: the receiver
+        tries again."""
+        name, holder = streams_lock_name(self.issuer), secrets.token_hex(16)
+        deadline = time.monotonic() + _LOCK_WAIT.total_seconds()
+        while not await self._lock.try_acquire(name, holder, _LOCK_LEASE):
+            if time.monotonic() >= deadline:
+                raise StreamManagementError(
+                    409, "conflict", "The streams of the transmitter are being changed, try again"
+                )
+            await asyncio.sleep(0.02)
+        try:
+            yield
+        finally:
+            await self._lock.release(name, holder)
 
     async def _configuration(self, stream: Stream) -> StreamConfiguration:
         delivery = stream.request.delivery
@@ -363,21 +456,39 @@ class Transmitter:
         offered = self._settings.delivery_methods
         if registration is not None and registration.delivery_methods is not None:
             offered = [offer for offer in offered if offer in registration.delivery_methods]
-        if method is None or method not in offered or delivery.has_legacy_method:
+        if method is None or method not in offered:
             raise StreamManagementError(
                 400, ErrorCode.INVALID_REQUEST, f"delivery.method {delivery.method} is not supported"
+            )
+        # the names of the drafts, for receivers of the drafts
+        if delivery.has_legacy_method and self._profile_of(registration) is not Profile.SSE_CAEP:
+            raise StreamManagementError(
+                400,
+                ErrorCode.INVALID_REQUEST,
+                "delivery.method must be one of " + ", ".join(offer.uri for offer in offered),
             )
         if method is DeliveryMethod.PUSH:
             refusal = await self._push_refusal(delivery.endpoint_url, receiver)
             if refusal:
                 raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, refusal)
         else:
-            # the poll endpoint is the transmitter's to say
-            delivery = StreamDelivery.poll()
+            # the poll endpoint is the transmitter's to say; the name the receiver used for the
+            # method is the name it gets back
+            delivery = StreamDelivery(delivery.method)
         # as sent: the name of an event family is no event type from a peer
         return StreamRequest.as_sent(
             delivery=delivery, events_requested=request.events_requested, description=request.description
         )
+
+    def _profile_of(self, registration: ReceiverRegistration | None) -> Profile:
+        """The profile a receiver is spoken to in: the one of its registration if the
+        transmitter speaks it. The registration of a receiver may say the drafts where the
+        transmitter does not speak them, one that is kept in a store and outlives a change of
+        the settings for instance; a transmitter of SSF 1.0 alone sends no SET without
+        ``sub_id``, whatever the registration says."""
+        if registration is not None and registration.profile in self._settings.profiles:
+            return registration.profile
+        return Profile.SSF_1_0
 
     async def _push_refusal(self, endpoint_url: str, receiver: str) -> str:
         """Why the transmitter does not push to the URL, ``""`` if it does: the policy, and the
@@ -418,35 +529,36 @@ class Transmitter:
             StreamManagementError: 400 for a request that cannot be taken, with the member that
                 is wrong; 409 if the receiver has a stream already.
         """
-        request = await self._checked(receiver, _parse(body))
-        await self._check_one_stream(receiver, request)
-        registration = await self.receiver_registration(receiver)
-        status = StreamState.ENABLED
-        if registration is not None and registration.default_stream_status is not None:
-            status = registration.default_stream_status
-        now = self._clock()
-        stream = Stream(
-            issuer=self.issuer,
-            stream_id=secrets.token_urlsafe(16),
-            receiver=receiver,
-            request=request,
-            events_delivered=await self._delivered(receiver, request),
-            created_at=now,
-            status=status.value,
-            last_activity_at=now if await self._inactivity_timeout(receiver) is not None else None,
-        )
-        await self._streams.save(stream)
-        verify = self._settings.verify_stream_after_creation
-        if registration is not None and registration.verify_stream_after_creation is not None:
-            verify = registration.verify_stream_after_creation
-        if verify and (status is not StreamState.DISABLED or await self._verifies_regardless(receiver)):
-            # nobody asked for it, so it has no state and does not count for the interval. A
-            # pushed stream gets it after a moment, so that it does not arrive before the answer
-            # that tells the receiver its stream
-            delay = self._settings.verify_stream_after_creation_delay if stream.is_push else timedelta(0)
-            await self._queue_verification(stream, None, not_before=now + delay if delay > timedelta(0) else None)
-            self._after_commit(self._wake_drainer)
-        return await self._configuration(stream)
+        async with self._changing_streams():
+            request = await self._checked(receiver, _parse(body))
+            await self._check_one_stream(receiver, request)
+            registration = await self.receiver_registration(receiver)
+            status = StreamState.ENABLED
+            if registration is not None and registration.default_stream_status is not None:
+                status = registration.default_stream_status
+            now = self._clock()
+            stream = Stream(
+                issuer=self.issuer,
+                stream_id=secrets.token_urlsafe(16),
+                receiver=receiver,
+                request=request,
+                events_delivered=await self._delivered(receiver, request),
+                created_at=now,
+                status=status.value,
+                last_activity_at=now if await self._inactivity_timeout(receiver) is not None else None,
+            )
+            await self._streams.save(stream)
+            verify = self._settings.verify_stream_after_creation
+            if registration is not None and registration.verify_stream_after_creation is not None:
+                verify = registration.verify_stream_after_creation
+            if verify and (status is not StreamState.DISABLED or await self._verifies_regardless(receiver)):
+                # nobody asked for it, so it has no state and does not count for the interval. A
+                # pushed stream gets it after a moment, so that it does not arrive before the answer
+                # that tells the receiver its stream
+                delay = self._settings.verify_stream_after_creation_delay if stream.is_push else timedelta(0)
+                await self._queue_verification(stream, None, not_before=now + delay if delay > timedelta(0) else None)
+                self._after_commit(self._wake_drainer)
+            return await self._configuration(stream)
 
     async def _verifies_regardless(self, receiver: str) -> bool:
         registration = await self.receiver_registration(receiver)
@@ -460,6 +572,7 @@ class Transmitter:
             regardless=await self._verifies_regardless(stream.receiver),
             not_before=not_before,
         )
+        self._metrics.verification_requested(self.issuer, stream.receiver)
 
     async def stream(self, receiver: str, stream_id: str) -> StreamConfiguration:
         """The configuration of a stream (``GET`` with ``stream_id``, section 8.1.1.2)."""
@@ -495,19 +608,22 @@ class Transmitter:
     async def update_stream(self, receiver: str, body: Mapping[str, Any]) -> StreamConfiguration:
         """Changes the members of a stream the request names (``PATCH``, section 8.1.1.3); the
         members the transmitter supplies have to match if they are named."""
-        stream = await self._stream_of(receiver, body.get("stream_id"))
-        await self._check_supplied(stream, body)
-        return await self._changed(stream, stream.request.merge(_parse(body)))
+        async with self._changing_streams():
+            stream = await self._stream_of(receiver, body.get("stream_id"))
+            await self._check_supplied(stream, body)
+            return await self._changed(stream, stream.request.merge(_parse(body)))
 
     async def replace_stream(self, receiver: str, body: Mapping[str, Any]) -> StreamConfiguration:
         """Replaces what the receiver asked of a stream (``PUT``, section 8.1.1.4)."""
-        stream = await self._stream_of(receiver, body.get("stream_id"))
-        await self._check_supplied(stream, body)
-        return await self._changed(stream, _parse(body))
+        async with self._changing_streams():
+            stream = await self._stream_of(receiver, body.get("stream_id"))
+            await self._check_supplied(stream, body)
+            return await self._changed(stream, _parse(body))
 
     async def delete_stream(self, receiver: str, stream_id: str) -> None:
         """Deletes a stream (``DELETE``, section 8.1.1.5) with what waits for it."""
-        await self._delete(await self._stream_of(receiver, stream_id))
+        async with self._changing_streams():
+            await self._delete(await self._stream_of(receiver, stream_id))
 
     async def _delete(self, stream: Stream) -> None:
         await self._streams.delete(self.issuer, stream.stream_id)
@@ -523,16 +639,17 @@ class Transmitter:
 
     async def update_status(self, receiver: str, body: Mapping[str, Any]) -> StreamStatus:
         """Sets the status of a stream as its receiver asks (section 8.1.2.2)."""
-        stream = await self._stream_of(receiver, body.get("stream_id"))
-        status, reason = body.get("status"), body.get("reason")
-        if not isinstance(status, str) or StreamState.of(status) is None:
-            raise StreamManagementError(
-                400, ErrorCode.INVALID_REQUEST, "status must be one of " + ", ".join(StreamState.names())
-            )
-        if reason is not None and not isinstance(reason, str):
-            raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "reason must be a string")
-        changed = await self._apply_status(stream, status, reason or "")
-        return StreamStatus(changed.stream_id, changed.status, changed.reason)
+        async with self._changing_streams():
+            stream = await self._stream_of(receiver, body.get("stream_id"))
+            status, reason = body.get("status"), body.get("reason")
+            if not isinstance(status, str) or StreamState.of(status) is None:
+                raise StreamManagementError(
+                    400, ErrorCode.INVALID_REQUEST, "status must be one of " + ", ".join(StreamState.names())
+                )
+            if reason is not None and not isinstance(reason, str):
+                raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "reason must be a string")
+            changed = await self._apply_status(stream, status, reason or "")
+            return StreamStatus(changed.stream_id, changed.status, changed.reason)
 
     async def set_status(self, stream_id: str, state: StreamState, reason: str = "") -> StreamStatus:
         """Sets the status of a stream as the application decides, and tells its receiver with a
@@ -541,15 +658,16 @@ class Transmitter:
         Raises:
             LookupError: there is no such stream.
         """
-        stream = await self._streams.find(self.issuer, stream_id)
-        if stream is None:
-            raise LookupError(f"There is no stream {stream_id}")
-        changed = await self._apply_status(stream, state.value, reason)
-        await self._queue(
-            changed, StreamEvent.updated(state.value, reason or None), {"format": "opaque", "id": stream_id}
-        )
-        self._after_commit(self._wake_drainer)
-        return StreamStatus(changed.stream_id, changed.status, changed.reason)
+        async with self._changing_streams():
+            stream = await self._streams.find(self.issuer, stream_id)
+            if stream is None:
+                raise LookupError(f"There is no stream {stream_id}")
+            changed = await self._apply_status(stream, state.value, reason)
+            await self._queue(
+                changed, StreamEvent.updated(state.value, reason or None), {"format": "opaque", "id": stream_id}
+            )
+            self._after_commit(self._wake_drainer)
+            return StreamStatus(changed.stream_id, changed.status, changed.reason)
 
     async def _apply_status(self, stream: Stream, status: str, reason: str) -> Stream:
         """The stream with the status, and what waits for it put right (section 8.1.2): a paused
@@ -599,7 +717,16 @@ class Transmitter:
         subject = body.get("subject")
         if not isinstance(subject, dict) or not isinstance(subject.get("format"), str):
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "subject must be a subject identifier")
-        return stream, subject
+        # the subject the application publishes events about, for the one the receiver names: the
+        # streams are asked with that one when an event comes
+        context = MappingContext(
+            stream, "", None, await self.receiver_registration(stream.receiver), self._subject_mapper
+        )
+        own = self._subject_mapper.from_receiver(context, subject)
+        if not own:
+            # a subject the receiver has no business with is not found (section 8.1.3.2)
+            raise StreamManagementError(404, "not_found", "There is no such subject")
+        return stream, own
 
     async def add_subject(self, receiver: str, body: Mapping[str, Any]) -> None:
         """Adds a subject to a stream (section 8.1.3.2). ``verified`` is ignored."""
@@ -614,11 +741,12 @@ class Transmitter:
     async def _wants(self, stream: Stream, subject: Claims) -> bool:
         """Whether a stream gets the events of a subject: with ``default_subjects`` ``ALL`` all
         but the ones its receiver removed, with ``NONE`` the ones it added (section 7.1). A
-        registration counts when it is the subject of the event or one of the members of a
-        complex subject."""
-        keys = {subject_key(subject)}
-        if subject.get("format") == "complex":
-            keys.update(subject_key(member) for name, member in subject.items() if isinstance(member, dict) and name)
+        registration counts when it is the subject of the event, one or some of the members of
+        a complex subject (section 8.1.3.1), or what the subject matcher of the application
+        says stands for the subject."""
+        keys = {subject_key(matching) for matching in matching_subjects(subject)}
+        if self._subject_matcher is not None:
+            keys.update(subject_key(named) for named in self._subject_matcher(subject) or ())
         if self._settings.default_subjects == DEFAULT_SUBJECTS_ALL:
             return not await self._subjects.has_removed(self.issuer, stream.stream_id, keys)
         return await self._subjects.has_added(self.issuer, stream.stream_id, keys)
@@ -634,26 +762,29 @@ class Transmitter:
             StreamManagementError: 429 with how long to wait if the receiver asked less than
                 ``min_verification_interval`` ago.
         """
-        stream = await self._stream_of(receiver, body.get("stream_id"))
-        state = body.get("state")
-        if state is not None and not isinstance(state, str):
-            raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "state must be a string")
-        if stream.state is StreamState.DISABLED and not await self._verifies_regardless(receiver):
-            return
-        now = self._clock()
-        interval = await self._min_verification_interval(receiver)
-        last = stream.last_verification_at
-        if interval > timedelta(0) and last is not None and now - last < interval:
-            raise StreamManagementError(
-                429,
-                "too_many_requests",
-                "A verification was asked for less than min_verification_interval ago",
-                retry_after=interval - (now - last),
-            )
-        stream = stream.with_changes(last_verification_at=now)
-        await self._streams.save(stream)
-        await self._queue_verification(stream, state)
-        self._after_commit(self._wake_drainer)
+        async with self._changing_streams():
+            stream = await self._stream_of(receiver, body.get("stream_id"))
+            state = body.get("state")
+            if state is not None and not isinstance(state, str):
+                raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "state must be a string")
+            if stream.state is StreamState.DISABLED and not await self._verifies_regardless(receiver):
+                return
+            now = self._clock()
+            interval = await self._min_verification_interval(receiver)
+            last = stream.last_verification_at
+            if interval > timedelta(0) and last is not None and now - last < interval:
+                self._metrics.verification_refused(self.issuer, receiver)
+                raise StreamManagementError(
+                    429,
+                    "too_many_requests",
+                    "A verification was asked for less than min_verification_interval ago",
+                    retry_after=interval - (now - last),
+                )
+            stream = stream.with_changes(last_verification_at=now)
+            await self._streams.save(stream)
+            await self._queue_verification(stream, state)
+            self._after_commit(self._wake_drainer)
+        # not under the lock: what is told may change a stream itself
         if self._on_verification is not None:
             told = self._on_verification(stream)
             if inspect.isawaitable(told):
@@ -700,31 +831,60 @@ class Transmitter:
         """
         if not isinstance(subject, dict) or not subject:
             raise ValueError("the subject of an event must be a subject identifier")
-        txn = txn or new_jti()
-        queued: list[tuple[str, str]] = []
-        duplicates: list[str] = []
-        for stream in await self._streams.all(self.issuer):
-            if event.event_type not in stream.events_delivered or stream.state is StreamState.DISABLED:
-                continue
-            if not await self._wants(stream, subject):
-                continue
-            jti = _jti_of(idempotency_key, event.event_type, stream.stream_id) if idempotency_key else new_jti()
-            if idempotency_key and await self._outbox.has(self.issuer, stream.stream_id, jti):
-                duplicates.append(stream.stream_id)
-                continue
-            if await self._queue(stream, event, subject, jti=jti, txn=txn):
-                queued.append((stream.stream_id, jti))
-            else:
-                duplicates.append(stream.stream_id)
-        if queued:
-            self._uncommitted.update(queued)
+        with self._observations.publish(self.issuer, event.event_type):
+            txn = txn or new_jti()
+            queued: list[tuple[str, str]] = []
+            duplicates: list[str] = []
+            payload = dict(event.payload)
+            for stream in await self._streams.all(self.issuer):
+                suppressed = ""
+                if stream.state is StreamState.DISABLED:
+                    suppressed = SuppressReason.STREAM_DISABLED
+                elif event.event_type not in stream.events_delivered:
+                    suppressed = SuppressReason.EVENT_NOT_REQUESTED
+                elif not await self._wants(stream, subject):
+                    suppressed = SuppressReason.SUBJECT
+                elif self._event_filter is not None and not self._event_filter(stream, event.event_type, subject):
+                    suppressed = SuppressReason.FILTER
+                if suppressed:
+                    self._metrics.event_suppressed(self.issuer, stream.receiver, suppressed)
+                    continue
+                context = MappingContext(
+                    stream,
+                    event.event_type,
+                    subject,
+                    await self.receiver_registration(stream.receiver),
+                    self._subject_mapper,
+                )
+                # the subject as this receiver knows it
+                subject_id = self._subject_mapper.to_receiver(context, subject)
+                if not subject_id:
+                    self._metrics.event_suppressed(self.issuer, stream.receiver, SuppressReason.SUBJECT)
+                    continue
+                # and what the event says besides, as this receiver gets it
+                mapped = payload if self._event_mapper is None else self._event_mapper(context, payload)
+                if mapped is None:
+                    self._metrics.event_suppressed(self.issuer, stream.receiver, SuppressReason.FILTER)
+                    continue
+                jti = _jti_of(idempotency_key, event.event_type, stream.stream_id) if idempotency_key else new_jti()
+                if idempotency_key and await self._outbox.has(self.issuer, stream.stream_id, jti):
+                    # the SET it was the first time: nothing to sign, and no second event
+                    self._metrics.event_suppressed(self.issuer, stream.receiver, SuppressReason.DUPLICATE)
+                    duplicates.append(stream.stream_id)
+                    continue
+                if await self._queue(stream, event, subject_id, jti=jti, txn=txn, payload=mapped):
+                    queued.append((stream.stream_id, jti))
+                else:
+                    duplicates.append(stream.stream_id)
+            if queued:
+                self._uncommitted.update(queued)
 
-            def committed() -> None:
-                self._uncommitted.difference_update(queued)
-                self._wake_drainer()
+                def committed() -> None:
+                    self._uncommitted.difference_update(queued)
+                    self._wake_drainer()
 
-            self._after_commit(committed)
-        return Publication(txn, tuple(queued), tuple(duplicates))
+                self._after_commit(committed)
+            return Publication(txn, tuple(queued), tuple(duplicates))
 
     async def _queue(
         self,
@@ -736,38 +896,62 @@ class Transmitter:
         txn: str = "",
         regardless: bool = False,
         not_before: datetime | None = None,
+        payload: Claims | None = None,
     ) -> bool:
         # the stream updated event goes out whatever the status is, and so does a verification
         # event where the registration of the receiver says so
         about_stream = regardless or (isinstance(event, StreamEvent) and event.is_updated)
+        members = dict(event.payload if payload is None else payload)
         builder = (
             new_set(self.issuer)
             .jti(jti or new_jti())
             .issued_at(self._clock())
             .audience(*await self._audience(stream.receiver))
-            .subject(subject)
-            .event(event.event_type, dict(event.payload))
         )
-        # SSF 1.0, section 4.1.9: a transmitter should set txn, also on the events about a stream
-        builder.txn(txn or new_jti())
-        claims = builder.claims()
+        if self._profile_of(await self.receiver_registration(stream.receiver)) is Profile.SSE_CAEP:
+            # the SET of the drafts before SSF 1.0: no sub_id and no txn, and the subject in the
+            # event
+            members["subject"] = _sse_subject(subject)
+        else:
+            # SSF 1.0, section 4.1.9: a transmitter should set txn, also on the events about a
+            # stream
+            builder.subject(subject).txn(txn or new_jti())
+        claims = builder.event(event.event_type, members).claims()
         held = stream.state is StreamState.PAUSED and not about_stream
-        return await self._outbox.add(
-            OutboxEntry(
-                issuer=self.issuer,
-                stream_id=stream.stream_id,
-                jti=claims["jti"],
-                encoded_set=self._signer.sign(claims),
-                push=stream.is_push,
-                queued_at=self._clock(),
-                generation=stream.generation,
-                about_stream=about_stream,
-                receiver=stream.receiver,
-                event_type=event.event_type,
-                status=EntryStatus.HELD if held else EntryStatus.PENDING,
-                next_attempt_at=not_before,
+        encoded_set = self._signer.sign(claims)
+        # a JWS in compact serialization is ASCII: its length is its size in bytes
+        if len(encoded_set) > self._settings.max_set_size:
+            self._metrics.event_suppressed(self.issuer, stream.receiver, SuppressReason.TOO_LARGE)
+            raise ValueError(
+                f"The SET of the event {event.event_type} for the stream {stream.stream_id} is {len(encoded_set)} "
+                f"bytes, more than the {self._settings.max_set_size} a SET of this transmitter may be (max_set_size)"
             )
-        )
+        observed = QueuedSet(self.issuer, stream.receiver, stream.stream_id, claims["jti"], event.event_type)
+        # a tracer hands over what it wants kept with the SET, to link its push to this moment
+        with self._observations.queued(observed) as carried:
+            taken = await self._outbox.add(
+                OutboxEntry(
+                    issuer=self.issuer,
+                    stream_id=stream.stream_id,
+                    jti=claims["jti"],
+                    encoded_set=encoded_set,
+                    push=stream.is_push,
+                    queued_at=self._clock(),
+                    generation=stream.generation,
+                    about_stream=about_stream,
+                    receiver=stream.receiver,
+                    event_type=event.event_type,
+                    status=EntryStatus.HELD if held else EntryStatus.PENDING,
+                    next_attempt_at=not_before,
+                    trace=_trace_of(carried),
+                )
+            )
+        if taken:
+            self._metrics.event_queued(self.issuer, stream.receiver, _method_of(stream.is_push), event.event_type)
+        else:
+            # published at the same moment under the same key: the stream has the SET
+            self._metrics.event_suppressed(self.issuer, stream.receiver, SuppressReason.DUPLICATE)
+        return taken
 
     # -- delivery ------------------------------------------------------------------------------------
 
@@ -775,6 +959,7 @@ class Transmitter:
         await self._outbox.save(
             entry.with_changes(status=EntryStatus.DEAD_LETTER, cause=cause, last_error=error, settled_at=now)
         )
+        self._metrics.dead_lettered(self.issuer, entry.receiver, _method_of(entry.push), cause.value)
         _log.warning(
             "Gave up the SET %s of stream %s: %s",
             entry.jti,
@@ -821,33 +1006,46 @@ class Transmitter:
                 if not await self._outbox.claim(entry, self._node, now + self._outbox_settings.claim_lease, now):
                     continue
                 stream = await self._streams.find(self.issuer, entry.stream_id)
+                if stream is None:
+                    self._metrics.pushed(self.issuer, entry.receiver, PushMetricOutcome.ORPHANED, timedelta(0))
                 if not await self._deliverable(entry, stream, now):
                     continue
                 assert stream is not None
                 delivery = stream.request.delivery
                 if not stream.is_push or delivery is None:
+                    self._metrics.pushed(self.issuer, entry.receiver, PushMetricOutcome.ORPHANED, timedelta(0))
                     await self._give_up(entry, DeadLetterCause.ORPHANED, "the stream is no longer pushed to", now)
                     continue
                 # asked again right before every push: a URL that was allowed may not be any more
                 refusal = await self._push_refusal(delivery.endpoint_url, stream.receiver)
                 if refusal:
+                    self._metrics.pushed(self.issuer, stream.receiver, PushMetricOutcome.NOT_ALLOWED, timedelta(0))
                     await self._give_up(
                         entry, DeadLetterCause.HANDLER, f"the push endpoint is not allowed: {refusal}", now
                     )
                     continue
-                try:
-                    result = await self._pusher.push(
-                        delivery.endpoint_url, delivery.authorization_header, entry.encoded_set
-                    )
-                except asyncio.CancelledError:
-                    # the claim ends with what became of the SET: nothing did, so it is given back
-                    await self._outbox.save(entry)
-                    raise
-                except Exception as error:
-                    # A pusher of the application that throws: a push that failed, named by its
-                    # type in the log and with the entry, as its message may name the push
-                    # endpoint with its query
-                    result = PushResult(PushOutcome.FAILED, type_name(error))
+                started = time.monotonic()
+                observed = QueuedSet(self.issuer, stream.receiver, entry.stream_id, entry.jti, entry.event_type)
+                with self._observations.push(observed, entry.trace) as observation:
+                    try:
+                        result = await self._push(observed, delivery, entry)
+                    except asyncio.CancelledError:
+                        # the claim ends with what became of the SET: nothing did, so it is given
+                        # back
+                        await self._outbox.save(entry)
+                        raise
+                    except Exception as error:
+                        # A pusher of the application that throws: a push that failed, named by
+                        # its type in the log and with the entry, as its message may name the
+                        # push endpoint with its query
+                        result = PushResult(PushOutcome.FAILED, type_name(error))
+                    observation.outcome = _PUSH_METRIC[result.outcome]
+                self._metrics.pushed(
+                    self.issuer,
+                    stream.receiver,
+                    _PUSH_METRIC[result.outcome],
+                    timedelta(seconds=time.monotonic() - started),
+                )
                 now = self._clock()
                 current = await self._outbox.find(self.issuer, entry.stream_id, entry.jti)
                 if current is None:
@@ -883,6 +1081,20 @@ class Transmitter:
                             )
                         )
             return delivered
+
+    async def _push(self, observed: QueuedSet, delivery: StreamDelivery, entry: OutboxEntry) -> PushResult:
+        """Pushes one SET, with the trace context among the headers of the request where the
+        registration of the receiver says that its pushes carry it."""
+        url, authorization = delivery.endpoint_url, delivery.authorization_header
+        registration = await self.receiver_registration(observed.receiver)
+        if registration is not None and registration.trace_propagation:
+            # agreed with this receiver: its pushes carry the trace of the transmitter
+            with self._observations.send(observed) as headers:
+                traced = _trace_of(headers)
+                if traced:
+                    return await self._pusher.push(url, authorization, entry.encoded_set, headers=traced)
+                return await self._pusher.push(url, authorization, entry.encoded_set)
+        return await self._pusher.push(url, authorization, entry.encoded_set)
 
     async def _tidy(self) -> None:
         now = self._clock()
@@ -921,10 +1133,12 @@ class Transmitter:
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "ack must be an array of strings")
         if errors is not None and not isinstance(errors, dict):
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "setErrs must be an object")
+        acknowledged = rejected = 0
         for jti in ack or []:
             entry = await self._outbox.find(self.issuer, stream.stream_id, jti)
             if entry is not None and entry.status is EntryStatus.PENDING:
                 await self._outbox.save(entry.with_changes(status=EntryStatus.DELIVERED, settled_at=now))
+                acknowledged += 1
         for jti, error in (errors or {}).items():
             entry = await self._outbox.find(self.issuer, stream.stream_id, jti)
             if entry is not None and entry.status is EntryStatus.PENDING:
@@ -932,6 +1146,7 @@ class Transmitter:
                 reported = error if isinstance(error, dict) else {}
                 code = known_error_code(reported.get("err")) or ErrorCode.INVALID_REQUEST
                 await self._give_up(entry, DeadLetterCause.RECEIVER_ERROR, f"the receiver reported {code}", now)
+                rejected += 1
         max_events = body.get("maxEvents", self._settings.max_poll_events)
         if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events < 0:
             raise StreamManagementError(400, ErrorCode.INVALID_REQUEST, "maxEvents must be a number, 0 or more")
@@ -956,6 +1171,7 @@ class Transmitter:
         else:
             # what was dropped in the last read may have left places: the receiver asks again
             more = more or bool((await self._waiting(stream.stream_id))[limit:])
+        self._metrics.polled(self.issuer, stream.receiver, len(sets), acknowledged, rejected)
         return {"sets": sets, "moreAvailable": more}
 
     async def _waiting(self, stream_id: str) -> list[OutboxEntry]:
@@ -966,6 +1182,31 @@ class Transmitter:
             for entry in await self._outbox.of_stream(self.issuer, stream_id, EntryStatus.PENDING)
             if (entry.stream_id, entry.jti) not in self._uncommitted
         ]
+
+
+_PUSH_METRIC: Final = {
+    PushOutcome.DELIVERED: PushMetricOutcome.DELIVERED,
+    PushOutcome.REFUSED: PushMetricOutcome.REFUSED,
+    PushOutcome.RETRY_AFTER: PushMetricOutcome.DEFERRED,
+    PushOutcome.FAILED: PushMetricOutcome.RETRY,
+}
+
+
+def _trace_of(carried: Mapping[str, Any] | None) -> dict[str, str]:
+    """What a tracer handed over, as names and values that are strings."""
+    return {name: value for name, value in (carried or {}).items() if isinstance(name, str) and isinstance(value, str)}
+
+
+def _method_of(push: bool) -> str:
+    return "push" if push else "poll"
+
+
+def _sse_subject(subject: Claims) -> Claims:
+    """The subject of an event of the legacy profile: the members of a complex subject side by
+    side, and a simple subject as the ``user``."""
+    if subject.get("format") == "complex":
+        return {member: value for member, value in subject.items() if member != "format"}
+    return {"user": subject}
 
 
 def _at_once(task: Callable[[], None]) -> None:

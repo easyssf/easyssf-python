@@ -135,13 +135,17 @@ class ScriptedPusher:
 
     def __init__(self) -> None:
         self.pushed: list[tuple[str, str, str]] = []
+        self.headers: list[dict[str, str]] = []
         self.answers: list[PushResult] = []
 
     def answer(self, outcome: PushOutcome, retry_after: timedelta | None = None, error: str = "") -> None:
         self.answers.append(PushResult(outcome, error or outcome.value, retry_after))
 
-    async def push(self, endpoint_url: str, authorization_header: str, encoded_set: str) -> PushResult:
+    async def push(
+        self, endpoint_url: str, authorization_header: str, encoded_set: str, *, headers: Any = None
+    ) -> PushResult:
         self.pushed.append((endpoint_url, authorization_header, encoded_set))
+        self.headers.append(dict(headers or {}))
         return self.answers.pop(0) if self.answers else PushResult(PushOutcome.DELIVERED)
 
 
@@ -200,6 +204,7 @@ def new_fixture(**settings: Any) -> Fixture:
             SqlReceiverRegistrationStore,
             SqlStreamStore,
             SqlSubjectStore,
+            SqlTransmitterLock,
         )
 
         operations = settings.pop("operations", None) or new_database()
@@ -208,17 +213,21 @@ def new_fixture(**settings: Any) -> Fixture:
             "subjects": SqlSubjectStore(operations),
             "outbox": SqlOutboxStore(operations, clock=clock),
             "registrations": SqlReceiverRegistrationStore(operations),
+            "lock": SqlTransmitterLock(operations),
         }
     settings.pop("operations", None)
     for registration in settings.pop("registrations", ()):
         run(stores["registrations"].save(settings.get("issuer", ISSUER), registration))
+    # what a test hands to the transmitter itself: mappers, a filter, metrics, a signer
+    parts: dict[str, Any] = settings.pop("transmitter", {})
     transmitter = Transmitter(
         TransmitterSettings(settings.pop("issuer", ISSUER), events_supported=EVENTS, **settings),
-        Signer(key.key, key_id=key.key_id),
+        parts.pop("signer", None) or Signer(key.key, key_id=key.key_id),
         pusher=pusher,
         outbox_settings=OutboxSettings(interval=timedelta(hours=1)),
         clock=clock,
         **stores,
+        **parts,
     )
     authenticator = any_of(
         FixedTokenAuthenticator("receiver", TOKEN),

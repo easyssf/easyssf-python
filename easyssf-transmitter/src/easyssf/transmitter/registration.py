@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Protocol
 
-from easyssf.core import DeliveryMethod, StreamState, event_types
+from easyssf.core import DeliveryMethod, Profile, StreamState, event_types
 
 from .auth import ReceiverAccess
 from .settings import matches_push_endpoint_pattern, validate_push_endpoint_patterns
@@ -66,6 +66,16 @@ class ReceiverRegistration:
     section 8.1.2 says and the conformance suite tests."""
     attributes: Mapping[str, str] = field(default_factory=dict)
     """What the application keeps with it; the transmitter does not look at it."""
+    trace_propagation: bool = False
+    """Whether its pushes carry the trace context of the transmitter (``traceparent``), which is
+    agreed with a receiver: by default a receiver is told nothing of a trace."""
+    profile: Profile = Profile.SSF_1_0
+    """The version of the protocol the receiver speaks. A receiver of the drafts
+    (:attr:`~easyssf.core.Profile.SSE_CAEP`) names the delivery methods as the drafts did and
+    gets its SETs in their shape, from a transmitter that speaks the drafts
+    (:attr:`TransmitterSettings.profiles
+    <easyssf.transmitter.settings.TransmitterSettings.profiles>`); from any other it gets what
+    every receiver gets."""
 
     def __post_init__(self) -> None:
         if not self.name.strip():

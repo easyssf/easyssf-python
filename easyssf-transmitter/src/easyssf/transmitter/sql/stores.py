@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
-from easyssf.core import Claims, DeliveryMethod, StreamRequest, StreamState
+from easyssf.core import Claims, DeliveryMethod, Profile, StreamRequest, StreamState
 from easyssf.core.sql import (
     DEFAULT_TABLE_PREFIX,
     DuplicateKeyError,
@@ -313,6 +313,9 @@ def _registration_claims(registration: ReceiverRegistration) -> dict[str, Any]:
         "verify_stream_after_creation": registration.verify_stream_after_creation,
         "verification_regardless_of_status": registration.verification_regardless_of_status or None,
         "attributes": dict(registration.attributes) or None,
+        # by the name of the Java constant, which the Java store reads and cannot do without
+        "profile": registration.profile.name,
+        "trace_propagation": registration.trace_propagation or None,
     }
     return {name: value for name, value in claims.items() if value is not None}
 
@@ -347,6 +350,8 @@ def _registration(claims: Mapping[str, Any]) -> ReceiverRegistration:
         default_stream_status=StreamState.of(status) if isinstance(status, str) else None,
         verify_stream_after_creation=verify if isinstance(verify, bool) else None,
         verification_regardless_of_status=claims.get("verification_regardless_of_status") is True,
+        trace_propagation=claims.get("trace_propagation") is True,
+        profile=Profile.SSE_CAEP if claims.get("profile") == Profile.SSE_CAEP.name else Profile.SSF_1_0,
         attributes={str(name): str(value) for name, value in attributes.items()}
         if isinstance(attributes, dict)
         else {},

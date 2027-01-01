@@ -275,6 +275,26 @@ All notable changes to this project are documented in this file. The format foll
   `insecure_push_endpoint_urls`, is an exact URL, a URL without a query followed by `*`, or a
   scheme followed by `://*`, and is checked when it is configured; scheme, host and port are
   always the ones of the pattern.
+- **What the transmitter still lacked of the Java proof of concept.** A `SubjectMapper` says how
+  each receiver knows a subject (pairwise identifiers, or no SET at all), in the `sub_id` of its
+  SETs and in the subjects it adds and removes; an `EventMapper` says what the payload is for a
+  receiver, a `StreamEventFilter` whether a stream gets an event at all, and a `SubjectMatcher`
+  which subjects stand for another (`uri_origin_matcher`). A registration with some of the
+  members of a complex subject matches an event that has them (SSF 1.0, section 8.1.3.1).
+  `TransmitterMetrics` is told what a transmitter does and `TransmitterObservations` lets a
+  tracer follow an event from its publication to its push, with the trace context kept in the
+  outbox and sent to a receiver whose registration says so (`trace_propagation`). `SigningKeys`
+  signs with one key and publishes others, so that a key changes while its SETs are on their way
+  (`rotate`, `retire`, `of_jwk_set`). `Transmitter.outbox_administration` counts and lists the
+  entries of the outbox, queues anew what was given up or delivered, and removes entries. The
+  legacy profile of the drafts before SSF 1.0 (`Profile.SSE_CAEP`, for Apple Business Manager
+  and Apple School Manager): `TransmitterSettings(profiles=...)` publishes the metadata at
+  `/.well-known/sse-configuration`, and a receiver registered with that profile names the
+  delivery methods as the drafts did and gets SETs without `sub_id` and `txn`, with the subject
+  in the event. The streams of a transmitter are changed under a `TransmitterLock`,
+  `SqlTransmitterLock` in the table `EASYSSF_LOCK` among the nodes of one database, so that a
+  receiver that asks two nodes at once gets one stream. `TransmitterSettings.max_set_size`
+  refuses an event whose SET is larger than the outbox holds on every database (65,535 bytes).
 - **The transmitter accepts a token that is bound to its holder from that holder only.**
   `JwtAccessTokenAuthenticator` took an access token that names its holder in `cnf` as a bearer
   token; such a token is now accepted from that holder only: with the certificate of the TLS

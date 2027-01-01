@@ -75,7 +75,16 @@ def _metadata(entry: OutboxEntry) -> str | None:
     if entry.about_stream:
         # goes out whatever the status of its stream is
         metadata["regardless"] = True
+    if entry.trace:
+        # what the tracer wants kept, under the member the Java library reads it from
+        metadata["trace"] = dict(entry.trace)
     return json.dumps(metadata, separators=(",", ":")) if metadata else None
+
+
+def _trace(kept: object) -> dict[str, str]:
+    if not isinstance(kept, dict):
+        return {}
+    return {name: value for name, value in kept.items() if isinstance(name, str) and isinstance(value, str)}
 
 
 def _entry(row: Row) -> OutboxEntry:
@@ -97,6 +106,7 @@ def _entry(row: Row) -> OutboxEntry:
         push=str(row[1]) == KIND_PUSH,
         queued_at=queued,
         generation=generation if isinstance(generation, int) and not isinstance(generation, bool) else 0,
+        trace=_trace(metadata.get("trace")),
         about_stream=metadata.get("regardless") is True,
         status=EntryStatus[str(row[7])],
         attempts=int(row[10] or 0),
@@ -216,12 +226,15 @@ class SqlOutboxStore:
         created = _millis(entry.queued_at)
         await self._operations.update(
             f"UPDATE {self._table} SET KIND = ?, STATUS = ?, ATTEMPTS = ?, NEXT_ATTEMPT_AT = ?, LAST_ERROR = ?, "
+            # an entry that is queued anew is one that was just queued
+            "CREATED_AT = ?, "
             f"DEAD_LETTER_CAUSE = ?, SETTLED_AT = ?, METADATA = ?, {_UNCLAIMED} WHERE DEDUP_KEY = ?",
             KIND_PUSH if entry.push else KIND_POLL,
             _status(entry.status),
             entry.attempts,
             _millis(entry.next_attempt_at) if entry.next_attempt_at is not None else created,
             _error(entry.last_error),
+            created,
             entry.cause.name if entry.cause is not None else None,
             _millis(entry.settled_at) if entry.settled_at is not None else None,
             _metadata(entry),

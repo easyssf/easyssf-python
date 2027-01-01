@@ -15,6 +15,7 @@ from typing import Any
 
 from easyssf.core.sql import DEFAULT_TABLE_PREFIX, Operations
 
+from .lock import SqlTransmitterLock
 from .outbox import KIND_POLL, KIND_PUSH, SqlOutboxStore
 from .schema import (
     MIGRATION_SCRIPTS,
@@ -43,6 +44,7 @@ __all__ = [
     "SqlReceiverRegistrationStore",
     "SqlStreamStore",
     "SqlSubjectStore",
+    "SqlTransmitterLock",
     "Tables",
     "migrate",
     "migrations",
@@ -54,12 +56,13 @@ __all__ = [
 
 
 def stores(operations: Operations, table_prefix: str = DEFAULT_TABLE_PREFIX) -> dict[str, Any]:
-    """The four stores on a database as the keyword arguments of
-    :class:`~easyssf.transmitter.Transmitter`: ``streams``, ``subjects``, ``outbox`` and
-    ``registrations``."""
+    """The four stores on a database, and its lock, as the keyword arguments of
+    :class:`~easyssf.transmitter.Transmitter`: ``streams``, ``subjects``, ``outbox``,
+    ``registrations`` and ``lock``."""
     return {
         "streams": SqlStreamStore(operations, table_prefix),
         "subjects": SqlSubjectStore(operations, table_prefix),
         "outbox": SqlOutboxStore(operations, table_prefix),
         "registrations": SqlReceiverRegistrationStore(operations, table_prefix),
+        "lock": SqlTransmitterLock(operations, table_prefix),
     }

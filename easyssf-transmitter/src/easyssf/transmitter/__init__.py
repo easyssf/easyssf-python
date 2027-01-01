@@ -1,6 +1,7 @@
 """A minimal SSF transmitter, in memory. A proof of concept: built and tested with easyssf, and
 not published. See the README of the package for what it does and what it leaves out."""
 
+from .administration import EntryId, OutboxAdministration
 from .auth import (
     SCOPE_MANAGE,
     SCOPE_READ,
@@ -15,6 +16,22 @@ from .auth import (
     any_of,
 )
 from .endpoints import MAX_REQUEST_SIZE, EndpointResponse, TransmitterEndpoints, transmitter_app
+from .keys import SigningKeys
+from .lock import LocalTransmitterLock, TransmitterLock, streams_lock_name
+from .mapping import (
+    EventMapper,
+    IdentitySubjectMapper,
+    MappingContext,
+    StreamEventFilter,
+    SubjectMapper,
+    SubjectMatcher,
+    any_subject_matcher,
+    chain_event_mappers,
+    matching_subjects,
+    subject_mapper,
+    uri_origin_matcher,
+)
+from .metrics import NoopTransmitterMetrics, PushMetricOutcome, SuppressReason, TransmitterMetrics
 from .oauth2 import (
     ClientAuthentication,
     DpopProof,
@@ -27,15 +44,18 @@ from .oauth2 import (
     is_of_the_client,
     is_presented_by_its_holder,
 )
+from .observations import NoopTransmitterObservations, PushObservation, QueuedSet, TransmitterObservations
 from .outbox import DeadLetterCause, EntryStatus, InMemoryOutbox, OutboxEntry, OutboxSettings, OutboxStore
 from .push import HttpSetPusher, PushOutcome, PushResult, SetPusher
 from .registration import InMemoryReceiverRegistrationStore, ReceiverRegistration, ReceiverRegistrationStore
 from .settings import (
+    DEFAULT_MAX_SET_SIZE,
     DEFAULT_SUBJECTS_ALL,
     DEFAULT_SUBJECTS_NONE,
     INACTIVITY_DELETE,
     INACTIVITY_DISABLE,
     INACTIVITY_PAUSE,
+    SSE_WELL_KNOWN_PATH,
     PushEndpointPolicy,
     TransmitterSettings,
     check_issuer,
@@ -48,6 +68,7 @@ from .store import InMemoryStreamStore, InMemorySubjectStore, Stream, StreamStor
 from .transmitter import Publication, StreamManagementError, Transmitter
 
 __all__ = [
+    "DEFAULT_MAX_SET_SIZE",
     "DEFAULT_SUBJECTS_ALL",
     "DEFAULT_SUBJECTS_NONE",
     "INACTIVITY_DELETE",
@@ -56,6 +77,7 @@ __all__ = [
     "MAX_REQUEST_SIZE",
     "SCOPE_MANAGE",
     "SCOPE_READ",
+    "SSE_WELL_KNOWN_PATH",
     "AuthenticatedReceiver",
     "AuthorizationServerKeys",
     "ClientAuthentication",
@@ -65,10 +87,13 @@ __all__ = [
     "DpopProofVerifier",
     "EndpointRequest",
     "EndpointResponse",
+    "EntryId",
     "EntryStatus",
+    "EventMapper",
     "FixedTokenAuthenticator",
     "HttpSetPusher",
     "HttpTokenIntrospector",
+    "IdentitySubjectMapper",
     "InMemoryDpopProofStore",
     "InMemoryOutbox",
     "InMemoryReceiverRegistrationStore",
@@ -77,34 +102,56 @@ __all__ = [
     "IntrospectionAuthenticator",
     "InvalidTokenError",
     "JwtAccessTokenAuthenticator",
+    "LocalTransmitterLock",
+    "MappingContext",
+    "NoopTransmitterMetrics",
+    "NoopTransmitterObservations",
+    "OutboxAdministration",
     "OutboxEntry",
     "OutboxSettings",
     "OutboxStore",
     "Publication",
     "PushEndpointPolicy",
+    "PushMetricOutcome",
+    "PushObservation",
     "PushOutcome",
     "PushResult",
+    "QueuedSet",
     "ReceiverAccess",
     "ReceiverAuthenticator",
     "ReceiverRegistration",
     "ReceiverRegistrationStore",
     "SetPusher",
+    "SigningKeys",
     "Stream",
+    "StreamEventFilter",
     "StreamManagementError",
     "StreamStore",
+    "SubjectMapper",
+    "SubjectMatcher",
     "SubjectStore",
+    "SuppressReason",
     "TokenIntrospector",
     "Transmitter",
     "TransmitterEndpoints",
+    "TransmitterLock",
+    "TransmitterMetrics",
+    "TransmitterObservations",
     "TransmitterSettings",
     "any_of",
+    "any_subject_matcher",
+    "chain_event_mappers",
     "check_issuer",
     "is_of_the_client",
     "is_presented_by_its_holder",
     "matches_push_endpoint_pattern",
+    "matching_subjects",
     "names_another_place",
     "standard_push_endpoint_policy",
+    "streams_lock_name",
     "subject_key",
+    "subject_mapper",
     "transmitter_app",
+    "uri_origin_matcher",
     "validate_push_endpoint_patterns",
 ]

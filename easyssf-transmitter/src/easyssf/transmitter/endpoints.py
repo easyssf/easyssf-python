@@ -8,6 +8,7 @@ port of ``SsfTransmitterEndpoints`` of the Java proof of concept.
 | Endpoint, below the issuer | |
 |---|---|
 | ``/.well-known/ssf-configuration`` (before the path of the issuer) | transmitter metadata |
+| ``/.well-known/sse-configuration`` (before the path of the issuer) | metadata of the legacy profile |
 | ``/jwks`` | JWK Set |
 | ``/streams`` | stream configuration: ``POST``, ``GET``, ``PATCH``, ``PUT``, ``DELETE`` |
 | ``/status`` | stream status: ``GET``, ``POST`` |
@@ -31,6 +32,7 @@ from urllib.parse import parse_qs, urlsplit
 from easyssf.core import ErrorCode
 
 from .auth import AuthenticatedReceiver, EndpointRequest, InvalidTokenError, ReceiverAccess, ReceiverAuthenticator
+from .settings import SSE_WELL_KNOWN_PATH
 from .transmitter import StreamManagementError, Transmitter
 
 __all__ = ["MAX_REQUEST_SIZE", "EndpointResponse", "TransmitterEndpoints", "transmitter_app"]
@@ -40,6 +42,7 @@ MAX_REQUEST_SIZE: Final = 256 * 1024
 
 _log: Final = logging.getLogger("easyssf.transmitter")
 _WELL_KNOWN: Final = "/.well-known/ssf-configuration"
+_WELL_KNOWN_PATHS: Final = (_WELL_KNOWN, SSE_WELL_KNOWN_PATH)
 _JSON: Final = {"Content-Type": "application/json", "Cache-Control": "no-store"}
 
 
@@ -100,12 +103,18 @@ class TransmitterEndpoints:
             issuer = urlsplit(transmitter.issuer)
             if path == _WELL_KNOWN + issuer.path:
                 candidates.append((transmitter, _WELL_KNOWN))
-            elif not path.startswith(_WELL_KNOWN) and (issuer.path in ("", path) or path.startswith(issuer.path + "/")):
+            elif path == SSE_WELL_KNOWN_PATH + issuer.path:
+                # a transmitter that does not speak the legacy profile has nothing of it
+                if transmitter.settings.speaks_legacy_profile:
+                    candidates.append((transmitter, SSE_WELL_KNOWN_PATH))
+            elif not path.startswith("/.well-known/") and (
+                issuer.path in ("", path) or path.startswith(issuer.path + "/")
+            ):
                 candidates.append((transmitter, path[len(issuer.path) :]))
         if not candidates:
             return None
         depth = max(len(urlsplit(transmitter.issuer).path) for transmitter, _ in candidates)
-        candidates = [c for c in candidates if len(urlsplit(c[0].issuer).path) == depth or c[1] == _WELL_KNOWN]
+        candidates = [c for c in candidates if len(urlsplit(c[0].issuer).path) == depth or c[1] in _WELL_KNOWN_PATHS]
         for candidate in candidates:
             if urlsplit(candidate[0].issuer).netloc.lower() == parts.netloc.lower():
                 return candidate
@@ -123,7 +132,7 @@ class TransmitterEndpoints:
         if not self._cors_enabled or not urlsplit(url).hostname:
             return False
         resolved = self._resolve(url)
-        return resolved is not None and resolved[1] in (_WELL_KNOWN, "/jwks")
+        return resolved is not None and resolved[1] in (*_WELL_KNOWN_PATHS, "/jwks")
 
     def _public_document(self, request: EndpointRequest, document: Callable[[], EndpointResponse]) -> EndpointResponse:
         """The metadata or the JWK Set, which anyone may read, also a page of another origin
@@ -159,6 +168,8 @@ class TransmitterEndpoints:
         method = request.method.upper()
         if path == _WELL_KNOWN:
             return self._public_document(request, lambda: EndpointResponse.json(200, transmitter.metadata))
+        if path == SSE_WELL_KNOWN_PATH:
+            return self._public_document(request, lambda: EndpointResponse.json(200, transmitter.sse_metadata))
         if path == "/jwks":
             return self._public_document(request, lambda: EndpointResponse.json(200, transmitter.jwks))
         try:

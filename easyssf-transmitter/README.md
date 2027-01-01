@@ -22,7 +22,12 @@ What it does:
 - signs one SET per event and stream (RFC 8417, `typ: secevent+jwt`) and delivers it through an
   outbox, **pushed** (RFC 8935) or **polled** (RFC 8936);
 - takes events of any type from the application: CAEP, RISC and SCIM Events, and with
-  `GenericEvent` the application's own.
+  `GenericEvent` the application's own;
+- lets the application say who gets what: the subject as each receiver knows it, the payload a
+  receiver gets, and whether a stream gets an event at all;
+- changes its signing key while SETs are on their way, tells metrics and a tracer what it does,
+  and shows whoever operates it what waits and what was given up;
+- speaks the legacy profile of the drafts before SSF 1.0 to the receivers that need it.
 
 ## Using it
 
@@ -62,6 +67,7 @@ per tenant, are given as a list: a request goes to the transmitter whose issuer 
 | Endpoint, below the issuer | |
 |---|---|
 | `/.well-known/ssf-configuration` (before the path of the issuer) | transmitter metadata |
+| `/.well-known/sse-configuration` (before the path of the issuer) | the metadata of the legacy profile, where the transmitter speaks it |
 | `/jwks` | JWK Set |
 | `/streams` | stream configuration: `POST`, `GET`, `PATCH`, `PUT`, `DELETE` |
 | `/status` | stream status: `GET`, `POST` |
@@ -146,6 +152,7 @@ the stream management API. A receiver whose stream was paused or disabled is tol
 updated event. When a receiver was last seen is noted at most once in a tenth of the timeout. The
 drainer looks for quiet streams with every tick; `expire_inactive_streams()` does it on demand.
 
+## Access tokens
 
 `FixedTokenAuthenticator` knows one receiver by one token. `JwtAccessTokenAuthenticator` verifies
 a JWT access token (RFC 9068) with the keys of its authorization server, without asking it: a
@@ -182,6 +189,21 @@ Keycloak). The client is read from `client_id` or `azp`.
 `DpopProofVerifier` remembers the proofs it has seen in a `DpopProofStore`, in memory by default;
 several nodes need one store for all of them, or a proof is good once per node. The transmitter
 gives out no nonce.
+
+## Who gets what
+
+By default every stream that delivers the type of an event and follows its subject gets the event
+as it was published. An application that knows better says so to the `Transmitter`:
+
+| | |
+|---|---|
+| `subject_mapper` | A `SubjectMapper` says how a receiver knows a subject: `to_receiver` gives the `sub_id` of a SET for a stream, pairwise identifiers for instance, or nothing for a receiver that is not to hear of the subject; `from_receiver` takes a subject a receiver adds or removes back to the one the application publishes, and a subject that is none of the receiver's is answered with 404. `subject_mapper(to_receiver, from_receiver)` makes one of two functions. |
+| `event_mapper` | An `EventMapper` says what the payload is for a receiver; `None` keeps the event from it. A subject inside the payload is mapped with `context.to_receiver(...)`, so that it is the identifier of `sub_id`. `chain_event_mappers` asks several. |
+| `event_filter` | A `StreamEventFilter` decides whether a stream gets an event about a subject at all, whatever its receiver registered. |
+| `subject_matcher` | A `SubjectMatcher` names the subjects that stand for the subject of an event, a trust domain for its workloads (`uri_origin_matcher`), which a receiver may have added or removed. |
+
+A mapper is handed a `MappingContext` with the stream, the receiver, its registration and its
+`client_id`. The events about a stream itself, verification and stream updated, are not mapped.
 
 ## Delivery
 
@@ -229,6 +251,51 @@ server are fetched over `https` only as well, and an issuer without a host, or w
 fragment, is refused before any URL is built from it (RFC 8414, section 2). Redirects are not
 followed.
 
+## The signing key
+
+A `Transmitter` takes a `Signer`, or `SigningKeys` for a key that changes: it signs with one key
+and publishes others besides. A key changes in three steps, as a receiver caches the JWK Set:
+
+```python
+keys = SigningKeys(Signer(current), published=[Signer(coming)])  # 1. publish the next key ahead
+transmitter = Transmitter(settings, keys)
+keys.rotate(Signer(coming))  # 2. sign with it
+keys.retire(current_key_id)  # 3. when its SETs are delivered or given up
+```
+
+`SigningKeys.of_jwk_set(text)` reads them from a JWK Set as a file or a secret holds it: the first
+private key signs and all are published, by their public part. A key id names one key for good.
+
+## Operating it
+
+`transmitter.outbox_administration` is the outbox as an operator sees it: `counts(push)` by
+status, `dead_letters(push, limit)` with the cause and the error of the last attempt,
+`retry(push, ids)` to queue anew what was given up or delivered, with all its attempts, and
+`delete(push, ids)`. An entry is named by its stream and its `jti`. Who may call it is the
+application's to decide; the authorizer of the Java library is not ported.
+
+`Transmitter(metrics=...)` takes a `TransmitterMetrics` and tells it what was queued, what a
+stream did not get and why (`SuppressReason`), what became of every push with its duration, what
+was given up, what a poll fetched and settled, and the verifications that were queued and
+refused. `Transmitter(observations=...)` takes a `TransmitterObservations`, context managers a
+tracer puts its spans in: around a publication, where a SET is queued, and around its push. What
+the tracer hands over when a SET is queued is kept with the SET in the outbox and handed back at
+its push, on whichever node that is. A receiver gets the trace context with its pushes only where
+its registration says `trace_propagation`. Neither has an implementation here: subclass
+`NoopTransmitterMetrics` and `NoopTransmitterObservations` over OpenTelemetry or Prometheus.
+
+## The legacy profile
+
+Some receivers were built against the drafts before SSF 1.0 (the Shared Signals and Events
+Framework with CAEP events) and never moved on; Apple Business Manager and Apple School Manager
+are. `TransmitterSettings(profiles=[Profile.SSF_1_0, Profile.SSE_CAEP])` publishes the legacy
+metadata at `/.well-known/sse-configuration` next to the one of SSF 1.0, with the same endpoints,
+and a receiver whose registration says `profile=Profile.SSE_CAEP` may name the delivery methods
+as the drafts did and gets its SETs in their shape: no `sub_id` and no `txn`, and the subject in
+the event, the members of a complex subject side by side and a simple subject as its `user`.
+Every other receiver gets SSF 1.0, and so does a receiver of the drafts from a transmitter that
+does not speak them.
+
 ## In a database
 
 `easyssf.transmitter.sql` keeps the streams, their subjects, the receiver registrations and the
@@ -241,7 +308,7 @@ from easyssf.transmitter.sql import migrate, stores
 
 operations = Operations(engine)
 await migrate(operations)  # or require_tables(operations), which only checks
-transmitter = Transmitter(settings, signer, **stores(operations))
+transmitter = Transmitter(settings, signer, **stores(operations))  # the four stores and the lock
 ```
 
 The tables are the ones of `easyssf-transmitter-jdbc` of the Java library (`EASYSSF_OUTBOX`,
@@ -258,9 +325,14 @@ and a claim a node left behind when it died ends after `OutboxSettings.claim_lea
 The same event published by two nodes under one idempotency key is one SET. The `Authorization`
 header of a push stream is in the table `EASYSSF_STREAM`: protect it like a secret.
 
+The streams of a transmitter are changed under a lock, so that the rules that hold across the
+streams of a receiver are checked against streams no other node is changing: `SqlTransmitterLock`
+is a row with a lease of 30 seconds in `EASYSSF_LOCK`, under the name the Java library uses. A
+change that does not get the lock within 10 seconds is answered with 409.
+
 What it does not do: the nodes do not agree on one of them for a stream, so SETs of one stream
 may be pushed by two nodes at once and arrive out of order; the Java library orders them with
-its claims. `EASYSSF_LOCK` is created and not used. The rows are written the way the Java library
+its claims. The rows are written the way the Java library
 writes them, but a Java and a Python transmitter on the same rows were not tried. SQLite,
 PostgreSQL, MySQL and MariaDB are tested by the database tests, Oracle Database (23ai or newer)
 and Microsoft SQL Server on a database somebody started, see the
@@ -295,14 +367,18 @@ occurrence one transaction id (RFC 8417, section 2.2).
   returned when the stream is read.
 - Members the transmitter supplies (`iss`, `aud`, `events_supported`, `events_delivered`) are
   ignored on create and have to match on update and replace.
-- **Subject matching is simplified.** A registration counts for an event when it is the subject of
-  the event or one of the members of a complex subject. With `default_subjects` `NONE` a stream
-  gets the events of the subjects its receiver added; with `ALL` all but the ones it removed.
+- **Subjects are matched by what they are** (SSF 1.0, section 8.1.3.1): a registration counts for
+  an event when it is the subject of the event, one or some of the members of a complex subject,
+  or what a `SubjectMatcher` names. With `default_subjects` `NONE` a stream gets the events of
+  the subjects its receiver added; with `ALL` all but the ones it removed.
 - The `verified` member of an add-subject request is ignored.
-- Not ported from the Java proof of concept: the lock of the work only one node does, the legacy
-  profile (SSE), access tokens bound to a
-  certificate or a key (RFC 8705, DPoP), token introspection, subject and event mappers, metrics,
-  tracing, signing key rotation, and the administration of the outbox beyond reading it.
+- **A DPoP proof is compared with the URL as the application was called**, without query and
+  fragment. `transmitter_app` builds that URL from the path ASGI decoded, so a proof for a path
+  with percent escapes does not fit there; `TransmitterEndpoints.handle` with the URL as it was
+  sent does.
+- Not ported from the Java proof of concept: the authorizer of the operations an application
+  calls itself (administration of streams and of the outbox), a store for the secrets of push
+  streams, implementations of the metrics and the tracing, and its example for WISE.
 
 ## Tests
 
