@@ -15,8 +15,10 @@ What it does:
 - lets a receiver create, read, update, replace and delete its stream, read and set its status,
   add and remove subjects, and ask for a verification event (section 8.1); requests are read with
   the strict parser of the core, which names the member it refuses;
-- authenticates receivers with a fixed bearer token or a JWT access token (RFC 9068, `at+jwt`,
-  with `exp` required), with read or manage access (`ssf.read`, `ssf.manage`);
+- authenticates receivers with a fixed bearer token, a JWT access token (RFC 9068, `at+jwt`,
+  with `exp` required) or a token its authorization server is asked about (RFC 7662), bound to
+  a certificate (RFC 8705) or a key (DPoP, RFC 9449) or not, with read or manage access
+  (`ssf.read`, `ssf.manage`);
 - signs one SET per event and stream (RFC 8417, `typ: secevent+jwt`) and delivers it through an
   outbox, **pushed** (RFC 8935) or **polled** (RFC 8936);
 - takes events of any type from the application: CAEP, RISC and SCIM Events, and with
@@ -143,6 +145,43 @@ when it does: it pauses the stream, which is the default, disables or deletes it
 the stream management API. A receiver whose stream was paused or disabled is told with a stream
 updated event. When a receiver was last seen is noted at most once in a tenth of the timeout. The
 drainer looks for quiet streams with every tick; `expire_inactive_streams()` does it on demand.
+
+
+`FixedTokenAuthenticator` knows one receiver by one token. `JwtAccessTokenAuthenticator` verifies
+a JWT access token (RFC 9068) with the keys of its authorization server, without asking it: a
+token that was revoked is accepted until it expires. `IntrospectionAuthenticator` asks the
+authorization server about every token (RFC 7662), so a token may be opaque and one that was
+revoked is refused from then on:
+
+```python
+from easyssf.transmitter import HttpTokenIntrospector, IntrospectionAuthenticator
+
+introspector = HttpTokenIntrospector(client, "https://login.example/introspect", "transmitter", client_secret)
+authenticator = IntrospectionAuthenticator("https://login.example", {"acme-client": "acme"}, introspector)
+```
+
+The transmitter authenticates there with `client_secret_basic`, `client_secret_post` or
+`client_secret_jwt` (`ClientAuthentication`). A JWT of another issuer is not shown to the
+authorization server; `cache_duration` keeps an answer for a while, and a revoked token is
+accepted for that long at most. A fault of the call refuses the token.
+
+For both, a token has to be for the transmitter (`aud` is its issuer, or `audience=`) and issued
+to the client itself (`client_credentials_only`: its `sub` is the client, or what
+`client_token_claims` says, `preferred_username=service-account-{client_id:lowercase}` for
+Keycloak). The client is read from `client_id` or `azp`.
+
+**A token that names its holder in `cnf` is a token for that holder only.**
+
+| The token is bound to | It is accepted |
+|---|---|
+| nothing | with the `Bearer` scheme |
+| a certificate (`x5t#S256`, RFC 8705) | from the caller that presented that certificate in the TLS handshake: `EndpointRequest.client_certificate`, which `transmitter_app` reads from the TLS extension of ASGI where the server has it |
+| a key (`jkt`, RFC 9449) | with the `DPoP` scheme and one proof for the method and the URL of the request and for this token, signed with that key and not seen before; with `dpop_proof_verifier=DpopProofVerifier()`, and not at all without |
+| something else (`jwk`, `kid`, `jku`, `jwe`, `osc`) | not at all: it cannot be checked here |
+
+`DpopProofVerifier` remembers the proofs it has seen in a `DpopProofStore`, in memory by default;
+several nodes need one store for all of them, or a proof is good once per node. The transmitter
+gives out no nonce.
 
 ## Delivery
 

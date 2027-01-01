@@ -16,7 +16,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 import httpx
@@ -24,10 +24,13 @@ from joserfc import jws
 from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 
-from easyssf.core import Claims, as_int, audiences, parse_claims, string_member
+from easyssf.core import Claims, as_int, audiences, parse_claims
 from easyssf.core.uris import for_message, has_user_information, reason_of
 
 from .settings import check_issuer
+
+if TYPE_CHECKING:
+    from .oauth2 import DpopProofVerifier
 
 __all__ = [
     "SCOPE_MANAGE",
@@ -42,6 +45,7 @@ __all__ = [
     "ReceiverAuthenticator",
     "any_of",
     "bearer_token",
+    "credentials",
 ]
 
 SCOPE_READ: Final = "ssf.read"
@@ -92,6 +96,10 @@ class EndpointRequest:
     """The headers, by their names in lower case."""
     body: bytes = b""
     """The body."""
+    client_certificate: bytes | None = None
+    """The certificate the receiver presented in the TLS handshake, in DER; ``None`` if it
+    presented none or whatever serves HTTP does not know. What an access token that is bound to
+    a certificate is checked against (RFC 8705, section 3)."""
 
     def __repr__(self) -> str:
         # a receiver may have put a token into the URL (RFC 6750, section 2.3), and has one in
@@ -134,6 +142,15 @@ def bearer_token(request: EndpointRequest) -> str:
     request has none."""
     scheme, _, token = request.header("authorization").strip().partition(" ")
     return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def credentials(request: EndpointRequest) -> tuple[str, str]:
+    """The scheme, in lower case, and the token of an ``Authorization`` header with the scheme
+    ``Bearer`` (RFC 6750, section 2.1) or ``DPoP`` (RFC 9449, section 7.1); ``("", "")`` for a
+    request that has neither."""
+    scheme, _, token = request.header("authorization").strip().partition(" ")
+    scheme, token = scheme.lower(), token.strip()
+    return (scheme, token) if scheme in ("bearer", "dpop") and token else ("", "")
 
 
 class FixedTokenAuthenticator:
@@ -306,6 +323,14 @@ class JwtAccessTokenAuthenticator:
     ``ssf.manage`` and ``ssf.read`` (CAEP Interoperability Profile 1.0, section 2.7); a token with
     neither may do nothing, which is answered with 403.
 
+    A token that names its holder in ``cnf`` is a token for that holder only: one that is bound
+    to a certificate (RFC 8705, section 3) is accepted from the caller that presented that
+    certificate in the TLS handshake (:attr:`EndpointRequest.client_certificate`), one that is
+    bound to a key (RFC 9449) with the ``DPoP`` scheme and a proof the ``dpop_proof_verifier``
+    accepts, and one that is bound in a way that cannot be checked here not at all. A JWT is
+    verified without asking its issuer: a token that was revoked is accepted until it expires;
+    :class:`~easyssf.transmitter.oauth2.IntrospectionAuthenticator` asks.
+
     Args:
         issuer: the issuer of the authorization server, the ``iss`` of its tokens.
         keys: its keys, a JWK Set as a mapping or a :data:`JwkSetProvider` such as
@@ -316,6 +341,17 @@ class JwtAccessTokenAuthenticator:
             client that is not listed if ``None``, and such a client is unknown if a mapping is
             given.
         clock_skew: how far the clocks may differ, in seconds.
+        client_id_claims: the claims the client is read from, ``client_id`` (RFC 9068, section
+            2.2) and ``azp`` by default.
+        client_credentials_only: whether only a token of the client itself is accepted (client
+            credentials grant), ``True`` by default. With ``False`` a token a user got for the
+            client, with the authorization code grant for example, makes that client the
+            receiver as well.
+        client_token_claims: how a token shows that the client got it for itself: its ``sub``
+            is the client by default (RFC 9068, section 2.2), see
+            :func:`~easyssf.transmitter.oauth2.is_of_the_client`.
+        dpop_proof_verifier: verifies the DPoP proof of a request; without one, which is the
+            default, a token that is bound to a key is refused.
     """
 
     def __init__(
@@ -326,7 +362,15 @@ class JwtAccessTokenAuthenticator:
         audience: str = "",
         receivers: Mapping[str, str] | None = None,
         clock_skew: int = 60,
+        client_id_claims: Sequence[str] = ("client_id", "azp"),
+        client_credentials_only: bool = True,
+        client_token_claims: Mapping[str, str] | None = None,
+        dpop_proof_verifier: DpopProofVerifier | None = None,
     ) -> None:
+        self._client_id_claims = tuple(client_id_claims)
+        self._client_credentials_only = client_credentials_only
+        self._client_token_claims = dict(client_token_claims) if client_token_claims is not None else None
+        self._dpop_proof_verifier = dpop_proof_verifier
         self._issuer = issuer
         self._static = KeySet.import_key_set(dict(keys)) if isinstance(keys, Mapping) else None  # type: ignore[arg-type]
         self._provider = None if isinstance(keys, Mapping) else keys
@@ -343,7 +387,9 @@ class JwtAccessTokenAuthenticator:
 
     async def authenticate(self, issuer: str, request: EndpointRequest) -> AuthenticatedReceiver | None:
         """Implements :class:`ReceiverAuthenticator`."""
-        token = bearer_token(request)
+        from . import oauth2
+
+        scheme, token = credentials(request)
         if not token or token.count(".") != 2 or len(token) > _MAX_TOKEN_SIZE:
             return None
         try:
@@ -370,7 +416,7 @@ class JwtAccessTokenAuthenticator:
         not_before = as_int(claims.get("nbf"))
         if not_before is not None and not_before - self._clock_skew > now:
             raise InvalidTokenError("the token is not yet valid")
-        client_id = string_member(claims, "client_id")
+        client_id = oauth2.client_id_of(claims, self._client_id_claims)
         if not client_id:
             raise InvalidTokenError("the token names no client")
         if self._receivers is None:
@@ -379,7 +425,17 @@ class JwtAccessTokenAuthenticator:
             name = self._receivers[client_id]
         else:
             return None
-        return AuthenticatedReceiver(name, _access_of(claims))
+        expected = self._client_token_claims
+        own = oauth2.is_of_the_client(claims, client_id, *(() if expected is None else (expected,)))
+        if self._client_credentials_only and not own:
+            raise InvalidTokenError("the token was not issued to the client itself")
+        # RFC 8705, section 3 and RFC 9449, section 7.1: a token that names its holder is a
+        # token for that holder only
+        if not await oauth2.is_presented_by_its_holder(
+            token, claims.get("cnf"), scheme == "dpop", request, self._dpop_proof_verifier
+        ):
+            raise InvalidTokenError("the token is not presented by its holder")
+        return AuthenticatedReceiver(name, oauth2.access_of(claims))
 
     async def _verified(self, token: str, algorithm: str, kid: object) -> Claims:
         for refresh in (False, True):
@@ -396,16 +452,6 @@ class JwtAccessTokenAuthenticator:
 
     def __repr__(self) -> str:
         return f"JwtAccessTokenAuthenticator(issuer={self._issuer!r})"
-
-
-def _access_of(claims: Claims) -> ReceiverAccess | None:
-    scope = claims.get("scope")
-    scopes = scope.split() if isinstance(scope, str) else [s for s in scope or [] if isinstance(s, str)]
-    if SCOPE_MANAGE in scopes:
-        return ReceiverAccess.MANAGE
-    if SCOPE_READ in scopes:
-        return ReceiverAccess.READ
-    return None
 
 
 def _dumps(value: Any) -> str:

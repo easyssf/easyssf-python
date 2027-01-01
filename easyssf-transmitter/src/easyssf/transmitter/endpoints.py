@@ -22,6 +22,7 @@ import inspect
 import json
 import logging
 import math
+import ssl
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -289,6 +290,19 @@ _Receive = Callable[[], Awaitable[MutableMapping[str, Any]]]
 _Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 
 
+def _client_certificate(scope: _Scope) -> bytes | None:
+    """The certificate of the caller from the TLS extension of ASGI, where the server has it:
+    the first of ``client_cert_chain``, in PEM."""
+    extensions = scope.get("extensions")
+    tls = extensions.get("tls") if isinstance(extensions, Mapping) else None
+    chain = tls.get("client_cert_chain") if isinstance(tls, Mapping) else None
+    try:
+        first = next(iter(chain)) if chain else None
+        return ssl.PEM_cert_to_DER_cert(first) if isinstance(first, str) else None
+    except (ValueError, TypeError):
+        return None
+
+
 def transmitter_app(endpoints: TransmitterEndpoints) -> Callable[[_Scope, _Receive, _Send], Awaitable[None]]:
     """The endpoints as an ASGI application, to run with any ASGI server or to mount in an
     application of a framework. A request that is for no transmitter is answered with 404."""
@@ -296,7 +310,12 @@ def transmitter_app(endpoints: TransmitterEndpoints) -> Callable[[_Scope, _Recei
     async def app(scope: _Scope, receive: _Receive, send: _Send) -> None:
         if scope["type"] != "http":
             return
-        headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in scope.get("headers", [])}
+        headers: dict[str, str] = {}
+        for raw_name, raw_value in scope.get("headers", []):
+            name, value = raw_name.decode("latin-1").lower(), raw_value.decode("latin-1")
+            # a header that came twice is one list (RFC 9110, section 5.3): two Authorization
+            # or two DPoP headers are told from one that way
+            headers[name] = f"{headers[name]}, {value}" if name in headers else value
         host = headers.get("host", "")
         if not host and scope.get("server"):
             host = f"{scope['server'][0]}:{scope['server'][1]}"
@@ -314,7 +333,9 @@ def transmitter_app(endpoints: TransmitterEndpoints) -> Callable[[_Scope, _Recei
                 body += message.get("body", b"")
             if not message.get("more_body"):
                 break
-        response = await endpoints.handle(EndpointRequest(scope["method"], url, headers, body))
+        response = await endpoints.handle(
+            EndpointRequest(scope["method"], url, headers, body, _client_certificate(scope))
+        )
         out = [(name.lower().encode("latin-1"), value.encode("latin-1")) for name, value in response.headers.items()]
         out.append((b"content-length", str(len(response.body)).encode()))
         await send({"type": "http.response.start", "status": response.status, "headers": out})

@@ -275,6 +275,15 @@ All notable changes to this project are documented in this file. The format foll
   `insecure_push_endpoint_urls`, is an exact URL, a URL without a query followed by `*`, or a
   scheme followed by `://*`, and is checked when it is configured; scheme, host and port are
   always the ones of the pattern.
+- **The transmitter accepts a token that is bound to its holder from that holder only.**
+  `JwtAccessTokenAuthenticator` took an access token that names its holder in `cnf` as a bearer
+  token; such a token is now accepted from that holder only: with the certificate of the TLS
+  handshake it is bound to (RFC 8705, `EndpointRequest.client_certificate`), or with the `DPoP`
+  scheme and a proof of the key it is bound to (RFC 9449, `DpopProofVerifier`), and not at all
+  where it is bound in a way that cannot be checked. It takes a token of the client itself only
+  (`client_credentials_only`, the `sub` is the client), and reads the client from `client_id`
+  or `azp`. `IntrospectionAuthenticator` with `HttpTokenIntrospector` asks an authorization
+  server about every token (RFC 7662), opaque ones included.
 - `easyssf.core.unicode` tells whether text or a parsed JSON value is Unicode (`is_well_formed`,
   `is_unicode`) and makes a text storable (`storable`). `TestTransmitter.sign_set` and the
   signing helpers of `easyssf.testing` take the claims as JSON text as well and sign it as it
