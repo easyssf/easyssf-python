@@ -232,7 +232,8 @@ the poll, under the lock streams are changed under, and looks again five seconds
 another node holds that lock or the hand-over failed, without counting an attempt. A push that
 is under way when its stream becomes a polled one is finished first: if the receiver accepts the
 SET it is delivered and not offered to the poll as well, and if the push fails the SET is handed
-over with the next look at it. A poll gets the SETs that wait to be fetched, never one that
+over at once: no attempt is counted, as it might be the last one of a SET that is to be fetched.
+A SET the receiver refused is given up all the same. A poll gets the SETs that wait to be fetched, never one that
 waits to be pushed. A polled SET is handed
 out until its receiver acknowledges it; one the receiver reports an error for (`setErrs`) is given
 up and not sent again; one nobody fetched is given up after a week. Delivery is at least once.

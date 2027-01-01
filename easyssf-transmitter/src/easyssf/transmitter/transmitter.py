@@ -1228,6 +1228,28 @@ class Transmitter:
                 current = await self._outbox.find(self.issuer, entry.stream_id, entry.jti)
                 if current is None:
                     continue  # its stream was deleted or disabled meanwhile
+                if result.outcome in (PushOutcome.FAILED, PushOutcome.RETRY_AFTER):
+                    # A push that failed is tried again by the rules of a push, and given up by
+                    # them. None of that is for a stream that became a polled one while the
+                    # push was under way: the change left the entry to this node, which looks
+                    # at the stream once more and hands the SET over. A SET the receiver
+                    # refused is given up all the same: the receiver has seen it
+                    try:
+                        polled = await self._streams.find(self.issuer, entry.stream_id)
+                    except Exception as error:
+                        # not known: put off without an attempt counted, as the attempt that
+                        # would be counted may be the last one of a SET that is to be fetched
+                        await self._outbox.save(
+                            current.with_changes(
+                                next_attempt_at=now + _HAND_OVER_DELAY,
+                                last_error=f"the push failed and the stream could not be read: {type_name(error)}",
+                            )
+                        )
+                        failed.add(entry.stream_id)
+                        continue
+                    if polled is not None and not polled.is_push:
+                        await self._hand_over(current, now)
+                        continue
                 if result.outcome is PushOutcome.DELIVERED:
                     await self._outbox.save(
                         current.with_changes(status=EntryStatus.DELIVERED, settled_at=now, last_error="")

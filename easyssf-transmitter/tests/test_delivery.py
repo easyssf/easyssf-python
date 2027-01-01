@@ -561,9 +561,12 @@ async def test_hand_over_that_fails_costs_no_attempt(fixture: Fixture):
 # a stream that becomes a polled one while a SET for it is being pushed
 
 
-async def becomes_polled_during_the_push(fixture: Fixture, outcome: PushOutcome) -> tuple[str, str, list[Any]]:
+async def becomes_polled_during_the_push(
+    fixture: Fixture, outcome: PushOutcome, retry_after: timedelta | None = None, attempts: int = 0
+) -> tuple[str, str, list[Any]]:
     """Publishes a SET for a pushed stream whose receiver has it polled while the push is under
-    way, and polls at once. Returns the stream, the ``jti`` and what that poll got."""
+    way, and polls at once; ``attempts`` are the ones the SET has behind it. Returns the stream,
+    the ``jti`` and what that poll got."""
     stream_id = await fixture.push_stream()
     push = fixture.pusher.push
     polled: list[Any] = []
@@ -575,8 +578,13 @@ async def becomes_polled_during_the_push(fixture: Fixture, outcome: PushOutcome)
         return await push(*arguments, **keywords)
 
     fixture.pusher.push = push_while_the_stream_changes  # type: ignore[method-assign]
-    fixture.pusher.answer(outcome)
+    fixture.pusher.answer(outcome, retry_after)
+    fixture.deferred.clear()
     ((_, jti),) = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued
+    if attempts:
+        queued = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+        assert queued is not None
+        await fixture.transmitter.outbox.save(queued.with_changes(attempts=attempts))
     await fixture.transmitter.drain()
     fixture.pusher.push = push  # type: ignore[method-assign]
     return stream_id, jti, polled
@@ -595,20 +603,73 @@ async def test_set_that_is_being_pushed_when_its_stream_becomes_polled_is_not_de
     assert len(fixture.pusher.pushed) == 1
 
 
-async def test_set_whose_push_fails_after_its_stream_became_polled_is_handed_over_with_the_next_look(
+async def test_set_whose_push_fails_after_its_stream_became_polled_is_handed_over_and_not_tried_again(
     fixture: Fixture,
 ):
-    stream_id, jti, polled = await becomes_polled_during_the_push(fixture, PushOutcome.FAILED)
-    assert polled == [{}]
+    # A push that failed is tried again by the rules of a push, and given up by them. None of
+    # that is for a stream that became a polled one while the push was under way: the SET is
+    # one of the stream, and is to be fetched. Also where the attempt was the last one.
+    last = fixture.transmitter._outbox_settings.max_attempts - 1
+    for outcome, retry_after, attempts in (
+        (PushOutcome.FAILED, None, 0),
+        (PushOutcome.FAILED, None, last),
+        (PushOutcome.RETRY_AFTER, timedelta(hours=1), 0),
+    ):
+        pushed = len(fixture.pusher.pushed)
+        stream_id, jti, polled = await becomes_polled_during_the_push(fixture, outcome, retry_after, attempts)
+        assert polled == [{}], "not the poll's while the push is under way"
+        entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+        assert entry is not None and not entry.push and entry.status is EntryStatus.PENDING, (outcome, attempts)
+        # no attempt is counted, and nothing is waited for
+        assert entry.attempts == attempts and entry.next_attempt_at is None
+        assert len(fixture.pusher.pushed) == pushed + 1
+        assert await fixture.transmitter.outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
+        assert list((await fixture.poll(stream_id))["sets"]) == [jti]
+        assert (await fixture.call("DELETE", f"/streams?stream_id={stream_id}")).status == 204
+
+
+async def test_set_the_receiver_refused_is_given_up_also_where_its_stream_became_polled(fixture: Fixture):
+    # the receiver has seen it (RFC 8935, section 2.3)
+    stream_id, jti, _ = await becomes_polled_during_the_push(fixture, PushOutcome.REFUSED)
     entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
-    assert entry is not None and entry.push and entry.status is EntryStatus.PENDING and entry.attempts == 1
-    assert (await fixture.poll(stream_id))["sets"] == {}, "not the poll's before it is handed over"
-    fixture.clock.advance(timedelta(seconds=1))
+    assert entry is not None and entry.status is EntryStatus.DEAD_LETTER
+    assert (await fixture.poll(stream_id))["sets"] == {}
+
+
+async def test_failed_push_of_a_stream_that_cannot_be_read_afterwards_costs_no_attempt(fixture: Fixture):
+    # After a push that failed the drainer looks at the stream once more, as it may be polled
+    # by now. If the stream cannot be read, the attempt is not counted: it might be the last one
+    # of a SET that is to be fetched.
+    stream_id = await fixture.push_stream()
+    streams = fixture.transmitter.stream_store
+    find, push = streams.find, fixture.pusher.push
+    away: list[bool] = []
+
+    async def find_while_the_store_is_there(issuer: str, stream_id: str) -> Any:
+        if away:
+            raise RuntimeError("postgresql://db.internal/streams is away")
+        return await find(issuer, stream_id)
+
+    async def push_before_the_store_goes_away(*arguments: Any, **keywords: Any) -> PushResult:
+        away.append(True)
+        return await push(*arguments, **keywords)
+
+    streams.find = find_while_the_store_is_there  # type: ignore[method-assign]
+    fixture.pusher.push = push_before_the_store_goes_away  # type: ignore[method-assign]
+    fixture.pusher.answer(PushOutcome.FAILED)
+    ((_, jti),) = (await fixture.transmitter.publish(SESSION_REVOKED, ALICE)).queued
     await fixture.transmitter.drain()
-    # not pushed again, not given up: handed over
-    assert len(fixture.pusher.pushed) == 1
-    assert await fixture.transmitter.outbox.all(ISSUER, EntryStatus.DEAD_LETTER) == []
-    assert list((await fixture.poll(stream_id))["sets"]) == [jti]
+    away.clear()
+    fixture.pusher.push = push  # type: ignore[method-assign]
+    entry = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    assert entry is not None and entry.push and entry.status is EntryStatus.PENDING
+    assert entry.attempts == 0 and entry.next_attempt_at == fixture.clock() + timedelta(seconds=5)
+    assert entry.last_error == "the push failed and the stream could not be read: RuntimeError"
+    # the store is back: pushed again
+    fixture.clock.advance(timedelta(seconds=5))
+    await fixture.transmitter.drain()
+    delivered = await fixture.transmitter.outbox.find(ISSUER, stream_id, jti)
+    assert delivered is not None and delivered.status is EntryStatus.DELIVERED
 
 
 async def test_entry_a_node_holds_keeps_its_way_of_delivery_when_its_stream_changes_until_the_claim_has_run_out(
