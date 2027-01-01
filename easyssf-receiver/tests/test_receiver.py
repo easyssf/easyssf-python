@@ -379,6 +379,8 @@ def test_limit_for_a_name_that_is_no_event_type_fails_the_start():
         "CaepSesionRevoked": timedelta(minutes=5),
         "acmelogin": timedelta(minutes=5),
         "https://events.acme.example/": timedelta(hours=1),
+        "urn:acme:events:": timedelta(hours=1),
+        "foo/": timedelta(hours=1),
         "risc": timedelta(0),
     }
     with pytest.raises(ConfigurationError) as refused:
@@ -386,8 +388,10 @@ def test_limit_for_a_name_that_is_no_event_type_fails_the_start():
     failures = "\n".join(refused.value.failures)
     assert "set-validation.event-max-age.CaepSesionRevoked: is no event type" in failures
     assert "set-validation.event-max-age.risc: must be positive" in failures
+    # what ends like a namespace and is the start of no URI is a limit for nothing as well
+    assert "set-validation.event-max-age.foo/: is no event type" in failures
     assert "acmelogin" not in failures, "an alias of the configuration is an event type"
-    assert len(refused.value.failures) == 2
+    assert len(refused.value.failures) == 3
 
 
 async def test_session_terminator_is_called_for_session_events():

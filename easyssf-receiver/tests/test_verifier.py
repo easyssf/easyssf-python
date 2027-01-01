@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -680,6 +681,14 @@ def test_max_age_policy_reads_the_names_a_configuration_has():
         MaxAgePolicy.of_names(None, {"CaepSesionRevoked": timedelta(minutes=5)})
     with pytest.raises(ValueError, match="NoSuchAlias"):
         MaxAgePolicy(by_event_type={"NoSuchAlias": timedelta(minutes=5)})
+    # nor is what ends like a namespace and is the start of no URI
+    for no_namespace in ("foo/", "/", ":", "caep events:", "1abc:"):
+        with pytest.raises(ValueError, match=re.escape(repr(no_namespace))):
+            MaxAgePolicy.of_names(None, {no_namespace: timedelta(minutes=5)})
+        with pytest.raises(ValueError, match="scheme"):
+            MaxAgePolicy(by_namespace={no_namespace: timedelta(minutes=5)})
+    with pytest.raises(ValueError, match="scheme"):
+        MaxAgePolicy(by_namespace={"schemas.openid.net/secevent/": timedelta(minutes=5)})
     assert MaxAgePolicy().is_empty
     with pytest.raises(ValueError, match="positive"):
         MaxAgePolicy(timedelta(0))

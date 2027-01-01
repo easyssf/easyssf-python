@@ -9,9 +9,10 @@ processed, and a transmitter that pushes it is told the error (RFC 8935, section
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Mapping
 from datetime import timedelta
-from typing import Protocol, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 from easyssf.core import EventToken, event_types
 from easyssf.core.event_types import EventFamily
@@ -19,6 +20,17 @@ from easyssf.core.event_types import EventFamily
 from .errors import Clock, ErrorCode, RejectedError, system_clock
 
 __all__ = ["MaxAgePolicy", "SetPolicy"]
+
+# the scheme an absolute URI starts with (RFC 3986, section 3.1)
+_URI_START: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def starts_event_types(namespace: str) -> bool:
+    """Whether event types can start with the text: an event type is an absolute URI (RFC 8417,
+    section 2.2), which starts with a scheme (RFC 3986, section 3.1). What starts otherwise,
+    ``foo/`` for instance, is the start of no event type, and a limit for it one for nothing.
+    For the configuration of the receiver, which is why it is not exported."""
+    return _URI_START.match(namespace) is not None
 
 
 @runtime_checkable
@@ -63,7 +75,8 @@ class MaxAgePolicy:
         clock: tells the time, for a test that lets it pass.
 
     Raises:
-        ValueError: an age is not positive, a namespace is empty, or an event type is neither an
+        ValueError: an age is not positive, a namespace is empty or does not start with the scheme
+            of a URI (``foo/``), as it is the start of no event type, or an event type is neither an
             absolute URI nor a known alias, which would be a limit for nothing.
     """
 
@@ -90,6 +103,8 @@ class MaxAgePolicy:
         for namespace in by_namespace or {}:
             if not namespace.strip():
                 raise ValueError("a namespace must not be empty")
+            if not starts_event_types(namespace):
+                raise ValueError(f"a namespace must be what absolute URIs start with, a scheme at least: {namespace!r}")
         # the longest first
         self._by_namespace = dict(
             sorted(
@@ -111,8 +126,9 @@ class MaxAgePolicy:
         way.
 
         Raises:
-            ValueError: a name is none of these, so that a limit is never one for nothing, or an
-                age is not positive.
+            ValueError: a name is none of these, so that a limit is never one for nothing: what
+                URIs start with begins with a scheme, so ``foo/`` is refused as well; or an age
+                is not positive.
         """
         by_family: dict[EventFamily, timedelta] = {}
         by_event_type: dict[str, timedelta] = {}

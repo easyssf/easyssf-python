@@ -28,6 +28,7 @@ from easyssf.core import (
 )
 
 from .errors import ConfigurationError
+from .policy import starts_event_types
 
 __all__ = [
     "CLIENT_ASSERTION",
@@ -596,7 +597,7 @@ class TransmitterConfig:
                 # a limit for nothing, without anybody noticing
                 failures.append(
                     key + "is no event type: not the URI of one, no alias, no family (caep, risc, scim, ssf or a "
-                    "registered one) and not what URIs start with, which ends in / or :"
+                    "registered one) and not what URIs start with, which begins with a scheme and ends in / or :"
                 )
         for requested in self.stream.events_requested:
             if not _names_events_requested(requested, event_aliases or {}, event_families or {}):
@@ -1157,8 +1158,10 @@ def _names_events(
     """Whether a key of ``event-max-age`` names something: a family, what URIs start with, or an
     event type by URI or by alias in any case, an alias of the configuration included, which is
     not registered yet when the configuration is validated."""
-    if EventFamily.named(name) is not None or name.endswith(("/", ":")):
+    if EventFamily.named(name) is not None:
         return True
+    if name.endswith(("/", ":")):
+        return starts_event_types(name)
     if any(family.casefold() == name.casefold() for family in event_families):
         return True
     return _names_event_type(name, event_aliases)

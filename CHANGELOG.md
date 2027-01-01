@@ -126,7 +126,9 @@ All notable changes to this project are documented in this file. The format foll
   precedence from the last to the first; of several events in a SET the shortest age holds and no
   clock skew is added. `MaxAgePolicy.of_names` reads the names a configuration has, an alias
   whatever its case is, and refuses a name that is no event type, family or start of URIs, so
-  that a limit is never one for nothing. The receiver makes it of
+  that a limit is never one for nothing; what URIs start with begins with a scheme, so `foo/` is
+  refused as well, also as a key of `by_namespace` and by `ReceiverConfig.validate`. The receiver
+  makes it of
   `set-validation.max-age` and `set-validation.event-max-age.<event, namespace or family>`, also
   per transmitter. Nothing is refused by default: RFC 8417 does not limit the age of a SET, and a
   transmitter delivers one again with the `iat` it had.
